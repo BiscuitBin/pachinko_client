@@ -6,7 +6,7 @@
 
 **Blocked by:** 01 (Installable client and CLI behind one green check), 08 (Create the GitHub repository)
 
-**Status:** in-review
+**Status:** done
 
 - [x] The full check runs on Linux with Python 3.11 and 3.14, and on Apple Silicon macOS with 3.14; the logs show the Python version used
 - [x] A composite setup action does all setup:

@@ -13,7 +13,7 @@ The service's wire is plain HTTP/1.1 with JSON. It has no schema files, auth or 
 
 **Blocked by:** 01 (Installable client and CLI behind one green check)
 
-**Status:** in-review
+**Status:** done
 
 ## Pact
 

@@ -6,7 +6,7 @@
 
 **Blocked by:** 01 (Installable client and CLI behind one green check)
 
-**Status:** in-review
+**Status:** done
 
 - [x] The check fails when combined line and branch coverage falls below 95%, with the floor set in exactly one place
 - [x] Code run through the installed command in a subprocess counts toward coverage (coverage's subprocess patching, with parallel data files erased before each run)

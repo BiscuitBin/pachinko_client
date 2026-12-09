@@ -10,7 +10,7 @@
 
 **Blocked by:** 01 (Installable client and CLI behind one green check), 05 (Commit hooks and text hygiene)
 
-**Status:** in-review
+**Status:** done
 
 - [x] alliumpy is an exact-pinned development dependency at `3.6.1.post1` or newer, not a runtime one
   - The pin includes any `.postN` suffix: `==3.6.1` does not select `3.6.1.post1`.

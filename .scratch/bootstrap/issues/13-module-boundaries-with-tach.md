@@ -6,7 +6,7 @@
 
 **Blocked by:** 01 (Installable client and CLI behind one green check), 05 (Commit hooks and text hygiene)
 
-**Status:** in-review
+**Status:** done
 
 ## Configuration (state this exactly)
 

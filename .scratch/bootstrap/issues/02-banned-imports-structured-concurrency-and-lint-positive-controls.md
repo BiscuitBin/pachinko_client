@@ -13,7 +13,7 @@ Neither smolquint nor rove has async code or import bans, so these rules are new
 
 **Blocked by:** 01 (Installable client and CLI behind one green check)
 
-**Status:** in-review
+**Status:** done
 
 ## Banned imports (state these exactly)
 
