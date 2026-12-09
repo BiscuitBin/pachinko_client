@@ -1,0 +1,10 @@
+[files]
+extend-exclude = [".venv/", "ai_tmp/", "build/", "dist/", "uv.lock"]
+
+[default.extend-identifiers]
+# Ruff's flake8-copyright rule (`CPY` / `CPY001`), referenced in config, tests, decisions, and lint checks.
+CPY = "CPY"
+CPY001 = "CPY001"
+cpy001 = "cpy001"
+cpy_out = "cpy_out"
+cpy_rc = "cpy_rc"

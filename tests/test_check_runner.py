@@ -359,8 +359,11 @@ def test_fails_when_step_flips_index_flag(tmp_path: Path, flag: str) -> None:
         tmp_path,
         f"""
 import subprocess
-subprocess.run([{git_bin()!r}, "update-index", {flag!r}, "tracked.txt"],
-               stdin=subprocess.DEVNULL, check=True)
+subprocess.run(
+    [{git_bin()!r}, "update-index", {flag!r}, "tracked.txt"],
+    stdin=subprocess.DEVNULL,
+    check=True,
+)
 """,
     )
 

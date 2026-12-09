@@ -43,9 +43,11 @@ dev = [
   "coverage==7.18.0",
   "mypy==2.4.1",
   "pact-python==4.2.0",
+  "prek==0.6.1",
   "pytest==9.2.0",
   "respx2==2.0.0",
   "ruff==0.17.6",
+  "taplo==0.9.3",
   "trio==0.35.0",
 ]
 
@@ -57,13 +59,5 @@ packages = ["src/pachinko_client"]
 
 [tool.hatch.build.targets.sdist]
 # Explicit allowlist so tickets, CI config, fixtures, and scratch files never enter the sdist.
-only-include = [
-  "LICENSE",
-  "README.md",
-  "pyproject.toml",
-  "src/pachinko_client",
-  "tests",
-]
-exclude = [
-  "fixtures/",
-]
+only-include = ["LICENSE", "README.md", "pyproject.toml", "src/pachinko_client", "tests"]
+exclude = ["fixtures/"]
