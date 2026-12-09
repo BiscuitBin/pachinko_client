@@ -51,6 +51,7 @@ FORBIDDEN_SDIST_PARTS = frozenset(
         "ai_tmp",
         "tickets",
         "fixtures",
+        "pacts",
         ".github",
         ".git",
         ".venv",
@@ -67,7 +68,7 @@ REQUIRED_PACKAGE_FILES = frozenset(
     }
 )
 CLI_ONLY_MODULES = frozenset({"typer", "click", "rich"})
-DEV_ONLY_MODULES = ("pytest", "mypy", "ruff", "coverage", "trio")
+DEV_ONLY_MODULES = ("pytest", "mypy", "ruff", "coverage", "trio", "pact", "respx2")
 EXPECTED_RUNTIME_DEPS = frozenset({"anyio", "httpx2", "typer"})
 STRIPPED_ENV_VARS = frozenset(
     {
@@ -78,6 +79,7 @@ STRIPPED_ENV_VARS = frozenset(
         "PYTHONSTARTUP",
         "PYTHONUSERBASE",
         "COVERAGE_FILE",
+        "COVERAGE_RCFILE",
         "COVERAGE_PROCESS_START",
         "COVERAGE_PROCESS_CONFIG",
     }

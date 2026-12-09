@@ -42,6 +42,7 @@ def _clean_env(*, extra: dict[str, str] | None = None) -> dict[str, str]:
             "COVERAGE_PROCESS_START",
             "COVERAGE_PROCESS_CONFIG",
             "COVERAGE_FILE",
+            "COVERAGE_RCFILE",
         }
     }
     env["UV_OFFLINE"] = "1"
@@ -292,6 +293,14 @@ def test_sdist_excludes_tickets_ci_config_fixtures_and_scratch_files(tmp_path: P
     (repo / "fixtures" / "sample.json").write_text("{}\n", encoding="utf-8")
     (repo / "tests" / "fixtures").mkdir()
     (repo / "tests" / "fixtures" / "broken.py").write_text("import asyncio\n", encoding="utf-8")
+    (repo / "tests" / "foo" / "fixtures").mkdir(parents=True)
+    (repo / "tests" / "foo" / "fixtures" / "nested.py").write_text(
+        "import unittest\n", encoding="utf-8"
+    )
+    (repo / "src" / "pachinko_client" / "fixtures").mkdir(parents=True)
+    (repo / "src" / "pachinko_client" / "fixtures" / "nested.json").write_text(
+        "{}\n", encoding="utf-8"
+    )
     (repo / "ai_tmp").mkdir()
     (repo / "ai_tmp" / "notes.txt").write_text("scratch\n", encoding="utf-8")
 
@@ -346,6 +355,8 @@ def test_sdist_excludes_tickets_ci_config_fixtures_and_scratch_files(tmp_path: P
         ".github/workflows/ci.yml",
         "fixtures/sample.json",
         "tests/fixtures/broken.py",
+        "tests/foo/fixtures/nested.py",
+        "src/pachinko_client/fixtures/nested.json",
         "ai_tmp/scratch.txt",
     ],
 )
