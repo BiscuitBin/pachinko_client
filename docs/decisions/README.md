@@ -46,6 +46,7 @@ Add each new record to the index below.
 | [0010](0010-coverage-and-wheel-smoke.md) | Coverage floor and offline wheel smoke test |
 | [0011](0011-banned-imports-and-no-mocks.md) | Banned imports and no mocks |
 | [0012](0012-structured-concurrency.md) | Structured concurrency |
+| [0013](0013-commit-hooks-and-text-hygiene.md) | Commit hooks, secret scanning, verified `lychee`, and text hygiene |
 
 ### Planned records (owned by other bootstrap tickets)
 
@@ -53,6 +54,5 @@ Later bootstrap tickets author and number these records when they land (taking t
 
 | Ticket | Planned decision record |
 | --- | --- |
-| 05 | Secrets scanner (`gitleaks` over `ripsecrets`) and `taplo` choice/pinning |
 | 06 | Allium specifications and the `alliumpy` spec gate |
 | 13 | Module boundaries with `tach` |
