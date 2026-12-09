@@ -1,0 +1,55 @@
+# Architecture decisions
+
+Short records of architectural and tooling choices that a future contributor might question.
+
+## Format
+
+Create a file named `NNNN-slug.md` using the next four-digit number. Never renumber existing accepted records; to change a decision, add a new record and mark the old one superseded with a link to its replacement.
+
+Keep each record short and use this structure:
+
+```markdown
+# NNNN: Title
+
+## Status
+
+Accepted
+
+## Context
+
+Why this choice came up and what constraints apply.
+
+## Decision
+
+What we chose.
+
+## Consequences
+
+Trade-offs, costs, and what would prompt revisiting the choice.
+```
+
+Add each new record to the index below.
+
+## Index
+
+| Record | Decision |
+| --- | --- |
+| [0001](0001-copyright-headers.md) | Copyright and SPDX headers |
+| [0002](0002-toolchain.md) | Toolchain: `uv`, `hatchling`, `just`, and `prek` |
+| [0003](0003-python-floor.md) | Python 3.11 floor and 3.15 development default |
+| [0004](0004-dependency-pinning-policy.md) | Dependency pinning policy |
+| [0005](0005-no-biscuit-games-tooling.md) | Self-contained tooling without `biscuit-games-tooling` |
+| [0006](0006-httpx2-over-httpx.md) | Use `httpx2` instead of `httpx` |
+| [0007](0007-typer-out-of-library-import.md) | Keep Typer out of the library import |
+
+### Planned records (owned by other bootstrap tickets)
+
+Later bootstrap tickets author and number these records when they land (taking the next available `NNNN` number on rebase):
+
+| Ticket | Planned decision record |
+| --- | --- |
+| 02 | Structured concurrency on `anyio`, banned imports, and banning mock libraries |
+| 05 | Secrets scanner (`gitleaks` over `ripsecrets`) and `taplo` choice/pinning |
+| 06 | Allium specifications and the `alliumpy` spec gate |
+| 07 | Pact consumer contracts instead of a live server, and `respx2` over `respx` |
+| 13 | Module boundaries with `tach` |
