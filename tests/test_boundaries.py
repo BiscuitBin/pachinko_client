@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for tach module boundaries, external dependency checks, controls, and prek hook."""
 
+import ast
+import importlib.metadata
 import importlib.util
 import os
 import re
@@ -26,9 +28,18 @@ PYPROJECT_TOML = REPO_ROOT / "pyproject.toml"
 PRE_COMMIT_CONFIG = REPO_ROOT / ".pre-commit-config.yaml"
 JUSTFILE = REPO_ROOT / "Justfile"
 CHECK_BOUNDARIES_SCRIPT = SCRIPTS_DIR / "check_boundaries.py"
+CLI_SOURCE = REPO_ROOT / "src" / "pachinko_client" / "cli.py"
+TICKET_13 = REPO_ROOT / ".scratch" / "bootstrap" / "issues" / "13-module-boundaries-with-tach.md"
 
-EXPECTED_TACH_VERSION = "0.35.3"
 TACH_FAILURE_EXIT = 1
+_EXACT_TACH_PIN_RE = re.compile(r"^tach==([0-9][0-9A-Za-z._+-]*)$")
+_AMENDMENT_NOTE = "(amended by maintainer: `__main__` must be declared because it imports the CLI)"
+
+
+def _parse_dist_name(requirement: str) -> str:
+    """Return the PEP 503 normalized package name from a PEP 508 dependency string."""
+    raw = re.split(r"[<>=!~;\[\s@]", requirement.strip(), maxsplit=1)[0]
+    return re.sub(r"[-_.]+", "-", raw).lower()
 
 
 def _load_check_boundaries() -> "ModuleType":
@@ -169,13 +180,26 @@ def _init_gate_repo(repo: Path) -> Path:
 
 
 def test_tach_is_exact_pinned_dev_dependency_only() -> None:
-    """Tach is exact-pinned in `[dependency-groups].dev` and absent from runtime deps."""
+    """Tach has one exact dev pin in `pyproject.toml` and is absent from runtime deps."""
     pyproject = tomllib.loads(PYPROJECT_TOML.read_text(encoding="utf-8"))
-    runtime_deps = pyproject["project"]["dependencies"]
+    project = pyproject["project"]
+    runtime_deps = project["dependencies"]
+    optional_deps = project.get("optional-dependencies", {})
+    build_requires = pyproject["build-system"]["requires"]
     dev_deps = pyproject["dependency-groups"]["dev"]
 
-    assert not any(re.match(r"^tach\b", dep) for dep in runtime_deps)
-    assert f"tach=={EXPECTED_TACH_VERSION}" in dev_deps
+    assert not any(_parse_dist_name(dep) == "tach" for dep in runtime_deps)
+    for extra_deps in optional_deps.values():
+        assert not any(_parse_dist_name(dep) == "tach" for dep in extra_deps)
+    assert not any(_parse_dist_name(dep) == "tach" for dep in build_requires)
+
+    tach_entries = [dep for dep in dev_deps if _parse_dist_name(dep) == "tach"]
+    assert len(tach_entries) == 1, f"expected exactly one tach dev entry, got {tach_entries!r}"
+    match = _EXACT_TACH_PIN_RE.fullmatch(tach_entries[0])
+    assert match is not None, (
+        f"tach dev dependency must be an exact == pin, got {tach_entries[0]!r}"
+    )
+    assert importlib.metadata.version("tach") == match.group(1)
 
 
 def test_tach_toml_matches_architecture_policy() -> None:
@@ -220,6 +244,19 @@ def test_tach_toml_matches_architecture_policy() -> None:
         "require_ignore_directive_reasons": "error",
         "unused_external_dependencies": "off",
     }
+
+
+def test_tach_toml_matches_ticket_13_configuration() -> None:
+    """The shipped `tach.toml` matches ticket 13's amended configuration block verbatim."""
+    ticket_text = TICKET_13.read_text(encoding="utf-8")
+    assert _AMENDMENT_NOTE in ticket_text
+    match = re.search(
+        r"^## Configuration \(state this exactly\)\n.*?```toml\n(?P<toml>.*?\n)```\n",
+        ticket_text,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match is not None, f"missing configuration TOML block in {TICKET_13}"
+    assert TACH_CONFIG.read_text(encoding="utf-8") == match.group("toml")
 
 
 def test_just_boundaries_and_check_recipe_configuration() -> None:
@@ -349,6 +386,128 @@ def test_throwaway_cli_interface_cycle_and_root_module_enforced(tmp_path: Path) 
     assert "<root>" in root_out
 
 
+def test_cli_imports_public_version_explicitly_and_expose_enforces_it(
+    tmp_path: Path,
+) -> None:
+    """CLI uses explicit `from pachinko_client import __version__`, checked by tach."""
+    mod = _load_check_boundaries()
+    assert mod.check_cli_explicit_imports(REPO_ROOT) == []
+
+    tree = ast.parse(CLI_SOURCE.read_text(encoding="utf-8"), filename=str(CLI_SOURCE))
+    imported_whole_pkg = [
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+        if alias.name == "pachinko_client" or alias.name.startswith("pachinko_client.")
+    ]
+    assert imported_whole_pkg == []
+
+    from_imports = [
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "pachinko_client"
+        for alias in node.names
+    ]
+    assert from_imports == ["__version__"]
+
+    # Removing __version__ from `expose` in tach.toml must fail `tach check` on the real CLI.
+    no_expose_copy = _copy_package_shape(tmp_path / "no-expose")
+    cfg = (no_expose_copy / "tach.toml").read_text(encoding="utf-8")
+    (no_expose_copy / "tach.toml").write_text(
+        cfg.replace('expose = ["__version__"]', "expose = []"),
+        encoding="utf-8",
+    )
+    proc = _run_tach(no_expose_copy, "check")
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == TACH_FAILURE_EXIT, combined
+    assert "pachinko_client.__version__" in combined
+
+
+@pytest.mark.parametrize(
+    "bad_cli_source",
+    [
+        (
+            "import pachinko_client\n"
+            'def show() -> str:\n    return str(pachinko_client._version("pachinko-client"))\n'
+        ),
+        (
+            "import pachinko_client as pc\n"
+            'def show() -> str:\n    return str(pc._version("pachinko-client"))\n'
+        ),
+        "from pachinko_client import *\n",
+    ],
+)
+def test_throwaway_cli_qualified_private_access_fails_boundaries_check(
+    tmp_path: Path,
+    bad_cli_source: str,
+) -> None:
+    """Whole-package imports allowing qualified private attribute access in cli.py fail."""
+    mod = _load_check_boundaries()
+    copy_dir = _copy_package_shape(tmp_path / "qualified-private")
+    cli_path = copy_dir / "src" / "pachinko_client" / "cli.py"
+    original_cli = cli_path.read_text(encoding="utf-8")
+
+    cli_path.write_text(bad_cli_source, encoding="utf-8")
+    errors = mod.check_cli_explicit_imports(copy_dir)
+    assert errors, f"expected whole-package/wildcard import failure for:\n{bad_cli_source}"
+
+    proc = subprocess.run(
+        [sys.executable, str(CHECK_BOUNDARIES_SCRIPT), "--repo-root", str(copy_dir)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == TACH_FAILURE_EXIT
+    assert "cli.py" in proc.stderr
+
+    cli_path.write_text(original_cli, encoding="utf-8")
+    assert mod.check_cli_explicit_imports(copy_dir) == []
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "content"),
+    [
+        ("src/undeclared_const.py", "CONSTANT = 42\n"),
+        ("src/undeclared_stdlib.py", "import os\n\nNAME = os.name\n"),
+        ("src/undeclared_pkg/__init__.py", "VALUE = 'x'\n"),
+        ("src/__init__.py", "ROOT_CONST = 1\n"),
+    ],
+)
+def test_throwaway_undeclared_source_file_without_bad_imports_fails_membership(
+    tmp_path: Path,
+    rel_path: str,
+    content: str,
+) -> None:
+    """An undeclared file under src/ containing only constants or stdlib imports must fail."""
+    mod = _load_check_boundaries()
+    copy_dir = _copy_package_shape(tmp_path / "membership")
+    assert mod.check_source_membership(REPO_ROOT) == []
+    assert mod.check_source_membership(copy_dir) == []
+
+    stray = copy_dir / rel_path
+    stray.parent.mkdir(parents=True, exist_ok=True)
+    stray.write_text(content, encoding="utf-8")
+
+    errors = mod.check_source_membership(copy_dir)
+    assert errors, f"undeclared file {rel_path} passed membership check"
+    assert rel_path in errors[0]
+
+    proc = subprocess.run(
+        [sys.executable, str(CHECK_BOUNDARIES_SCRIPT), "--repo-root", str(copy_dir)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == TACH_FAILURE_EXIT
+    assert rel_path in proc.stderr
+
+    stray.unlink()
+    assert mod.check_source_membership(copy_dir) == []
+
+
 @pytest.mark.parametrize(
     ("pkg_name", "snippet"),
     [
@@ -457,6 +616,7 @@ def test_throwaway_tach_ignore_directives_require_reason_and_forbid_unused(
         ("depends_on = []", 'depends_on = ["pachinko_client.cli"]'),
         ("ignore_type_checking_imports = false", "ignore_type_checking_imports = true"),
         ('expose = ["__version__"]', 'expose = ["__version__", "_version"]'),
+        ('expose = ["__version__"]', "expose = []"),
         ('root_module = "forbid"', 'root_module = "ignore"'),
         ('unused_ignore_directives = "error"', 'unused_ignore_directives = "warn"'),
         (
@@ -570,6 +730,32 @@ def test_prek_boundaries_hook_fires_on_commit_for_python_tach_and_pyproject(
 
     bad_py.unlink()
     run_git(repo, "rm", "--quiet", str(bad_py.relative_to(repo)), extra_env=commit_env)
+
+    # 1b. Undeclared root file containing only a constant is also blocked by `boundaries`.
+    undeclared_py = repo / "src" / "undeclared_const.py"
+    undeclared_py.write_text(
+        "# Copyright 2026 Steven Cutting\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        '"""Undeclared source file with only a constant."""\n\n'
+        "VALUE = 1\n",
+        encoding="utf-8",
+    )
+    run_git(repo, "add", str(undeclared_py.relative_to(repo)), extra_env=commit_env)
+    undeclared_fail = run_git(
+        repo,
+        "commit",
+        "-m",
+        "undeclared source file",
+        check_ok=False,
+        extra_env=commit_env,
+    )
+    undeclared_out = undeclared_fail.stdout + undeclared_fail.stderr
+    assert undeclared_fail.returncode != 0
+    assert "hook id: boundaries" in undeclared_out, undeclared_out
+
+    undeclared_py.unlink()
+    run_git(repo, "rm", "--quiet", str(undeclared_py.relative_to(repo)), extra_env=commit_env)
+
     clean_py = repo / "src" / "pachinko_client" / "clean_helper.py"
     clean_py.write_text(
         "# Copyright 2026 Steven Cutting\n"

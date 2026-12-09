@@ -10,7 +10,7 @@
 
 ## Configuration (state this exactly)
 
-`tach.toml`. It was checked against tach 0.35.3 on a throwaway copy of the package shape: the clean layout passes `tach check` and `tach check-external`, and a library import of the CLI module fails with a layer error. With the unused-dependency rule off, a copy where only the CLI imports typer (and nothing imports anyio or httpx2) passes both commands, and an undeclared import (`requests`) still fails `tach check-external`. With the rule on, that skeleton fails, which is why it stays off for now.
+`tach.toml`. It was checked against tach 0.35.3 on a throwaway copy of the package shape: the clean layout passes `tach check` and `tach check-external`, and a library import of the CLI module fails with a layer error. With the unused-dependency rule off, a copy where only the CLI imports typer (and nothing imports anyio or httpx2) passes both commands, and an undeclared import (`requests`) still fails `tach check-external`. With the rule on, that skeleton fails, which is why it stays off for now (amended by maintainer: `__main__` must be declared because it imports the CLI).
 
 ```toml
 source_roots = ["src"]
@@ -26,6 +26,11 @@ ignore_type_checking_imports = false
 root_module = "forbid"
 # Highest first: a layer may depend on the layers below it, never above.
 layers = ["cli", "client"]
+
+[[modules]]
+path = "pachinko_client.__main__"
+layer = "cli"
+depends_on = ["pachinko_client.cli"]
 
 [[modules]]
 path = "pachinko_client.cli"
