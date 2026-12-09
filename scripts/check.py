@@ -19,8 +19,34 @@ class WorktreeSnapshot:
     """Content-addressed snapshot of a git worktree, its index, and HEAD."""
 
     head: tuple[str, str]
-    index: bytes
+    index: tuple[bytes, bytes, tuple[tuple[bytes, bytes], ...]]
     files: dict[str, tuple[str, ...]]
+
+
+def _extract_index_flags(debug_stdout: bytes) -> tuple[tuple[bytes, bytes], ...]:
+    """Extract `(path, flags)` pairs from `git ls-files -z --debug` output."""
+    if not debug_stdout:
+        return ()
+    entries: list[tuple[bytes, bytes]] = []
+    pos = 0
+    total = len(debug_stdout)
+    while pos < total:
+        nul = debug_stdout.find(b"\x00", pos)
+        if nul == -1:
+            msg = "check: unexpected git ls-files --debug output (missing NUL)"
+            raise RuntimeError(msg)
+        path = debug_stdout[pos:nul]
+        flags_marker = debug_stdout.find(b"\tflags: ", nul + 1)
+        if flags_marker == -1:
+            msg = "check: unexpected git ls-files --debug output (missing flags)"
+            raise RuntimeError(msg)
+        line_end = debug_stdout.find(b"\n", flags_marker)
+        if line_end == -1:
+            line_end = total
+        flags = debug_stdout[flags_marker + len(b"\tflags: ") : line_end]
+        entries.append((path, flags))
+        pos = line_end + 1
+    return tuple(entries)
 
 
 def _require_executable(name: str) -> str:
@@ -89,7 +115,7 @@ def _fingerprint_path(path: Path) -> tuple[str, ...]:
 
 
 def _snapshot_worktree(git_bin: str, repo_root: Path) -> WorktreeSnapshot:
-    """Snapshot HEAD, the git index, and all tracked and non-ignored untracked files."""
+    """Snapshot HEAD, the git index (including flags), and tracked/non-repo-ignored files."""
     head = _snapshot_head(git_bin, repo_root)
 
     index_proc = _run_git(git_bin, repo_root, "ls-files", "-z", "--stage")
@@ -98,14 +124,30 @@ def _snapshot_worktree(git_bin: str, repo_root: Path) -> WorktreeSnapshot:
         msg = f"check: failed to read git index: {detail}"
         raise RuntimeError(msg)
 
+    verbose_proc = _run_git(git_bin, repo_root, "ls-files", "-z", "-v")
+    if verbose_proc.returncode != 0:
+        detail = verbose_proc.stderr.decode("utf-8", errors="replace").strip()
+        msg = f"check: failed to read git index status flags: {detail}"
+        raise RuntimeError(msg)
+
+    debug_proc = _run_git(git_bin, repo_root, "ls-files", "-z", "--debug")
+    if debug_proc.returncode != 0:
+        detail = debug_proc.stderr.decode("utf-8", errors="replace").strip()
+        msg = f"check: failed to read git index debug flags: {detail}"
+        raise RuntimeError(msg)
+
+    # Honour only repository-controlled .gitignore files, never core.excludesFile or
+    # .git/info/exclude, so undeclared outputs cannot slip past machine-local rules.
     files_proc = _run_git(
         git_bin,
         repo_root,
+        "-c",
+        f"core.excludesFile={os.devnull}",
         "ls-files",
         "-z",
         "--cached",
         "--others",
-        "--exclude-standard",
+        "--exclude-per-directory=.gitignore",
     )
     if files_proc.returncode != 0:
         detail = files_proc.stderr.decode("utf-8", errors="replace").strip()
@@ -114,7 +156,12 @@ def _snapshot_worktree(git_bin: str, repo_root: Path) -> WorktreeSnapshot:
 
     rel_paths = sorted({os.fsdecode(entry) for entry in files_proc.stdout.split(b"\x00") if entry})
     files = {rel: _fingerprint_path(repo_root / rel) for rel in rel_paths}
-    return WorktreeSnapshot(head=head, index=index_proc.stdout, files=files)
+    index = (
+        index_proc.stdout,
+        verbose_proc.stdout,
+        _extract_index_flags(debug_proc.stdout),
+    )
+    return WorktreeSnapshot(head=head, index=index, files=files)
 
 
 def _diff_snapshots(before: WorktreeSnapshot, after: WorktreeSnapshot) -> list[str]:
@@ -171,6 +218,7 @@ def main(argv: list[str] | None = None) -> int:
 
     env = os.environ.copy()
     env.pop("VIRTUAL_ENV", None)
+    env["UV_PROJECT_ENVIRONMENT"] = str(repo_root / ".venv")
     env["UV_OFFLINE"] = "1"
 
     baseline = _snapshot_worktree(git_bin, repo_root)

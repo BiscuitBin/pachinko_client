@@ -8,6 +8,8 @@ git rev-parse --is-inside-work-tree >/dev/null
 
 # Sync this worktree's own .venv to uv.lock without rewriting the lockfile.
 unset VIRTUAL_ENV
+UV_PROJECT_ENVIRONMENT="$project_root/.venv"
+export UV_PROJECT_ENVIRONMENT
 uv sync --locked
 
 printf '\n%s\n' 'Ready. Next: just check.'

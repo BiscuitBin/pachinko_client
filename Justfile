@@ -1,8 +1,9 @@
 set positional-arguments := true
 set shell := ["sh", "-eu", "-c"]
 
-# Do not let an activated virtualenv from another worktree leak into uv.
+# Do not let an activated virtualenv or environment override from another worktree leak into uv.
 unexport VIRTUAL_ENV
+export UV_PROJECT_ENVIRONMENT := justfile_directory() / ".venv"
 
 # uv manages Python and the per-worktree .venv; uv.lock is the pin and
 # pyproject.toml is the manifest. Every check runs offline through
