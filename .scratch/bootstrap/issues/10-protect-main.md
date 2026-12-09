@@ -8,7 +8,8 @@
 
 **Status:** ready-for-human
 
-- [ ] `main` requires a pull request, and requires the `check` job and only that job
+- [ ] `main` requires a pull request, and requires the `check` job and only that job, run against the current `main`: a branch must be up to date before it merges
+- [ ] The rules apply to administrators and maintainers too, with an empty bypass list
 - [ ] Force pushes to `main` and deleting it are blocked
 - [ ] Merged branches are deleted automatically
-- [ ] A direct push to `main` is refused, and a pull request with a red check can't merge
+- [ ] A direct push to `main` is refused, including the maintainer's own; a pull request with a red check can't merge; and a previously green pull request is blocked once `main` moves ahead of it

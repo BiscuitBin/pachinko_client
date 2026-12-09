@@ -35,6 +35,10 @@ These were checked against ruff 0.17.6. A banned module also bans its submodules
 
 - [ ] The bans above are in place, each with its message
 - [ ] No mock library (`mock`, `pytest-mock` or any other) is a dependency, direct or development
+- [ ] A check reads `uv.lock` and fails if any resolved distribution, direct or transitive, is on a deny list: `mock`, `pytest-mock`, `asynctest`, `httpx`, `respx`, `biscuit-games-tooling`. Names are compared after normalisation, and a control proves it
+- [ ] No inline suppression may silence `TID251` or `CPY001`. A check rejects `noqa` comments naming them (blanket `noqa` is already reported through `ALL`), and a control proves it
+- [ ] Dynamic imports (`importlib.import_module`, `__import__`) of a banned module are a review item: `AGENTS.md` names them, and the Codex review focus includes them
+- [ ] The only allowed HTTP test boundaries are Pact and respx2 (ticket 07); `AGENTS.md` says so
 - [ ] Ruff's `PT` (flake8-pytest-style) rules stay on through `ALL`, so unittest-style assertions such as `self.assertEqual` are reported (`PT009`, `PT027`)
 - [ ] Ruff's `ASYNC` rules stay on through `select = ["ALL"]`, with none ignored. Don't list specific ASYNC codes in docs unless they've been checked against the pinned ruff
 - [ ] A decision record covers the bans:
@@ -43,7 +47,9 @@ These were checked against ruff 0.17.6. A banned module also bans its submodules
 
 ## Structured concurrency
 
-- [ ] The anyio pytest plugin runs every async test on both asyncio and trio, through one shared backend fixture; a test can't quietly opt out of a backend. trio is a dev dependency only, and imported by nothing
+- [ ] The anyio pytest plugin runs every async test on both asyncio and trio, through one shared backend fixture. trio is a dev dependency only, and imported by nothing
+- [ ] A suite-level check proves it: the session fails if any async test didn't run on both backends, or if any test or conftest overrides `anyio_backend` or parametrizes it locally
+- [ ] A first-party check (an AST scan run as a test) fails if `anyio.run` is called anywhere outside the CLI module, including in tests, so no test runs a coroutine outside the plugin
 - [ ] An un-awaited coroutine in a test fails the suite. pytest's `filterwarnings = error` should make this so; a control proves it, or the hand-back says what's needed instead
 - [ ] A decision record covers structured concurrency:
   - Every task lives in an anyio task group owned by the caller.
@@ -57,11 +63,13 @@ These were checked against ruff 0.17.6. A banned module also bans its submodules
 - [ ] `just py-lint` fails unless ruff exits 1 on the ruff fixture and reports all of these:
   - `F401`: an unused import;
   - `E501`: a line over 99 characters;
-  - `CPY001`: a file with no copyright notice, in a second fixture;
+  - `CPY001`: files with no notice, a wrong holder, a missing SPDX line, and the notice inside a docstring, in separate fixtures;
   - `PT009`: a unittest-style assertion;
   - `TID251`: one import for each banned module above, each named in the output.
-- [ ] `just py-lint` also fails unless `ruff check --show-files` lists the package's `__init__.py`, so an over-broad exclude can't silently empty the gate
-- [ ] `just py-typecheck` fails unless mypy exits 1 (type errors), not 2 (usage or I/O error), on its fixture
+- [ ] `just py-lint` also fails unless `ruff check --show-files` lists a known real file from each root: the package `__init__.py`, the CLI module, a test file and a script. `just py-typecheck` proves the same for mypy's file list. An over-broad exclude then can't silently drop a root
+- [ ] `just py-typecheck` fails unless mypy exits 1 (type errors), not 2 (usage or I/O error), on its fixture, and reports a diagnostic that only strict mode produces (for example `no-untyped-def`) at the expected line. An unrelated error doesn't count
+- [ ] The copyright controls cover a missing notice, a missing SPDX line, the wrong holder, and the notice inside a docstring
 - [ ] `just check` stays offline and green
+- [ ] Before hand-back, rebase onto the current `main`, resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, the hook config, the check sequence) by keeping every gate already on `main`, and re-run `just check`
 - [ ] Before hand-back, request an adversarial Codex review of the branch against `main` (the Codex plugin's adversarial-review), then fix or rebut each finding in the hand-back
 - [ ] The hand-back shows each control failing when its fixture is "fixed", and passing again once it is restored

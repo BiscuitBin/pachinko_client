@@ -35,5 +35,6 @@
   - httpx2 over httpx;
   - keeping Typer out of the library import.
 - [ ] Records that later tickets own (01: copyright headers, 02: structured concurrency and banned imports, 05: the secrets scanner and taplo, 06: specs, 07: Pact instead of a real server and respx2 instead of respx, 13: module boundaries with tach) are written in those tickets; this one leaves room for them in the index
+- [ ] Before hand-back, rebase onto the current `main`, resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, the hook config, the check sequence) by keeping every gate already on `main`, and re-run `just check`
 - [ ] Before hand-back, request an adversarial Codex review of the branch against `main` (the Codex plugin's adversarial-review), then fix or rebut each finding in the hand-back
 - [ ] Following only these docs in a fresh clone reaches a green `just check`

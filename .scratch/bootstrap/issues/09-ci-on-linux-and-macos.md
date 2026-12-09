@@ -20,5 +20,6 @@
 - [ ] Actions are pinned to commit SHAs, the token is read-only (`permissions: contents: read`), checkout uses `persist-credentials: false`, and no secrets are used
 - [ ] A newer push cancels the older run on a pull request, but never on `main`
 - [ ] When the spec gate exists (ticket 06), its findings show as GitHub annotations through `just check`, with no extra CI step
+- [ ] Before hand-back, rebase onto the current `main`, resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, the hook config, the check sequence) by keeping every gate already on `main`, and re-run `just check`
 - [ ] Before hand-back, request an adversarial Codex review of the branch against `main` (the Codex plugin's adversarial-review), then fix or rebut each finding in the hand-back
 - [ ] The hand-back links a green pull request run and one that a deliberate failure turned red

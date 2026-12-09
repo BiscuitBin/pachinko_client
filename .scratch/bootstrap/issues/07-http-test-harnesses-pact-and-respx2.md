@@ -40,5 +40,6 @@ The service's wire is plain HTTP/1.1 with JSON. It has no schema files, auth or 
   - respx2 instead of respx, and moving back to upstream respx once its httpx2 support ships (`lundberg/respx` PR #334);
   - which harness to use when: Pact for anything the provider must honour, respx2 for client-side behaviour.
 - [ ] If the decisions folder doesn't exist yet (ticket 03 owns its index), create it with the short Status, Context, Decision, Consequences format, and add this ticket's records so 03 can index them
+- [ ] Before hand-back, rebase onto the current `main`, resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, the hook config, the check sequence) by keeping every gate already on `main`, and re-run `just check`
 - [ ] Before hand-back, request an adversarial Codex review of the branch against `main` (the Codex plugin's adversarial-review), then fix or rebut each finding in the hand-back
 - [ ] The hand-back shows the Pact test failing when the request doesn't match the interaction (for example a different path), then passing, and the respx2 unmatched-request test doing its job

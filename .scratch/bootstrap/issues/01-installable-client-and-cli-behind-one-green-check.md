@@ -23,9 +23,12 @@
 - [ ] `just` is the task runner. Recipes run tools through `uv run --frozen`
 - [ ] `just check` runs the lockfile check, ruff lint and format check, mypy strict and pytest, and stops at the first failure
 - [ ] `just check` fails if any step changes the worktree, and still works when there were uncommitted changes before it started. This guard is a small repository script written here; smolquint's check runner shows the pattern
+  - What it protects: HEAD, the index, and the content hash of every tracked file and every untracked file that isn't ignored, taken before the first step and compared after each one. Files that were already dirty are fingerprinted too, so a step that rewrites them is caught.
+  - What it doesn't: generated output. Every tool that writes (coverage data, the wheel build and smoke environment, Pact files, caches) writes into its own named, gitignored location, listed in one place in `.gitignore` with a comment per entry. Writing anywhere else is a failure.
 - [ ] `just format` applies automatic fixes; no check does
-- [ ] After `just initialize`, `just check` passes with no network
+- [ ] After `just initialize`, `just check` passes with no network. The hand-back proves it with outside network access actually blocked (loopback still available), not just with tools' offline flags
 - [ ] Both commands work in a fresh clone and in a secondary git worktree, and two worktrees do not share an environment
+- [ ] Before hand-back, rebase onto the current `main`, resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, the hook config, the check sequence) by keeping every gate already on `main`, and re-run `just check`
 - [ ] Before hand-back, request an adversarial Codex review of the branch against `main` (the Codex plugin's adversarial-review), then fix or rebut each finding in the hand-back
 - [ ] The hand-back shows each check failing on a deliberate violation, then passing once it is removed
 
@@ -54,7 +57,8 @@ convention = "google"
 
 [lint.flake8-copyright]
 # CPY001 stays on: every Python file opens with the project's notice (see below).
-notice-rgx = "(?i)Copyright\\s+\\d{4}(-\\d{4})?\\s+\\S.*\\n#\\s*SPDX-License-Identifier:\\s*Apache-2\\.0"
+# Anchored at the start of the file (after an optional shebang), with the holder spelled out.
+notice-rgx = "\\A(#!.*\\n)?# Copyright \\d{4}(-\\d{4})? <holder>\\n# SPDX-License-Identifier: Apache-2\\.0\\n"
 
 [lint.flake8-tidy-imports]
 # Absolute imports only, so a module reads the same wherever it is moved.
@@ -112,6 +116,6 @@ filterwarnings =
   # SPDX-License-Identifier: Apache-2.0
   ```
 
-  The holder matches the LICENSE file and the package metadata; ask the maintainer if it isn't settled. `notice-rgx` requires both lines, and a test or positive control shows a file without them fails lint. The regex above was checked against ruff 0.17.6: it accepts the two-line header and rejects a file with no notice and one missing the SPDX line
+  The holder matches the LICENSE file and the package metadata; ask the maintainer if it isn't settled. `notice-rgx` requires both lines, and a test or positive control shows a file without them fails lint. Replace `<holder>` in the regex with the real holder, escaped. The anchored form was checked against ruff 0.17.6 with a sample holder: it accepts the header, with or without a shebang line above it, and rejects a missing SPDX line, a different holder, and the same two lines inside a module docstring
 - [ ] Every inline suppression names its rule and a reason (`# noqa: XXX123  reason`, `# type: ignore[code]  reason`), and every per-file ignore carries a comment
 - [ ] No other type checker (pyright, basedpyright, ty) is added

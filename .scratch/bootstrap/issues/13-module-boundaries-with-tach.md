@@ -4,13 +4,13 @@
 
 **Constraints:** Do not depend on or copy from biscuit-games-tooling. No pachinko wire behaviour yet. Pushing, opening pull requests and changing GitHub settings each need the maintainer's authorization.
 
-**Blocked by:** 01 (Installable client and CLI behind one green check)
+**Blocked by:** 01 (Installable client and CLI behind one green check), 05 (Commit hooks and text hygiene)
 
 **Status:** ready-for-agent
 
 ## Configuration (state this exactly)
 
-`tach.toml`. It was checked against tach 0.35.3 on a throwaway copy of the package shape: the clean layout passes `tach check` and `tach check-external`, and a library import of the CLI module fails with a layer error.
+`tach.toml`. It was checked against tach 0.35.3 on a throwaway copy of the package shape: the clean layout passes `tach check` and `tach check-external`, and a library import of the CLI module fails with a layer error. With the unused-dependency rule off, a copy where only the CLI imports typer (and nothing imports anyio or httpx2) passes both commands, and an undeclared import (`requests`) still fails `tach check-external`. With the rule on, that skeleton fails, which is why it stays off for now.
 
 ```toml
 source_roots = ["src"]
@@ -45,7 +45,9 @@ expose = ["__version__"]
 [rules]
 unused_ignore_directives = "error"
 require_ignore_directive_reasons = "error"
-unused_external_dependencies = "error"
+# Off during bootstrap: the version-and-help skeleton legitimately imports neither anyio nor
+# httpx2 yet. The first wire-feature ticket turns this to "error".
+unused_external_dependencies = "off"
 ```
 
 ## Acceptance
@@ -53,7 +55,9 @@ unused_external_dependencies = "error"
 - [ ] tach is an exact-pinned development dependency at the latest release (0.35.3 at the time of writing), not a runtime one
 - [ ] The configuration above is in place. Extra modules, layers or interfaces are added only as the code needs them, each in the same change as that code
 - [ ] `just boundaries` runs `tach check` and `tach check-external`, offline, and is part of `just check`
-- [ ] If ticket 05 has landed, a local prek hook runs `just boundaries` when a Python file, `tach.toml` or `pyproject.toml` changes, with `pass_filenames: false`; otherwise 05 adds it alongside `py-lint`
+- [ ] A local prek hook runs `just boundaries` when a Python file, `tach.toml` or `pyproject.toml` changes, with `pass_filenames: false`, and the hand-back shows it firing on a commit
+- [ ] Undeclared third-party imports still fail `tach check-external`. Unused declared dependencies are not checked yet (see the rule comment), and the decision record says which ticket turns that on
+- [ ] Verified against the real ticket 01 package, not only a throwaway copy
 - [ ] Every `tach-ignore` comment carries a reason, and an unused one fails the check
 - [ ] Positive controls (ticket 02's pattern) prove the gate still fires. Each runs on a throwaway copy, never on the real `src`:
   - a library module importing the CLI fails `tach check`;
@@ -63,5 +67,6 @@ unused_external_dependencies = "error"
   - that tach enforces the boundary statically, while the import test and wheel smoke prove it at run time.
 
   If the decisions folder doesn't exist yet (ticket 03 owns its index), create it with the short Status, Context, Decision, Consequences format.
+- [ ] Before hand-back, rebase onto the current `main`, resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, the hook config, the check sequence) by keeping every gate already on `main`, and re-run `just check`
 - [ ] Before hand-back, request an adversarial Codex review of the branch against `main` (the Codex plugin's adversarial-review), then fix or rebut each finding in the hand-back
 - [ ] The hand-back shows each control failing, then passing once it is removed

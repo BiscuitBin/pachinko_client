@@ -17,5 +17,6 @@
 - [ ] The smoke test can't import the package from the source tree, and can't pick up an old wheel
 - [ ] The source distribution uses an allowlist that leaves out tickets, CI config, fixtures and scratch files
 - [ ] `just check` still needs no network after `just initialize`
+- [ ] Before hand-back, rebase onto the current `main`, resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, the hook config, the check sequence) by keeping every gate already on `main`, and re-run `just check`
 - [ ] Before hand-back, request an adversarial Codex review of the branch against `main` (the Codex plugin's adversarial-review), then fix or rebut each finding in the hand-back
 - [ ] The hand-back shows the smoke test failing on a deliberately broken wheel, and the floor failing on an untested branch
