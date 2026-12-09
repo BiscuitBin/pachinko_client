@@ -39,3 +39,4 @@ def main(
 def version_command() -> None:
     """Print the version."""
     typer.echo(f"pachinko-client {__version__}")
+import os
