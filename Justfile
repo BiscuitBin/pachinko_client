@@ -48,9 +48,29 @@ py-lint:
 py-typecheck:
     uv run --frozen mypy
 
-# Run the test suite via pytest.
+# Run the test suite (uncovered, for quick local iteration).
 py-test *args:
     uv run --frozen pytest ${1+"$@"}
+
+# Run the test suite under coverage and enforce the floor in .coveragerc.
+coverage:
+    #!/bin/sh
+    set -eu
+    rcfile={{quote(justfile_directory() / ".coveragerc")}}
+    tmp_base=${TMPDIR:-/tmp}
+    tmpdir=$(mktemp -d "${tmp_base%/}/pachinko-client-coverage.XXXXXX")
+    trap 'rm -rf "$tmpdir"' EXIT
+    unset COVERAGE_RCFILE COVERAGE_PROCESS_START COVERAGE_PROCESS_CONFIG
+    export COVERAGE_FILE="$tmpdir/.coverage"
+    uv run --frozen coverage erase --rcfile="$rcfile"
+    uv run --frozen coverage run --rcfile="$rcfile" -m pytest
+    uv run --frozen coverage combine --rcfile="$rcfile" --quiet
+    uv run --frozen coverage report --rcfile="$rcfile"
+
+# Build wheel and sdist into a fresh temp dir and smoke-test them offline,
+# or pass `--dist-dir DIR` / `--wheel PATH [--sdist PATH]` for pre-built files.
+wheel-smoke *args:
+    uv run --frozen python scripts/wheel_smoke.py ${1+"$@"}
 
 # Run every check offline, stopping at the first failure or worktree change.
 check:
@@ -58,4 +78,5 @@ check:
         lock-check \
         py-lint \
         py-typecheck \
-        py-test
+        coverage \
+        wheel-smoke

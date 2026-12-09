@@ -40,6 +40,7 @@ Repository = "https://github.com/BiscuitBin/pachinko_client"
 [dependency-groups]
 # Exact pins at current stable versions; uv.lock locks all transitives too.
 dev = [
+  "coverage==7.18.0",
   "mypy==2.4.1",
   "pact-python==4.2.0",
   "pytest==9.2.0",
@@ -55,11 +56,14 @@ default-groups = ["dev"]
 packages = ["src/pachinko_client"]
 
 [tool.hatch.build.targets.sdist]
-# Explicit allowlist so tickets, CI config, and scratch files never enter the sdist.
+# Explicit allowlist so tickets, CI config, fixtures, and scratch files never enter the sdist.
 only-include = [
   "LICENSE",
   "README.md",
   "pyproject.toml",
   "src/pachinko_client",
   "tests",
+]
+exclude = [
+  "fixtures/",
 ]
