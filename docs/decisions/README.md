@@ -44,6 +44,8 @@ Add each new record to the index below.
 | [0008](0008-pact-contract-testing.md) | Pact consumer contracts instead of a live server |
 | [0009](0009-respx2-for-client-http-faking.md) | `respx2` for client-side HTTP transport faking |
 | [0010](0010-coverage-and-wheel-smoke.md) | Coverage floor and offline wheel smoke test |
+| [0011](0011-banned-imports-and-no-mocks.md) | Banned imports and no mocks |
+| [0012](0012-structured-concurrency.md) | Structured concurrency |
 
 ### Planned records (owned by other bootstrap tickets)
 
@@ -51,7 +53,6 @@ Later bootstrap tickets author and number these records when they land (taking t
 
 | Ticket | Planned decision record |
 | --- | --- |
-| 02 | Structured concurrency on `anyio`, banned imports, and banning mock libraries |
 | 05 | Secrets scanner (`gitleaks` over `ripsecrets`) and `taplo` choice/pinning |
 | 06 | Allium specifications and the `alliumpy` spec gate |
 | 13 | Module boundaries with `tach` |

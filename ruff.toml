@@ -2,6 +2,9 @@
 target-version = "py311"
 line-length = 99
 src = ["src", "tests"]
+# Normal discovery skips deliberately broken controls; leave force-exclude at its
+# false default so explicitly named positive controls still run.
+extend-exclude = ["tests/fixtures/py-lint-violation"]
 
 [lint]
 # Check every rule so new Python code cannot silently escape a rule family.
@@ -22,6 +25,16 @@ notice-rgx = "\\A(#!.*\\n)?# Copyright \\d{4}(-\\d{4})? Steven Cutting\\n# SPDX-
 [lint.flake8-tidy-imports]
 # Absolute imports only, so a module reads the same wherever it is moved.
 ban-relative-imports = "all"
+
+[lint.flake8-tidy-imports.banned-api]
+"asyncio".msg = "Use anyio; the client obeys structured concurrency (decision record)."
+"trio".msg = "Use anyio; tests pick a backend through the anyio pytest plugin."
+"unittest".msg = "Use pytest; unittest is not used in this project."
+"unittest.mock".msg = "Do not mock; fake HTTP with respx2 or Pact, and other collaborators with a small hand-written fake."
+"mock".msg = "Do not mock; fake HTTP with respx2 or Pact, and other collaborators with a small hand-written fake."
+"pytest_mock".msg = "Do not mock; fake HTTP with respx2 or Pact, and other collaborators with a small hand-written fake."
+"httpx".msg = "Use httpx2; httpx is unmaintained."
+"respx".msg = "Use respx2; upstream respx only patches httpx."
 
 [lint.per-file-ignores]
 "tests/**" = [

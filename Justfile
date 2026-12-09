@@ -26,9 +26,10 @@ sync:
 lock:
     uv lock
 
-# Verify uv.lock matches pyproject.toml without network access.
+# Verify uv.lock matches pyproject.toml and contains no denied packages, offline.
 lock-check:
     uv lock --check --offline
+    uv run --frozen python scripts/check_lockfile.py
 
 # ----------------------------------------------------------------- format ---
 
@@ -39,14 +40,16 @@ format:
 
 # ------------------------------------------------------------------ check ---
 
-# Run ruff lint and format checks without modifying files.
+# Run ruff lint, format checks, noqa bans, and positive controls without modifying files.
 py-lint:
     uv run --frozen ruff check .
     uv run --frozen ruff format --check .
+    uv run --frozen python scripts/check_py_lint.py
 
-# Run mypy in strict mode.
+# Run mypy in strict mode and verify root discovery and positive control.
 py-typecheck:
     uv run --frozen mypy
+    uv run --frozen python scripts/check_py_typecheck.py
 
 # Run the test suite (uncovered, for quick local iteration).
 py-test *args:

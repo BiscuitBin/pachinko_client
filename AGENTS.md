@@ -19,11 +19,20 @@ A change is done when `just check` passes. `just check` runs offline, stops at t
 ## Code and testing rules
 
 - **Test-first:** Work test-first when adding or changing behaviour. Land behaviour, tests, and docs together.
-- **Structured concurrency on `anyio` only:** Async code uses `anyio` under structured concurrency — never import `asyncio` or `trio` directly, and never bypass import bans with dynamic imports (`importlib.import_module`, `__import__`). Every task lives in an `anyio` task group owned by the caller, cancellation and timeouts use `anyio` cancel scopes, and only the CLI entry point calls `anyio.run`.
-- **`pytest` only — no `unittest` and no mock libraries:** Never use `unittest`, `unittest.mock`, `mock`, or `pytest-mock`. The only allowed HTTP test boundaries are `respx2` (against `httpx2`, never `httpx` or `respx`) and Pact; fake all other collaborators with small hand-written fakes.
+- **Structured concurrency on `anyio` only:** Async code uses `anyio` under structured concurrency — never import `asyncio` or `trio` directly, and never bypass import bans with dynamic imports (`importlib.import_module`, `__import__`) ([decision 0012](docs/decisions/0012-structured-concurrency.md)). Every task lives in an `anyio` task group owned by the caller, cancellation and timeouts use `anyio` cancel scopes, only `src/pachinko_client/cli.py` may call `anyio.run`, and every async test runs on both `asyncio` and `trio` through the `anyio` plugin's single shared `anyio_backend` fixture without overrides or local parametrization.
+- **`pytest` only — no `unittest` and no mock libraries:** Never use `unittest`, `unittest.mock`, `mock`, or `pytest-mock` ([decision 0011](docs/decisions/0011-banned-imports-and-no-mocks.md)). The only allowed HTTP test boundaries are Pact and `respx2` (ticket 07, against `httpx2`, never `httpx` or `respx`); fake all other collaborators with small hand-written fakes.
+- **No suppression workarounds:** Never add `# noqa` comments targeting `TID251` or `CPY001`, and never weaken positive controls or `ruff.toml` / `mypy.ini` / `pytest.ini`.
 - **Library boundary:** `import pachinko_client` must never import `typer`, `click`, or `rich`; only `pachinko_client.cli` imports Typer.
 - **Self-contained tooling:** Do not depend on or copy from `biscuit-games-tooling`.
 - **Terminology, headers, dependencies, and decisions:** Use the domain words in [docs/terminology.md](docs/terminology.md). Open every Python file with the Apache-2.0 copyright header ([decision 0001](docs/decisions/0001-copyright-headers.md)). Never hand-edit `uv.lock`; runtime dependencies are compatible ranges and dev tools are exact pins in [pyproject.toml](pyproject.toml). Record consequential choices in [docs/decisions/](docs/decisions/README.md).
+
+## Codex review focus
+
+Reviewers and automated reviews against `main` must inspect diffs for:
+
+- **Dynamic imports of banned modules:** `importlib.import_module(...)` or `__import__(...)` loading `asyncio`, `trio`, `unittest`, `unittest.mock`, `mock`, `pytest_mock`, `httpx`, or `respx`, which static `TID251` rules do not catch.
+- **HTTP test boundary violations:** any HTTP test double or patch outside Pact and `respx2` (ticket 07).
+- **Structured concurrency violations:** detached background tasks, custom event loops, `anyio.run` calls outside `src/pachinko_client/cli.py`, or local overrides/parametrization of `anyio_backend`.
 
 ## Authorization
 
