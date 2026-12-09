@@ -6,7 +6,7 @@
 
 **Blocked by:** 01 (Installable client and CLI behind one green check), 05 (Commit hooks and text hygiene)
 
-**Status:** ready-for-agent
+**Status:** in-review
 
 ## Configuration (state this exactly)
 
@@ -52,21 +52,21 @@ unused_external_dependencies = "off"
 
 ## Acceptance
 
-- [ ] tach is an exact-pinned development dependency at the latest release (0.35.3 at the time of writing), not a runtime one
-- [ ] The configuration above is in place. Extra modules, layers or interfaces are added only as the code needs them, each in the same change as that code
-- [ ] `just boundaries` runs `tach check` and `tach check-external`, offline, and is part of `just check`
-- [ ] A local prek hook runs `just boundaries` when a Python file, `tach.toml` or `pyproject.toml` changes, with `pass_filenames: false`, and the hand-back shows it firing on a commit
-- [ ] Undeclared third-party imports still fail `tach check-external`. Unused declared dependencies are not checked yet (see the rule comment), and the decision record says which ticket turns that on
-- [ ] Verified against the real ticket 01 package, not only a throwaway copy
-- [ ] Every `tach-ignore` comment carries a reason, and an unused one fails the check
-- [ ] Positive controls (ticket 02's pattern) prove the gate still fires. Each runs on a throwaway copy, never on the real `src`:
+- [x] tach is an exact-pinned development dependency at the latest release (0.35.3 at the time of writing), not a runtime one
+- [x] The configuration above is in place. Extra modules, layers or interfaces are added only as the code needs them, each in the same change as that code
+- [x] `just boundaries` runs `tach check` and `tach check-external`, offline, and is part of `just check`
+- [x] A local prek hook runs `just boundaries` when a Python file, `tach.toml` or `pyproject.toml` changes, with `pass_filenames: false`, and the hand-back shows it firing on a commit
+- [x] Undeclared third-party imports still fail `tach check-external`. Unused declared dependencies are not checked yet (see the rule comment), and the decision record says which ticket turns that on
+- [x] Verified against the real ticket 01 package, not only a throwaway copy
+- [x] Every `tach-ignore` comment carries a reason, and an unused one fails the check
+- [x] Positive controls (ticket 02's pattern) prove the gate still fires. Each runs on a throwaway copy, never on the real `src`:
   - a library module importing the CLI fails `tach check`;
   - an import of an undeclared third-party package fails `tach check-external`.
-- [ ] A decision record covers:
+- [x] A decision record covers:
   - the layers and why the library may never depend on the CLI;
   - that tach enforces the boundary statically, while the import test and wheel smoke prove it at run time.
 
   If the decisions folder doesn't exist yet (ticket 03 owns its index), create it with the short Status, Context, Decision, Consequences format.
-- [ ] Before hand-back, rebase onto the current `main`, resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, the hook config, the check sequence) by keeping every gate already on `main`, and re-run `just check`
+- [x] Before hand-back, rebase onto the current `main`, resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, the hook config, the check sequence) by keeping every gate already on `main`, and re-run `just check`
 - [ ] Before hand-back, request an adversarial Codex review of the branch against `main` (the Codex plugin's adversarial-review), then fix or rebut each finding in the hand-back
-- [ ] The hand-back shows each control failing, then passing once it is removed
+- [x] The hand-back shows each control failing, then passing once it is removed
