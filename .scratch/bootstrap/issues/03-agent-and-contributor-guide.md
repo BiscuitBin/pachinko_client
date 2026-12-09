@@ -6,7 +6,7 @@
 
 **Blocked by:** 01 (Installable client and CLI behind one green check)
 
-**Status:** in-review
+**Status:** done
 
 - [x] `AGENTS.md` is the single source of agent instructions, and `CLAUDE.md` contains only `@AGENTS.md`
 - [x] `AGENTS.md` covers:

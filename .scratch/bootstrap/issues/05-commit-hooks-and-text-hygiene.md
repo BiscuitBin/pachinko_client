@@ -6,7 +6,7 @@
 
 **Blocked by:** 01 (Installable client and CLI behind one green check)
 
-**Status:** in-review
+**Status:** done
 
 ## Hooks
 
