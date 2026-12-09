@@ -26,11 +26,12 @@
 - [ ] `just format` applies automatic fixes; no check does
 - [ ] After `just initialize`, `just check` passes with no network
 - [ ] Both commands work in a fresh clone and in a secondary git worktree, and two worktrees do not share an environment
+- [ ] Before hand-back, request an adversarial Codex review of the branch against `main` (the Codex plugin's adversarial-review), then fix or rebut each finding in the hand-back
 - [ ] The hand-back shows each check failing on a deliberate violation, then passing once it is removed
 
 ## Lint and type rules (state these exactly)
 
-Taken from smolquint `bd39898`. Keep the reason comments. Ticket 02 adds the structured-concurrency bans and positive controls on top of these.
+Taken from smolquint `bd39898`. Keep the reason comments. Ticket 02 adds the banned imports (asyncio, unittest, mock and others) and positive controls on top of these. Ticket 13 adds tach.
 
 `ruff.toml`:
 
@@ -50,6 +51,10 @@ ignore = [
 
 [lint.pydocstyle]
 convention = "google"
+
+[lint.flake8-copyright]
+# CPY001 stays on: every Python file opens with the project's notice (see below).
+notice-rgx = "(?i)Copyright\\s+\\d{4}(-\\d{4})?\\s+\\S.*\\n#\\s*SPDX-License-Identifier:\\s*Apache-2\\.0"
 
 [lint.flake8-tidy-imports]
 # Absolute imports only, so a module reads the same wherever it is moved.
@@ -100,5 +105,13 @@ filterwarnings =
 ```
 
 - [ ] The three configs above are in place, with no rule weakened or ignore added
+- [ ] `CPY001` (missing copyright notice) is enforced, not ignored. Every Python file, including tests, scripts and fixtures, opens with:
+
+  ```python
+  # Copyright <year> <holder>
+  # SPDX-License-Identifier: Apache-2.0
+  ```
+
+  The holder matches the LICENSE file and the package metadata; ask the maintainer if it isn't settled. `notice-rgx` requires both lines, and a test or positive control shows a file without them fails lint. The regex above was checked against ruff 0.17.6: it accepts the two-line header and rejects a file with no notice and one missing the SPDX line
 - [ ] Every inline suppression names its rule and a reason (`# noqa: XXX123  reason`, `# type: ignore[code]  reason`), and every per-file ignore carries a comment
 - [ ] No other type checker (pyright, basedpyright, ty) is added

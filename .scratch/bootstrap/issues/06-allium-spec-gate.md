@@ -32,4 +32,5 @@
   - if one spec crashes the checker, the gate exits 3 and hides the other files' results.
 - [ ] If the decisions folder doesn't exist yet (ticket 03 owns its index), create it with the short Status, Context, Decision, Consequences format, and add this ticket's record so 03 can index it
 - [ ] No Allium agent skills are vendored
+- [ ] Before hand-back, request an adversarial Codex review of the branch against `main` (the Codex plugin's adversarial-review), then fix or rebut each finding in the hand-back
 - [ ] The hand-back shows the gate failing on a spec with a warning, then on an analyse finding, then passing. It also shows annotation output with `GITHUB_ACTIONS=true`

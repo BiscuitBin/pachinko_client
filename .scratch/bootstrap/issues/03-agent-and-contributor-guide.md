@@ -18,6 +18,7 @@
   - tickets in `.scratch/<feature>/issues/NN-slug.md` (tracked);
   - scratch space in `ai_tmp/` (gitignored);
   - structured concurrency on anyio only;
+  - pytest only: no unittest and no mock libraries. HTTP is faked with respx2 or Pact, and other collaborators with small hand-written fakes;
   - not depending on or copying from biscuit-games-tooling;
   - which actions need explicit authorization: push, open a pull request, change GitHub settings, publish.
 - [ ] `AGENTS.md` points to the recipe list instead of repeating it, and stays short enough to read in full every session
@@ -33,5 +34,6 @@
   - not using biscuit-games-tooling;
   - httpx2 over httpx;
   - keeping Typer out of the library import.
-- [ ] Records that later tickets own (02: structured concurrency, 05: the secrets scanner, 06: specs, 07: Pact instead of a real server) are written in those tickets; this one leaves room for them in the index
+- [ ] Records that later tickets own (01: copyright headers, 02: structured concurrency and banned imports, 05: the secrets scanner and taplo, 06: specs, 07: Pact instead of a real server and respx2 instead of respx, 13: module boundaries with tach) are written in those tickets; this one leaves room for them in the index
+- [ ] Before hand-back, request an adversarial Codex review of the branch against `main` (the Codex plugin's adversarial-review), then fix or rebut each finding in the hand-back
 - [ ] Following only these docs in a fresh clone reaches a green `just check`
