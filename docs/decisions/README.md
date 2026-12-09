@@ -48,6 +48,7 @@ Add each new record to the index below.
 | [0012](0012-structured-concurrency.md) | Structured concurrency |
 | [0013](0013-commit-hooks-and-text-hygiene.md) | Commit hooks, secret scanning, verified `lychee`, and text hygiene |
 | [0014](0014-ci-workflow-and-check-gate.md) | CI workflow and required `check` gate |
+| [0015](0015-allium-specs-and-spec-gate.md) | Allium specifications and the `alliumpy` spec gate |
 
 ### Planned records (owned by other bootstrap tickets)
 
@@ -55,5 +56,4 @@ Later bootstrap tickets author and number these records when they land (taking t
 
 | Ticket | Planned decision record |
 | --- | --- |
-| 06 | Allium specifications and the `alliumpy` spec gate |
 | 13 | Module boundaries with `tach` |

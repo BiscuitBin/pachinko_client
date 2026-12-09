@@ -68,7 +68,7 @@ REQUIRED_PACKAGE_FILES = frozenset(
     }
 )
 CLI_ONLY_MODULES = frozenset({"typer", "click", "rich"})
-DEV_ONLY_MODULES = ("pytest", "mypy", "ruff", "coverage", "trio", "pact", "respx2")
+DEV_ONLY_MODULES = ("pytest", "mypy", "ruff", "coverage", "trio", "pact", "respx2", "alliumpy")
 EXPECTED_RUNTIME_DEPS = frozenset({"anyio", "httpx2", "typer"})
 STRIPPED_ENV_VARS = frozenset(
     {

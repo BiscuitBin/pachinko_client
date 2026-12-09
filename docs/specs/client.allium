@@ -1,0 +1,106 @@
+-- allium: 3
+
+-- Behavioural specification for pachinko-client's existing package version
+-- and CLI version/help surface (no pachinko wire behaviour yet).
+
+entity PackageRelease {
+    version: String
+    version_banner: String
+}
+
+entity CliInvocation {
+    action: version_option | version_command | help_option | no_arguments | unknown_command
+    outcome: succeeded | usage_error
+    exit_code: Integer
+    stdout: String
+    stderr: String
+
+    invariant SucceededExitsZero {
+        outcome = succeeded implies exit_code = 0
+    }
+
+    invariant UsageErrorExitsTwo {
+        outcome = usage_error implies exit_code = 2
+    }
+}
+
+actor LibraryConsumer {
+    identified_by: true
+}
+
+actor Operator {
+    identified_by: true
+}
+
+surface LibrarySurface {
+    facing consumer: LibraryConsumer
+    context release: PackageRelease
+
+    exposes:
+        release.version
+
+    @guarantee VersionOnlyLibrarySurface
+        -- Importing the library exposes only the package version and never loads CLI runtime dependencies.
+}
+
+surface CliSurface {
+    facing operator: Operator
+    context release: PackageRelease
+
+    exposes:
+        release.version
+
+    provides:
+        RequestVersion(operator, release, action)
+        RequestHelp(operator)
+        InvokeWithoutArguments(operator)
+        InvokeUnknownCommand(operator)
+
+    @guarantee PlainTextCliOutput
+        -- CLI help and version output remain plain text even when terminal color variables are set.
+}
+
+rule RequestVersion {
+    when: RequestVersion(operator, release, action)
+    requires: action in {version_option, version_command}
+    ensures: CliInvocation.created(
+        action: action,
+        outcome: succeeded,
+        exit_code: 0,
+        stdout: release.version_banner,
+        stderr: ""
+    )
+}
+
+rule RequestHelp {
+    when: RequestHelp(operator)
+    ensures: CliInvocation.created(
+        action: help_option,
+        outcome: succeeded,
+        exit_code: 0,
+        stdout: "Usage: pachinko-client [OPTIONS] COMMAND [ARGS]...",
+        stderr: ""
+    )
+}
+
+rule InvokeWithoutArguments {
+    when: InvokeWithoutArguments(operator)
+    ensures: CliInvocation.created(
+        action: no_arguments,
+        outcome: usage_error,
+        exit_code: 2,
+        stdout: "Usage: pachinko-client [OPTIONS] COMMAND [ARGS]...",
+        stderr: ""
+    )
+}
+
+rule InvokeUnknownCommand {
+    when: InvokeUnknownCommand(operator)
+    ensures: CliInvocation.created(
+        action: unknown_command,
+        outcome: usage_error,
+        exit_code: 2,
+        stdout: "",
+        stderr: "No such command"
+    )
+}
