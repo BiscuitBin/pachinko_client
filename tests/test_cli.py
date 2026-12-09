@@ -4,6 +4,7 @@
 
 import importlib.metadata
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -132,3 +133,109 @@ def test_run_cli_forces_plain_help_under_ci_color_env(
     assert result.returncode == 0, result.stderr
     assert "\x1b[" not in result.stdout
     assert "--version" in result.stdout
+
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _run_installed_with_raw_env(
+    args: list[str],
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run installed `pachinko-client` without stripping or suppressing terminal colour vars."""
+    script = shutil.which("pachinko-client", path=str(Path(sys.executable).parent))
+    assert script is not None, f"no pachinko-client console script beside {sys.executable}"
+
+    env = os.environ.copy()
+    for var in (
+        "GITHUB_ACTIONS",
+        "FORCE_COLOR",
+        "PY_COLORS",
+        "CLICOLOR",
+        "CLICOLOR_FORCE",
+        "NO_COLOR",
+        "_TYPER_FORCE_DISABLE_TERMINAL",
+    ):
+        env.pop(var, None)
+    env.update({"COLUMNS": "200", "TERMINAL_WIDTH": "200"})
+    if extra_env is not None:
+        env.update(extra_env)
+    return subprocess.run([script, *args], env=env, capture_output=True, text=True, check=False)
+
+
+@pytest.mark.parametrize(
+    ("env_name", "env_value"),
+    [
+        ("FORCE_COLOR", "1"),
+        ("PY_COLORS", "1"),
+        ("GITHUB_ACTIONS", "true"),
+    ],
+)
+def test_installed_help_and_errors_emit_ansi_with_expected_content_under_color_env(
+    env_name: str,
+    env_value: str,
+) -> None:
+    """Under color env vars, help/error emit ANSI with full content while version stays plain."""
+    extra = {env_name: env_value}
+
+    help_proc = _run_installed_with_raw_env(["--help"], extra_env=extra)
+    assert help_proc.returncode == 0, help_proc.stderr
+    assert help_proc.stderr == ""
+    assert "\x1b[" in help_proc.stdout
+    plain_help = ANSI_ESCAPE_RE.sub("", help_proc.stdout)
+    assert len(plain_help.splitlines()) > 1
+    for expected in ("Usage: pachinko-client", "--version", "--help", "version"):
+        assert expected in plain_help
+
+    bare_proc = _run_installed_with_raw_env([], extra_env=extra)
+    assert bare_proc.returncode == USAGE_ERROR, bare_proc.stderr
+    assert bare_proc.stderr == ""
+    assert "\x1b[" in bare_proc.stdout
+    plain_bare = ANSI_ESCAPE_RE.sub("", bare_proc.stdout)
+    assert len(plain_bare.splitlines()) > 1
+    for expected in ("Usage: pachinko-client", "--version", "--help", "version"):
+        assert expected in plain_bare
+
+    for ver_args in (["--version"], ["version"]):
+        ver_proc = _run_installed_with_raw_env(ver_args, extra_env=extra)
+        assert ver_proc.returncode == 0, ver_proc.stderr
+        assert ver_proc.stderr == ""
+        assert "\x1b[" not in ver_proc.stdout
+        assert ver_proc.stdout == version_line()
+
+    unknown_proc = _run_installed_with_raw_env(["no-such-command"], extra_env=extra)
+    assert unknown_proc.returncode == USAGE_ERROR
+    assert unknown_proc.stdout == ""
+    assert "\x1b[" in unknown_proc.stderr
+    plain_err = ANSI_ESCAPE_RE.sub("", unknown_proc.stderr)
+    assert "Usage: pachinko-client" in plain_err
+    assert "No such command 'no-such-command'." in plain_err
+
+
+@pytest.mark.parametrize(
+    "extra_env",
+    [
+        None,
+        {"NO_COLOR": "1"},
+        {"FORCE_COLOR": "1", "_TYPER_FORCE_DISABLE_TERMINAL": "1"},
+    ],
+)
+def test_installed_help_and_errors_are_plain_when_colour_disabled(
+    extra_env: dict[str, str] | None,
+) -> None:
+    """Non-TTY clean runs and colour opt-out vars emit plain multi-line help and error text."""
+    help_proc = _run_installed_with_raw_env(["--help"], extra_env=extra_env)
+    assert help_proc.returncode == 0, help_proc.stderr
+    assert help_proc.stderr == ""
+    assert "\x1b[" not in help_proc.stdout
+    assert len(help_proc.stdout.splitlines()) > 1
+    for expected in ("Usage: pachinko-client", "--version", "--help", "version"):
+        assert expected in help_proc.stdout
+
+    unknown_proc = _run_installed_with_raw_env(["no-such-command"], extra_env=extra_env)
+    assert unknown_proc.returncode == USAGE_ERROR
+    assert unknown_proc.stdout == ""
+    assert "\x1b[" not in unknown_proc.stderr
+    assert "Usage: pachinko-client" in unknown_proc.stderr
+    assert "No such command 'no-such-command'." in unknown_proc.stderr

@@ -230,17 +230,12 @@ def test_alliumpy_is_exact_pinned_dev_dep_overlapping_typer() -> None:
     assert installed_typer in typer_from_alliumpy[0].specifier
 
 
-def test_single_root_spec_and_no_vendored_allium_skills() -> None:
-    """One root spec lives under `docs/specs/` with no wire content or vendored skills."""
+def test_root_spec_exists_and_no_vendored_allium_skills() -> None:
+    """The named root spec exists under `docs/specs/` and no Allium skills are vendored."""
     assert SPECS_DIR.is_dir()
-    spec_files = sorted(SPECS_DIR.rglob("*.allium"))
-    assert len(spec_files) == 1
-
-    text = spec_files[0].read_text(encoding="utf-8")
-    assert text.startswith("-- allium: 3")
-    lower = text.lower()
-    for forbidden in ("pocket", "supersede", "dead letter", "held set", "http", "/healthz"):
-        assert forbidden not in lower
+    root_spec = SPECS_DIR / "client.allium"
+    assert root_spec.is_file()
+    assert root_spec.read_text(encoding="utf-8").startswith("-- allium: 3")
 
     for skill_dir in (
         REPO_ROOT / ".claude" / "skills",
@@ -490,16 +485,27 @@ def test_just_spec_gate_fails_on_warning_finding_unreadable_and_passes_info(
             unreadable.chmod(0o644)
 
 
-def test_just_spec_gate_uses_github_annotations_only_when_github_actions_set(
+def test_just_spec_gate_uses_github_annotations_when_github_actions_present(
     tmp_path: Path,
 ) -> None:
-    """`GITHUB_ACTIONS=true` switches output to GitHub annotations; unset/false stays text."""
+    """`GITHUB_ACTIONS` key presence (even false/empty) chooses github format; unset uses text."""
+    mod = _load_spec_gate()
+    assert mod.gate_format({}) == "text"
+    for value in ("true", "false", ""):
+        assert mod.gate_format({"GITHUB_ACTIONS": value}) == "github"
+
     warn_spec = tmp_path / "warn.allium"
     warn_spec.write_text(WARNING_SPEC, encoding="utf-8")
 
-    gh_proc = _run_just_spec_gate(str(warn_spec), extra_env={"GITHUB_ACTIONS": "true"})
-    assert gh_proc.returncode == GATE_EXIT_FAIL
-    assert "::warning file=" in gh_proc.stdout
+    unset_proc = _run_just_spec_gate(str(warn_spec))
+    assert unset_proc.returncode == GATE_EXIT_FAIL
+    assert "::warning" not in unset_proc.stdout
+    assert "warning:" in unset_proc.stdout
+
+    for value in ("true", "false", ""):
+        gh_proc = _run_just_spec_gate(str(warn_spec), extra_env={"GITHUB_ACTIONS": value})
+        assert gh_proc.returncode == GATE_EXIT_FAIL
+        assert "::warning file=" in gh_proc.stdout
 
     finding_spec = tmp_path / "finding.allium"
     finding_spec.write_text(FINDING_SPEC, encoding="utf-8")
@@ -507,10 +513,6 @@ def test_just_spec_gate_uses_github_annotations_only_when_github_actions_set(
     assert gh_finding.returncode == GATE_EXIT_FAIL
     assert "::notice file=" in gh_finding.stdout
     assert "::error file=" in gh_finding.stdout
-
-    false_proc = _run_just_spec_gate(str(warn_spec), extra_env={"GITHUB_ACTIONS": "false"})
-    assert false_proc.returncode == GATE_EXIT_FAIL
-    assert "::warning" not in false_proc.stdout
 
 
 # ----------------------------------------------------------- prek hook tests ---

@@ -52,12 +52,9 @@ def resolve_alliumpy() -> str:
 
 
 def gate_format(env: Mapping[str, str] | None = None) -> str:
-    """Return `github` when `GITHUB_ACTIONS` is set (and not false/0), else `text`."""
+    """Return `github` when `GITHUB_ACTIONS` is present in the environment, else `text`."""
     source = os.environ if env is None else env
-    raw = source.get("GITHUB_ACTIONS", "").strip()
-    if raw and raw.lower() not in {"false", "0"}:
-        return "github"
-    return "text"
+    return "github" if "GITHUB_ACTIONS" in source else "text"
 
 
 def build_gate_command(

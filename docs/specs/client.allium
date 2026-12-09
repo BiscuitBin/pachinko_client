@@ -5,15 +5,14 @@
 
 entity PackageRelease {
     version: String
-    version_banner: String
 }
 
 entity CliInvocation {
     action: version_option | version_command | help_option | no_arguments | unknown_command
     outcome: succeeded | usage_error
     exit_code: Integer
-    stdout: String
-    stderr: String
+    stdout_kind: version_banner | help_text | none
+    stderr_kind: error_text | none
 
     invariant SucceededExitsZero {
         outcome = succeeded implies exit_code = 0
@@ -56,19 +55,36 @@ surface CliSurface {
         InvokeWithoutArguments(operator)
         InvokeUnknownCommand(operator)
 
-    @guarantee PlainTextCliOutput
-        -- CLI help and version output remain plain text even when terminal color variables are set.
+    @guarantee VersionBannerOutput
+        -- --version and version emit `pachinko-client <version>` on stdout as plain text
+        -- without ANSI escapes and with empty stderr, regardless of terminal colour variables.
+
+    @guarantee HelpContent
+        -- --help and bare invocations with no arguments emit multi-line usage text on stdout
+        -- (with empty stderr) containing `Usage: pachinko-client`, `--version`, `--help`, and `version`;
+        -- when FORCE_COLOR=1, PY_COLORS=1, or GITHUB_ACTIONS=true is set without terminal-disable
+        -- overrides, rich formatting emits ANSI colour escape sequences across the help layout.
+
+    @guarantee UnknownCommandErrorContent
+        -- Unknown commands emit multi-line error text on stderr (with empty stdout) containing
+        -- `Usage: pachinko-client` and `No such command '<command>'.`; rich formatting may emit
+        -- ANSI colour escape sequences when terminal colour variables are set.
+
+    @guarantee ColourOptOut
+        -- In non-TTY invocations without terminal colour variables (or with NO_COLOR=1 alone or
+        -- _TYPER_FORCE_DISABLE_TERMINAL=1), help and error output omit ANSI escape sequences.
 }
 
 rule RequestVersion {
     when: RequestVersion(operator, release, action)
     requires: action in {version_option, version_command}
+    requires: release.version != ""
     ensures: CliInvocation.created(
         action: action,
         outcome: succeeded,
         exit_code: 0,
-        stdout: release.version_banner,
-        stderr: ""
+        stdout_kind: version_banner,
+        stderr_kind: none
     )
 }
 
@@ -78,8 +94,8 @@ rule RequestHelp {
         action: help_option,
         outcome: succeeded,
         exit_code: 0,
-        stdout: "Usage: pachinko-client [OPTIONS] COMMAND [ARGS]...",
-        stderr: ""
+        stdout_kind: help_text,
+        stderr_kind: none
     )
 }
 
@@ -89,8 +105,8 @@ rule InvokeWithoutArguments {
         action: no_arguments,
         outcome: usage_error,
         exit_code: 2,
-        stdout: "Usage: pachinko-client [OPTIONS] COMMAND [ARGS]...",
-        stderr: ""
+        stdout_kind: help_text,
+        stderr_kind: none
     )
 }
 
@@ -100,7 +116,7 @@ rule InvokeUnknownCommand {
         action: unknown_command,
         outcome: usage_error,
         exit_code: 2,
-        stdout: "",
-        stderr: "No such command"
+        stdout_kind: none,
+        stderr_kind: error_text
     )
 }
