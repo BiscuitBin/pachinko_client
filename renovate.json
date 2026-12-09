@@ -7,6 +7,15 @@
   ],
   "dependencyDashboardApproval": true,
   "automerge": false,
+  "updateNotScheduled": false,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "dependencyDashboardApproval": true,
+    "schedule": [
+      "* 0-3 * * 1"
+    ],
+    "automerge": false
+  },
   "pyenv": {
     "enabled": false
   },

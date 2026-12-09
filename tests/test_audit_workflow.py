@@ -49,6 +49,30 @@ def _strip_yaml_comments(text: str) -> str:
     return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
 
 
+def _unpin_external_action(text: str, action_repo: str) -> str:
+    """Replace the current SHA pin for `action_repo` with an unpinned major version tag."""
+    pattern = re.compile(
+        rf"(^\s*-?\s*uses:\s*{re.escape(action_repo)})@[0-9a-f]{{40}}\s+#\s*(v\d+)[^\n]*",
+        re.MULTILINE,
+    )
+    mutated, count = pattern.subn(r"\1@\2", text)
+    assert count > 0, f"expected SHA-pinned reference to {action_repo!r}"
+    return mutated
+
+
+def _bump_external_action_pins(text: str) -> str:
+    """Simulate Renovate bumping every SHA-pinned external `uses:` line to a new SHA and tag."""
+    hex_sha_len = 40
+    bumped_sha = "f" * hex_sha_len
+    pattern = re.compile(
+        r"(^\s*-?\s*uses:\s*[^@\s#]+)@[0-9a-f]{40}(\s+#\s*v)\d+(?:\.\d+)*([^\n]*)",
+        re.MULTILINE,
+    )
+    bumped, count = pattern.subn(rf"\g<1>@{bumped_sha}\g<2>99.0.0\g<3>", text)
+    assert count > 0, "expected at least one SHA-pinned external action"
+    return bumped
+
+
 def _extract_recipe_block(justfile_text: str, recipe_name: str) -> str | None:
     """Extract the body of one top-level Justfile recipe, or None if missing."""
     lines = justfile_text.splitlines()
@@ -330,13 +354,9 @@ def test_audit_workflow_exists_and_meets_invariants() -> None:
     assert _validate_audit_workflow_text(raw, ci_raw) == []
 
 
-def test_audit_workflow_validator_catches_regressions() -> None:
-    """Negative controls prove audit workflow checks reject weakened configs."""
-    assert AUDIT_WORKFLOW.is_file(), f"missing {AUDIT_WORKFLOW}"
-    healthy = AUDIT_WORKFLOW.read_text(encoding="utf-8")
-    ci_healthy = CI_WORKFLOW.read_text(encoding="utf-8")
-
-    mutations = (
+def _audit_workflow_mutations(healthy: str) -> tuple[str, ...]:
+    """Build negative-control mutations derived from an arbitrary healthy audit workflow."""
+    return (
         healthy.replace("name: Vulnerability Audit", "name: CI"),
         healthy.replace("  pull_request:\n", ""),
         healthy.replace("  workflow_dispatch:\n", ""),
@@ -346,10 +366,7 @@ def test_audit_workflow_validator_catches_regressions() -> None:
         healthy.replace("contents: read", "contents: write"),
         healthy.replace("persist-credentials: false", "persist-credentials: true"),
         healthy.replace("run: just audit", "env:\n          TOK: ${{ secrets.AUDIT_TOK }}"),
-        healthy.replace(
-            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
-            "actions/checkout@v7",
-        ),
+        _unpin_external_action(healthy, "actions/checkout"),
         healthy.replace(
             "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
             "cancel-in-progress: true",
@@ -362,12 +379,38 @@ def test_audit_workflow_validator_catches_regressions() -> None:
             "run: echo ${{ github.ref }} && just audit",
         ),
     )
-    for mutated in mutations:
+
+
+def test_audit_workflow_validator_catches_regressions() -> None:
+    """Negative controls prove audit workflow checks reject weakened configs."""
+    assert AUDIT_WORKFLOW.is_file(), f"missing {AUDIT_WORKFLOW}"
+    healthy = AUDIT_WORKFLOW.read_text(encoding="utf-8")
+    ci_healthy = CI_WORKFLOW.read_text(encoding="utf-8")
+
+    for mutated in _audit_workflow_mutations(healthy):
         assert mutated != healthy
         assert _validate_audit_workflow_text(mutated, ci_healthy)
 
     ci_mutated = ci_healthy.replace("needs: [gate]", "needs: [gate, audit]")
     assert _validate_audit_workflow_text(healthy, ci_mutated)
+
+
+def test_audit_workflow_allows_simulated_renovate_pin_bump() -> None:
+    """Valid Renovate action pin bumps pass validation and unpinned mutations still fail."""
+    healthy = AUDIT_WORKFLOW.read_text(encoding="utf-8")
+    ci_healthy = CI_WORKFLOW.read_text(encoding="utf-8")
+    bumped = _bump_external_action_pins(healthy)
+
+    assert bumped != healthy
+    assert _validate_audit_workflow_text(bumped, ci_healthy) == []
+
+    unpinned = _unpin_external_action(bumped, "actions/checkout")
+    assert unpinned != bumped
+    assert _validate_audit_workflow_text(unpinned, ci_healthy)
+
+    for mutated in _audit_workflow_mutations(bumped):
+        assert mutated != bumped
+        assert _validate_audit_workflow_text(mutated, ci_healthy)
 
 
 def test_justfile_audit_validator_catches_regressions() -> None:

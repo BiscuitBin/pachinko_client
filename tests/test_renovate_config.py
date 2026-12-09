@@ -95,6 +95,23 @@ def _check_lockfile_maintenance(data: dict[str, object]) -> list[str]:
     return errors
 
 
+def _check_vulnerability_alerts(data: dict[str, object]) -> list[str]:
+    """Ensure Renovate vulnerability alerts cannot bypass approval, schedule, or automerge."""
+    vuln = data.get("vulnerabilityAlerts")
+    if not isinstance(vuln, dict):
+        return ["vulnerabilityAlerts must be configured as an object"]
+    if vuln.get("enabled") is False:
+        return []
+    errors: list[str] = []
+    if vuln.get("dependencyDashboardApproval") is not True:
+        errors.append("vulnerabilityAlerts.dependencyDashboardApproval must be true")
+    if vuln.get("automerge") is not False:
+        errors.append("vulnerabilityAlerts.automerge must be false")
+    if not _has_early_monday_schedule(vuln):
+        errors.append("vulnerabilityAlerts must use early-Monday schedule")
+    return errors
+
+
 def _check_top_level_policy(data: dict[str, object]) -> list[str]:
     """Validate schema, approval, schedule, automerge, pyenv, and lockFileMaintenance rules."""
     errors: list[str] = []
@@ -109,6 +126,8 @@ def _check_top_level_policy(data: dict[str, object]) -> list[str]:
         errors.append("dependencyDashboardApproval must be true")
     if data.get("automerge") is not False:
         errors.append("automerge must be false")
+    if data.get("updateNotScheduled") is not False:
+        errors.append("updateNotScheduled must be false")
     if not _has_early_monday_schedule(data):
         errors.append("top-level config must specify early-Monday schedule")
 
@@ -124,6 +143,7 @@ def _check_top_level_policy(data: dict[str, object]) -> list[str]:
 
     errors.extend(_check_required_managers_enabled(data))
     errors.extend(_check_lockfile_maintenance(data))
+    errors.extend(_check_vulnerability_alerts(data))
     return errors
 
 
@@ -414,6 +434,12 @@ def test_renovate_config_validator_catches_regressions() -> None:
     mutations = [
         mutate(lambda d: d.update({"dependencyDashboardApproval": False})),
         mutate(lambda d: d.update({"automerge": True})),
+        mutate(lambda d: d.update({"updateNotScheduled": True})),
+        mutate(lambda d: d.pop("updateNotScheduled")),
+        mutate(lambda d: d.pop("vulnerabilityAlerts")),
+        mutate(lambda d: d["vulnerabilityAlerts"].update({"dependencyDashboardApproval": False})),
+        mutate(lambda d: d["vulnerabilityAlerts"].update({"automerge": True})),
+        mutate(lambda d: d["vulnerabilityAlerts"].update({"schedule": ["* * * * *"]})),
         mutate(lambda d: d.update({"extends": ["config:recommended"]})),
         mutate(lambda d: d.update({"pyenv": {"enabled": True}})),
         mutate(lambda d: d.pop("pyenv")),

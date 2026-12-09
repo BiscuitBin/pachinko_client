@@ -53,7 +53,7 @@ Run `just initialize` again afterward to return `.venv` to the default Python ve
 
 ### Updating dependencies
 
-Automated dependency updates arrive through [Renovate](renovate.json) on an early-Monday UTC schedule (`schedule:earlyMondays`), waiting on Dependency Dashboard approval with automerge disabled (`automerge: false`). Renovate tracks:
+Automated dependency updates (including security remediation suggestions via `vulnerabilityAlerts`) arrive through [Renovate](renovate.json) on an early-Monday UTC schedule (`schedule:earlyMondays` with `updateNotScheduled: false`), waiting on Dependency Dashboard approval with automerge disabled (`automerge: false`). Renovate tracks:
 
 - runtime dependencies, dev dependencies, and the `hatchling` build-backend pin in [pyproject.toml](pyproject.toml), plus weekly [uv.lock](uv.lock) lockfile maintenance;
 - third-party `prek` hook commit SHAs (keeping `# vX.Y.Z` version annotations) in [.pre-commit-config.yaml](.pre-commit-config.yaml) and [.pre-commit-fix.yaml](.pre-commit-fix.yaml);
