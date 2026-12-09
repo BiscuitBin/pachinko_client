@@ -22,6 +22,10 @@ __pycache__/
 .ruff_cache/
 # Per-worktree uv virtual environment.
 .venv/
+# Coverage data file (if coverage is invoked outside `just coverage`).
+.coverage
+# Parallel coverage data files from subprocess runs.
+.coverage.*
 
 # Wheel and sdist distribution outputs.
 dist/

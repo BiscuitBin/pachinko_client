@@ -43,6 +43,7 @@ Add each new record to the index below.
 | [0007](0007-typer-out-of-library-import.md) | Keep Typer out of the library import |
 | [0008](0008-pact-contract-testing.md) | Pact consumer contracts instead of a live server |
 | [0009](0009-respx2-for-client-http-faking.md) | `respx2` for client-side HTTP transport faking |
+| [0010](0010-coverage-and-wheel-smoke.md) | Coverage floor and offline wheel smoke test |
 
 ### Planned records (owned by other bootstrap tickets)
 
