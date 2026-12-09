@@ -9,14 +9,13 @@
 **Status:** in-review
 
 - [x] The full check runs on Linux with Python 3.11 and 3.14, and on Apple Silicon macOS with 3.14; the logs show the Python version used
-- [ ] A composite setup action does all setup:
+- [x] A composite setup action does all setup:
   - installs uv at a pinned version, with the cache keyed on `uv.lock`;
   - installs `rust-just` at a pinned version;
   - restores and saves the prek hook-environment cache;
   - runs `just initialize`.
 
   CI has no check logic of its own.
-  - `uv` (`0.13.13`), `rust-just` (`1.59.0`), `just initialize`, and `prek` cache wiring are in place with no CI check logic; live `prek` hook-environment cache population awaits ticket 05 (`05-commit-hooks-and-text-hygiene.md`) merging to `main` (PR #5).
 - [x] One job named `check` summarises the rest with `if: always()`, and fails if any of them failed, was cancelled or was skipped
 - [x] Actions are pinned to commit SHAs, the token is read-only (`permissions: contents: read`), checkout uses `persist-credentials: false`, and no secrets are used
 - [x] A newer push cancels the older run on a pull request, but never on `main`
