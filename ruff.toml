@@ -1,0 +1,40 @@
+# Match the package's minimum supported Python version.
+target-version = "py311"
+line-length = 99
+src = ["src", "tests"]
+
+[lint]
+# Check every rule so new Python code cannot silently escape a rule family.
+select = ["ALL"]
+ignore = [
+  "COM812", # Conflicts with the formatter's trailing-comma handling.
+  "ISC001", # Conflicts with the formatter's string layout.
+]
+
+[lint.pydocstyle]
+convention = "google"
+
+[lint.flake8-copyright]
+# CPY001 stays on: every Python file opens with the project's notice (see below).
+# Anchored at the start of the file (after an optional shebang), with the holder spelled out.
+notice-rgx = "\\A(#!.*\\n)?# Copyright \\d{4}(-\\d{4})? Steven Cutting\\n# SPDX-License-Identifier: Apache-2\\.0\\n"
+
+[lint.flake8-tidy-imports]
+# Absolute imports only, so a module reads the same wherever it is moved.
+ban-relative-imports = "all"
+
+[lint.per-file-ignores]
+"tests/**" = [
+  "S101",   # Assertions are how pytest states the contract.
+  "INP001", # Tests are discovered without an importable test package.
+  "S603",   # Tests run sys.executable and the installed command, fixed arguments, no shell.
+]
+"scripts/**" = [
+  "INP001", # Repository scripts are standalone, not an importable package.
+  "S603",   # Scripts invoke fixed git and just commands without a shell.
+]
+
+# ruff also formats Python blocks inside Markdown; exclude Markdown so
+# `just format` never rewrites prose or tickets.
+[format]
+exclude = ["*.md"]
