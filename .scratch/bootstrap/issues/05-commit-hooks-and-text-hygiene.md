@@ -1,0 +1,80 @@
+# 05: Commit hooks and text hygiene
+
+**What to build:** Committing runs fast checks on the change, and `just check` runs the same checks across the whole repo, so problems surface before CI. The setup follows smolquint (`BiscuitBin/smolquint` at `bd39898`).
+
+**Constraints:** Do not depend on or copy from biscuit-games-tooling. No pachinko wire behaviour yet. Pushing, opening pull requests and changing GitHub settings each need the maintainer's authorization.
+
+**Blocked by:** 01 (Installable client and CLI behind one green check)
+
+**Status:** ready-for-agent
+
+## Hooks
+
+- [ ] prek runs the hooks. It is an exact-pinned dev dependency, and every third-party hook is pinned to a 40-character commit SHA with a `# vX.Y.Z` comment
+- [ ] There are two configs:
+  - `.pre-commit-config.yaml` only reports.
+  - `.pre-commit-fix.yaml` holds the repairs. It is never installed as a hook and runs only through `just fix`, twice, after `just format`. Its repairs are end-of-file-fixer, mixed-line-ending `--fix=lf`, trailing-whitespace `--markdown-linebreak-ext=md`, and markdownlint-cli2 `--fix`.
+- [ ] The report-only config excludes `.git/`, `.venv/`, `ai_tmp/`, `build/`, `dist/` and `uv.lock`. It runs:
+  - local `py-lint` and `py-typecheck` hooks that call `just`, with `pass_filenames: false`, limited to Python files and their config file;
+  - builtins: check-added-large-files `--maxkb=768 --enforce-all`, check-case-conflict, check-executables-have-shebangs, check-json, check-jsonc, check-merge-conflict `--assume-in-merge`, check-shebang-scripts-are-executable, check-toml, check-yaml, detect-private-key;
+  - editorconfig-checker from its own repository (not the npm wrapper), limited to `types: [text]`;
+  - markdownlint-cli2;
+  - typos with `args: [--force-exclude]`, which overrides upstream's `--write-changes` so it only reports;
+  - lychee, offline, with `LYCHEE_VERSION=<version>` as the first argument, matching the rev comment. Without it the hook runs `git describe` against this repo at commit time and fails;
+  - shellcheck (shellcheck-py);
+  - actionlint, limited to `^\.github/workflows/.*\.ya?ml$`;
+  - gitleaks through `gitleaks dir --redact` over the files prek passes.
+- [ ] A decision record explains why gitleaks and not ripsecrets: upstream ripsecrets prints the secret it found and has no redaction option. If gitleaks can't redact either, choose another scanner and record why
+- [ ] If ticket 06 has landed, a local `spec-gate` hook runs `just spec-gate` when a `.allium` file changes, with `pass_filenames: false`. Otherwise 06 adds it
+- [ ] If the decisions folder doesn't exist yet (ticket 03 owns its index), create it with the short Status, Context, Decision, Consequences format, and add this ticket's record so 03 can index it
+- [ ] `just lint` runs prek over all files and is part of `just check`
+- [ ] `just initialize` prepares every hook environment (including lychee's), so `just check` stays offline
+- [ ] Commits from the primary checkout and from a secondary worktree both run the hooks, and deleting a worktree doesn't break commits elsewhere. smolquint's hook installer sets `--hook-command "env -u VIRTUAL_ENV uv run --frozen --offline --no-sync prek"`
+- [ ] The existing tickets pass the text hooks
+
+## Text-tool configs (state these exactly)
+
+`.editorconfig`:
+
+- `[*]`: `charset = utf-8`, `end_of_line = lf`, `indent_style = space`, `indent_size = 2`, `insert_final_newline = true`, `trim_trailing_whitespace = true`
+- `[Justfile]` and `[*.{py,pyi}]`: `indent_size = 4`
+- `[Makefile]`: `indent_style = tab`, `indent_size = unset`
+- `[LICENSE]` and `[*.allium]`: `indent_size = unset`
+- `[*.md]`: `indent_size = unset`, `trim_trailing_whitespace = false`
+
+`.markdownlint-cli2.jsonc`. Keep the reason comments. Omit `"globs"` so only the files prek passes are checked:
+
+```jsonc
+{
+  "config": {
+    "default": true,
+    "MD013": false,                              // Prose is not wrapped to a column width.
+    "MD024": { "siblings_only": true },          // Repeated subheadings under different parents.
+    "MD025": { "front_matter_title": "" },       // Frontmatter title plus a level-one body heading.
+    "MD033": { "allowed_elements": ["br", "important"] }, // AGENTS.md may use <important if> blocks.
+    "MD041": false                               // The first line need not be a level-one heading.
+  },
+  "ignores": [".venv", "ai_tmp", "dist", "build"]
+}
+```
+
+`_typos.toml`:
+
+```toml
+[files]
+extend-exclude = [".venv/", "ai_tmp/", "build/", "dist/", "uv.lock"]
+```
+
+`lychee.toml`. Caching is off so offline runs never write a cache into the worktree:
+
+```toml
+cache = false
+max_retries = 2
+max_concurrency = 8
+timeout = 20
+accept = [200, 204, 206, 429]
+exclude_path = [".git", ".venv", "ai_tmp", "build", "dist"]
+```
+
+- [ ] The configs above are in place; any word added to typos or any extra exclude carries a reason comment
+- [ ] The hand-back shows a commit blocked by a lint error, and one blocked by a fake secret, with the secret not printed

@@ -1,0 +1,23 @@
+# 09: CI on Linux and macOS
+
+**What to build:** Every pull request and every push to `main` runs the same `just check` a contributor runs.
+
+**Constraints:** Do not depend on or copy from biscuit-games-tooling. No pachinko wire behaviour yet. Pushing, opening pull requests and changing GitHub settings each need the maintainer's authorization.
+
+**Blocked by:** 01 (Installable client and CLI behind one green check), 08 (Create the GitHub repository)
+
+**Status:** ready-for-agent
+
+- [ ] The full check runs on Linux with Python 3.11 and 3.14, and on Apple Silicon macOS with 3.14; the logs show the Python version used
+- [ ] A composite setup action does all setup:
+  - installs uv at a pinned version, with the cache keyed on `uv.lock`;
+  - installs `rust-just` at a pinned version;
+  - restores and saves the prek hook-environment cache;
+  - runs `just initialize`.
+
+  CI has no check logic of its own.
+- [ ] One job named `check` summarises the rest with `if: always()`, and fails if any of them failed, was cancelled or was skipped
+- [ ] Actions are pinned to commit SHAs, the token is read-only (`permissions: contents: read`), checkout uses `persist-credentials: false`, and no secrets are used
+- [ ] A newer push cancels the older run on a pull request, but never on `main`
+- [ ] When the spec gate exists (ticket 06), its findings show as GitHub annotations through `just check`, with no extra CI step
+- [ ] The hand-back links a green pull request run and one that a deliberate failure turned red
