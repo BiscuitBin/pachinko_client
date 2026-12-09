@@ -20,6 +20,7 @@ CHECK_SCRIPT = REPO_ROOT / "scripts" / "check.py"
 USES_PIN_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)(.*)$")
 SHA_USES_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 VERSION_COMMENT_RE = re.compile(r"#\s*v\d+(?:\.\d+)*\b")
+RUN_HEADER_RE = re.compile(r"^(?P<indent>\s*)(?:-\s*)?run:\s*(?P<rest>.*)$")
 HEX_SHA_LEN = 40
 REQUIRED_CHECK_STATUSES = ("'failure'", "'cancelled'", "'skipped'")
 EXPECTED_MATRIX = (
@@ -44,6 +45,44 @@ DISALLOWED_DIRECT_CI_TOOLS = (
 def _strip_yaml_comments(text: str) -> str:
     """Return lines without whole-line `#` comments for structural inspection."""
     return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def _find_run_block_expressions(text: str) -> list[str]:
+    """Detect `${{ ... }}` interpolation inside single-line or multiline `run:` blocks."""
+    errors: list[str] = []
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if line.lstrip().startswith("#"):
+            idx += 1
+            continue
+        match = RUN_HEADER_RE.match(line)
+        if match is None:
+            idx += 1
+            continue
+        rest = match.group("rest").strip()
+        if "${{" in rest:
+            errors.append(f"line {idx + 1}: run step must not interpolate GitHub expressions")
+        if rest.startswith(("|", ">")):
+            base_indent = len(match.group("indent"))
+            idx += 1
+            while idx < len(lines):
+                body_line = lines[idx]
+                if not body_line.strip():
+                    idx += 1
+                    continue
+                body_indent = len(body_line) - len(body_line.lstrip())
+                if body_indent <= base_indent:
+                    break
+                if "${{" in body_line:
+                    errors.append(
+                        f"line {idx + 1}: multiline run must not interpolate GitHub expressions"
+                    )
+                idx += 1
+            continue
+        idx += 1
+    return errors
 
 
 def _validate_external_action_pins(text: str) -> list[str]:
@@ -162,8 +201,7 @@ def _validate_ci_check_job(body: str) -> list[str]:
     )
     if not re.search(r"if:\s*always\(\)\s*&&", body):
         errors.append("check failure step must evaluate under always()")
-    if re.search(r"^\s*run:\s*.*\$\{\{", body, re.MULTILINE):
-        errors.append("run steps must not interpolate GitHub expressions directly")
+    errors.extend(_find_run_block_expressions(body))
     return errors
 
 
@@ -227,7 +265,7 @@ def _validate_setup_action_text(text: str) -> list[str]:
             "setup action must run 'just initialize'",
         ),
     )
-    errors = _validate_external_action_pins(text)
+    errors = [*_validate_external_action_pins(text), *_find_run_block_expressions(body)]
     errors.extend(msg for ok, msg in checks if not ok)
     return errors
 
@@ -255,32 +293,31 @@ def test_ci_workflow_validator_catches_regressions() -> None:
     assert CI_WORKFLOW.is_file(), f"missing {CI_WORKFLOW}"
     healthy = CI_WORKFLOW.read_text(encoding="utf-8")
 
-    unpinned = healthy.replace(
-        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
-        "actions/checkout@v7",
+    mutations = (
+        healthy.replace(
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+            "actions/checkout@v7",
+        ),
+        healthy.replace("persist-credentials: false", "persist-credentials: true"),
+        healthy.replace("contents: read", "contents: write"),
+        healthy.replace("run: just check", "env:\n          TOK: ${{ secrets.MY_SECRET }}"),
+        healthy.replace(
+            "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+            "cancel-in-progress: true",
+        ),
+        healthy.replace("python-version: '3.11'", "python-version: '3.12'"),
+        healthy.replace("os: macos-latest", "os: ubuntu-latest"),
+        healthy.replace("    if: always()\n", ""),
+        healthy.replace(" || contains(needs.*.result, 'skipped')", ""),
+        healthy.replace("run: just check", "run: pytest"),
+        healthy.replace(
+            '"$NEEDED_RESULTS"',
+            "\"${{ join(needs.*.result, ', ') }}\"",
+        ),
     )
-    assert _validate_ci_workflow_text(unpinned)
-
-    no_persist_false = healthy.replace("persist-credentials: false", "persist-credentials: true")
-    assert _validate_ci_workflow_text(no_persist_false)
-
-    write_perm = healthy.replace("contents: read", "contents: write")
-    assert _validate_ci_workflow_text(write_perm)
-
-    cancel_main = healthy.replace(
-        "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
-        "cancel-in-progress: true",
-    )
-    assert _validate_ci_workflow_text(cancel_main)
-
-    dropped_always = healthy.replace("    if: always()\n", "")
-    assert _validate_ci_workflow_text(dropped_always)
-
-    dropped_skipped = healthy.replace(" || contains(needs.*.result, 'skipped')", "")
-    assert _validate_ci_workflow_text(dropped_skipped)
-
-    direct_pytest = healthy.replace("run: just check", "run: pytest")
-    assert _validate_ci_workflow_text(direct_pytest)
+    for mutated in mutations:
+        assert mutated != healthy
+        assert _validate_ci_workflow_text(mutated)
 
 
 def test_setup_action_validator_catches_regressions() -> None:
@@ -288,25 +325,23 @@ def test_setup_action_validator_catches_regressions() -> None:
     assert SETUP_ACTION.is_file(), f"missing {SETUP_ACTION}"
     healthy = SETUP_ACTION.read_text(encoding="utf-8")
 
-    unpinned_just = re.sub(
-        r"rust-just==\d+\.\d+\.\d+",
-        "rust-just",
-        healthy,
+    mutations = (
+        re.sub(r"rust-just==\d+\.\d+\.\d+", "rust-just", healthy),
+        re.sub(r"version:\s*['\"]\d+\.\d+\.\d+['\"]", "version: 'latest'", healthy),
+        healthy.replace("cache-dependency-glob: uv.lock", "cache-dependency-glob: pyproject.toml"),
+        healthy.replace("PREK_HOME=$HOME/.cache/prek", "PREK_HOME=.prek"),
+        healthy.replace(
+            "run: just initialize",
+            "env:\n        GITHUB_TOKEN: ${{ github.token }}\n      run: just initialize",
+        ),
+        healthy.replace(
+            "run: just initialize",
+            "run: UV_PYTHON=${{ inputs.python-version }} just initialize",
+        ),
     )
-    assert _validate_setup_action_text(unpinned_just)
-
-    unpinned_uv = re.sub(
-        r"version:\s*['\"]\d+\.\d+\.\d+['\"]",
-        "version: 'latest'",
-        healthy,
-    )
-    assert _validate_setup_action_text(unpinned_uv)
-
-    with_secret = healthy.replace(
-        "run: just initialize",
-        "env:\n        GITHUB_TOKEN: ${{ secrets.TOKEN }}\n      run: just initialize",
-    )
-    assert _validate_setup_action_text(with_secret)
+    for mutated in mutations:
+        assert mutated != healthy
+        assert _validate_setup_action_text(mutated)
 
 
 @pytest.mark.parametrize("github_actions_val", ["true", None])
