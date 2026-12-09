@@ -2,12 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared pytest fixtures for HTTP harnesses and structured-concurrency enforcement."""
 
+import functools
+import gc
 import inspect
 import sys
-from collections.abc import Generator, Iterable, Iterator, Sequence
+import warnings
+from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 
+import anyio.lowlevel
 import pytest
 import respx2
 
@@ -16,12 +21,17 @@ from pact_harness import PactHarness, managed_pact_harness
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACTS_DIR = REPO_ROOT / "pacts"
 _CALL_PASSED_KEY: pytest.StashKey[bool] = pytest.StashKey()
+_ACTUAL_BACKEND_KEY: pytest.StashKey[str] = pytest.StashKey()
 
 EXPECTED_BACKENDS: frozenset[str] = frozenset({"asyncio", "trio"})
 PROTECTED_FIXTURE_NAMES: frozenset[str] = frozenset(
     {"anyio_backend", "anyio_backend_name", "anyio_backend_options"}
 )
 ANYIO_PLUGIN_MODULE = "anyio.pytest_plugin"
+_BACKEND_CLASS_NAMES: dict[str, str] = {
+    "AsyncIOBackend": "asyncio",
+    "TrioBackend": "trio",
+}
 
 LogicalTestKey = tuple[str, str, tuple[tuple[str, int], ...]]
 
@@ -42,6 +52,11 @@ def _state(session: pytest.Session) -> _BackendAuditState:
     if _AUDIT_KEY not in session.config.stash:
         session.config.stash[_AUDIT_KEY] = _BackendAuditState()
     return session.config.stash[_AUDIT_KEY]
+
+
+def _running_anyio_backend() -> str:
+    backend_cls = anyio.lowlevel.current_token().backend_class
+    return _BACKEND_CLASS_NAMES.get(backend_cls.__name__, backend_cls.__name__)
 
 
 def _parse_argnames(raw_argnames: object) -> list[str]:
@@ -122,6 +137,26 @@ def _inspect_item(item: pytest.Item, state: _BackendAuditState) -> None:
     state.expected.setdefault(key, f"{key[0]}::{key[1]}")
 
 
+def _collect_leaked_coroutines(errors: list[str]) -> None:
+    """Detect un-awaited coroutines still alive or finalized at session end."""
+    for obj in gc.get_objects():
+        if inspect.iscoroutine(obj) and inspect.getcoroutinestate(obj) == inspect.CORO_CREATED:
+            qualname = getattr(obj, "__qualname__", repr(obj))
+            code = obj.cr_code
+            errors.append(
+                f"un-awaited coroutine {qualname!r} retained until session finish "
+                f"({code.co_filename}:{code.co_firstlineno})"
+            )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        gc.collect()
+    for warning in caught:
+        text = str(warning.message)
+        if "was never awaited" in text:
+            errors.append(f"un-awaited coroutine finalized at session finish: {text}")
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_finish(session: pytest.Session) -> None:
     """Check collected items and loaded plugins for backend overrides or local parametrization."""
@@ -166,6 +201,34 @@ def pytest_fixture_setup(
 
 
 @pytest.hookimpl(wrapper=True)
+def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> Generator[None, object, object]:
+    """Record the actual anyio backend inside the running coroutine before delegating."""
+    if not _is_async_test_item(pyfuncitem):
+        return (yield)
+
+    orig_obj = cast("Callable[..., Awaitable[object]]", pyfuncitem.obj)
+
+    @functools.wraps(orig_obj)
+    async def _audited_coro(*args: object, **kwargs: object) -> object:
+        actual_backend = _running_anyio_backend()
+        pyfuncitem.stash[_ACTUAL_BACKEND_KEY] = actual_backend
+        callspec = getattr(pyfuncitem, "callspec", None)
+        expected_label = callspec.params.get("anyio_backend") if callspec is not None else None
+        if isinstance(expected_label, str) and actual_backend != expected_label:
+            _state(pyfuncitem.session).errors.append(
+                f"{pyfuncitem.nodeid}: pytest labelled backend {expected_label!r} "
+                f"but coroutine ran on {actual_backend!r}"
+            )
+        return await orig_obj(*args, **kwargs)
+
+    pyfuncitem.obj = _audited_coro
+    try:
+        return (yield)
+    finally:
+        pyfuncitem.obj = orig_obj
+
+
+@pytest.hookimpl(wrapper=True)
 def pytest_runtest_makereport(
     item: pytest.Item,
     call: pytest.CallInfo[None],
@@ -177,15 +240,14 @@ def pytest_runtest_makereport(
         if _is_async_test_item(item) and not report.skipped:
             assert isinstance(item, pytest.Function)
             key = _logical_key(item)
-            callspec = getattr(item, "callspec", None)
-            backend = callspec.params.get("anyio_backend") if callspec is not None else None
-            if key is not None and isinstance(backend, str):
-                _state(item.session).executed.setdefault(key, set()).add(backend)
+            actual_backend = item.stash.get(_ACTUAL_BACKEND_KEY, None)
+            if key is not None and actual_backend is not None:
+                _state(item.session).executed.setdefault(key, set()).add(actual_backend)
     return report
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
-    """Fail the session if any override occurred or an async test missed a backend."""
+    """Fail the session on overrides, missed backends, or retained un-awaited coroutines."""
     del exitstatus
     state = _state(session)
     errors = list(dict.fromkeys(state.errors))
@@ -199,10 +261,11 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
                     f"async test {label} did not execute on all backends "
                     f"(ran={sorted(ran)}, missing={missing})"
                 )
+        _collect_leaked_coroutines(errors)
 
     if errors:
-        sys.stderr.write("\nStructured concurrency backend check failed:\n")
-        for line in errors:
+        sys.stderr.write("\nStructured concurrency check failed:\n")
+        for line in dict.fromkeys(errors):
             sys.stderr.write(f"  - {line}\n")
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
 

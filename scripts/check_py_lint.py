@@ -38,9 +38,10 @@ COPYRIGHT_FIXTURES: tuple[str, ...] = (
     "copyright_in_docstring.py",
 )
 
+PYTHON_SUFFIXES: frozenset[str] = frozenset({".py", ".pyi", ".pyw"})
 BANNED_NOQA_CODES: frozenset[str] = frozenset({"TID", "TID251", "CPY", "CPY001"})
-_NOQA_COMMENT_RE = re.compile(
-    r"^#\s*(?:(?:ruff|flake8)\s*:\s*)?noqa\s*:\s*(?P<rest>.+)$",
+_NOQA_DIRECTIVE_RE = re.compile(
+    r"#\s*(?:(?:ruff|flake8)\s*:\s*)?noqa\s*:\s*(?P<rest>[^\r\n#]*)",
     re.IGNORECASE,
 )
 _CODE_TOKEN_RE = re.compile(r"^(?:[A-Z]{1,8}[0-9]{1,4}|TID|CPY)$", re.IGNORECASE)
@@ -57,28 +58,16 @@ def _require_ruff() -> str:
     return resolved
 
 
-def _repo_python_files(repo_root: Path) -> list[Path]:
-    """List every Python file under src, tests, and scripts."""
-    files: list[Path] = []
-    for root_name in ("src", "tests", "scripts"):
-        root = repo_root / root_name
-        if root.is_dir():
-            files.extend(sorted(root.rglob("*.py")))
-    return files
-
-
 def _extract_noqa_codes(comment: str) -> list[str]:
-    """Extract rule codes from a `# noqa: ...` comment, stopping before prose."""
-    match = _NOQA_COMMENT_RE.match(comment.strip())
-    if match is None:
-        return []
-    rest = match.group("rest").strip()
+    """Extract rule codes from every `# noqa: ...` directive in a comment."""
     codes: list[str] = []
-    for raw_part in rest.replace(",", " ").split():
-        part = raw_part.strip()
-        if not _CODE_TOKEN_RE.match(part):
-            break
-        codes.append(part.upper())
+    for match in _NOQA_DIRECTIVE_RE.finditer(comment):
+        rest = match.group("rest").strip()
+        for raw_part in rest.replace(",", " ").split():
+            part = raw_part.strip()
+            if not _CODE_TOKEN_RE.match(part):
+                break
+            codes.append(part.upper())
     return codes
 
 
@@ -106,10 +95,10 @@ def check_noqa_suppressions(paths: Iterable[Path], repo_root: Path) -> list[str]
     return errors
 
 
-def check_ruff_discovered_files(ruff_bin: str, repo_root: Path) -> list[str]:
-    """Verify `ruff check --show-files .` includes every source root and excludes fixtures."""
+def _discover_ruff_files(ruff_bin: str, repo_root: Path) -> tuple[list[str], set[Path]]:
+    """Return any discovery errors and the resolved files returned by `ruff check --show-files`."""
     proc = subprocess.run(
-        [ruff_bin, "check", "--show-files", "."],
+        [ruff_bin, "check", "--show-files", "--config", str(repo_root / "ruff.toml"), "."],
         cwd=repo_root,
         capture_output=True,
         text=True,
@@ -117,16 +106,27 @@ def check_ruff_discovered_files(ruff_bin: str, repo_root: Path) -> list[str]:
     )
     if proc.returncode != 0:
         detail = (proc.stdout + proc.stderr).strip()
-        return [f"py-lint: ruff check --show-files failed (exit {proc.returncode}): {detail}"]
+        return [
+            f"py-lint: ruff check --show-files failed (exit {proc.returncode}): {detail}"
+        ], set()
 
     discovered = {
         Path(line.strip()).resolve() for line in proc.stdout.splitlines() if line.strip()
     }
-    errors = [
+    return [], discovered
+
+
+def check_ruff_discovered_files(ruff_bin: str, repo_root: Path) -> list[str]:
+    """Verify `ruff check --show-files .` includes every source root and excludes fixtures."""
+    errors, discovered = _discover_ruff_files(ruff_bin, repo_root)
+    if errors:
+        return errors
+
+    errors.extend(
         f"py-lint: ruff did not discover required root file {rel}"
         for rel in REQUIRED_ROOT_FILES
         if (repo_root / rel).resolve() not in discovered
-    ]
+    )
 
     fixtures_dir = (repo_root / "tests" / "fixtures" / "py-lint-violation").resolve()
     errors.extend(
@@ -208,6 +208,19 @@ def check_positive_controls(ruff_bin: str, repo_root: Path) -> list[str]:
     ]
 
 
+def _ruff_checked_python_files(discovered: set[Path], repo_root: Path) -> list[Path]:
+    """Return every Python/stub file Ruff checks plus the positive-control fixtures."""
+    candidates = {path for path in discovered if path.suffix in PYTHON_SUFFIXES}
+    fixtures_dir = repo_root / "tests" / "fixtures" / "py-lint-violation"
+    if fixtures_dir.is_dir():
+        candidates.update(
+            path.resolve()
+            for path in fixtures_dir.rglob("*")
+            if path.is_file() and path.suffix in PYTHON_SUFFIXES
+        )
+    return sorted(candidates)
+
+
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Verify py-lint controls and noqa bans.")
     parser.add_argument(
@@ -229,8 +242,11 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"{exc}\n")
         return 2
 
+    discovery_errors, discovered = _discover_ruff_files(ruff_bin, repo_root)
+    files_to_scan = _ruff_checked_python_files(discovered, repo_root)
     errors = [
-        *check_noqa_suppressions(_repo_python_files(repo_root), repo_root),
+        *discovery_errors,
+        *check_noqa_suppressions(files_to_scan, repo_root),
         *check_ruff_discovered_files(ruff_bin, repo_root),
         *check_positive_controls(ruff_bin, repo_root),
     ]

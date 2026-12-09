@@ -15,8 +15,8 @@ Mixing `asyncio` and `trio` directly, spawning detached background tasks, or man
 - Cancellation and timeouts use `anyio` cancel scopes (`anyio.CancelScope`, `anyio.fail_after`, `anyio.move_on_after`).
 - Ruff's `ASYNC` rule family stays enabled through `select = ["ALL"]` with none ignored.
 - `trio` is a development-only dependency (never imported in code), allowing the `anyio` pytest plugin (`anyio_mode = auto`) to execute every async test on both `asyncio` and `trio` through its single shared `anyio_backend` fixture.
-- Suite-level enforcement (`tests/conftest.py`) fails the test session if any test or `conftest.py` overrides or locally parametrizes `anyio_backend` (or its companion fixtures), or if any async test fails to execute on both `asyncio` and `trio`.
-- An AST test fails if `anyio.run` is called anywhere outside `src/pachinko_client/cli.py`, and `pytest.ini` (`filterwarnings = error`) fails the suite on un-awaited coroutines.
+- Suite-level enforcement (`tests/conftest.py`) verifies inside each running coroutine via `anyio.lowlevel.current_token()` which backend actually executed, failing the test session if any test or `conftest.py` overrides or locally parametrizes `anyio_backend` (or its companion fixtures), or if any async test fails to execute on both `asyncio` and `trio`.
+- An AST test fails if `anyio.run` (including dotted `anyio.*` bindings and aliased imports) is called anywhere outside `src/pachinko_client/cli.py`. `pytest.ini` (`filterwarnings = error`) fails the suite on dropped un-awaited coroutines during tests, and `pytest_sessionfinish` inspects retained `CORO_CREATED` coroutines and runs `gc.collect()` so module-retained un-awaited coroutines also fail the session.
 
 ## Consequences
 

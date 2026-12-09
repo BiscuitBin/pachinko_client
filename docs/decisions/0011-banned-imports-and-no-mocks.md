@@ -18,9 +18,9 @@ Accepted
   - `httpx` — use `httpx2` (`httpx` is unmaintained);
   - `respx` — use `respx2` (upstream `respx` only patches `httpx`).
 - **Why mocks are banned:** tests exercise real code against fakes at the boundary rather than patching internal collaborators.
-- **What to use instead:** fake HTTP boundaries with `respx2` or Pact (ticket 07), and fake other collaborators with small hand-written fakes.
+- **What to use instead:** fake HTTP boundaries with `respx2` ([decision 0009](0009-respx2-for-client-http-faking.md)) or Pact ([decision 0008](0008-pact-contract-testing.md)), and fake other collaborators with small hand-written fakes.
 - Ruff's `PT` (`flake8-pytest-style`) rules stay enabled through `select = ["ALL"]` so `unittest`-style assertions (`PT009`, `PT027`) fail lint.
-- Inline `noqa` comments naming `TID251` or `CPY001` (or their rule prefixes) are rejected by `just py-lint`, while blanket `noqa` comments remain rejected by Ruff (`PGH004`).
+- Inline `noqa` directives (including secondary directives inside comments across every `.py`, `.pyi`, and `.pyw` file Ruff checks, as well as the positive-control fixtures) naming `TID251` or `CPY001` (or their rule prefixes) are rejected by `just py-lint`, while blanket `noqa` comments remain rejected by Ruff (`PGH004`).
 - `just lock-check` scans `uv.lock` (normalized via PEP 503) and fails if any resolved distribution, direct or transitive, is in `mock`, `pytest-mock`, `asynctest`, `httpx`, `respx`, or `biscuit-games-tooling`.
 - Dynamic imports (`importlib.import_module`, `__import__`) of banned modules cannot be caught statically by `TID251` and are an explicit review item in `AGENTS.md`.
 - Positive-control fixtures in `tests/fixtures/py-lint-violation/` prove `just py-lint` and `just py-typecheck` still fire on all expected rules and cover all Python source roots (`src`, `tests`, `scripts`).

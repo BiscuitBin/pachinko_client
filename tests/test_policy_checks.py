@@ -215,6 +215,85 @@ def test_noqa_check_allows_other_rules_and_strings(tmp_path: Path) -> None:
     assert mod.check_noqa_suppressions([sample], tmp_path) == []
 
 
+@pytest.mark.parametrize(
+    ("rel_path", "content"),
+    [
+        (
+            "src/pachinko_client/mod_fmt.py",
+            (
+                "# Copyright 2026 Steven Cutting\n"
+                "# SPDX-License-Identifier: Apache-2.0\n"
+                '"""Secondary noqa after fmt: skip."""\n\n'
+                "import asyncio  # fmt: skip  # noqa: F401, TID251\n"
+            ),
+        ),
+        (
+            "src/pachinko_client/mod_note.py",
+            '# a harmless note  # noqa: CPY001\n"""Secondary noqa for CPY001."""\n',
+        ),
+        (
+            "src/pachinko_client/mod_type.py",
+            (
+                "# Copyright 2026 Steven Cutting\n"
+                "# SPDX-License-Identifier: Apache-2.0\n"
+                '"""Secondary noqa after type: ignore."""\n\n'
+                "import asyncio  # type: ignore[import]  # noqa: F401, TID251\n"
+            ),
+        ),
+        (
+            "src/pachinko_client/mod_nospace.py",
+            (
+                "# Copyright 2026 Steven Cutting\n"
+                "# SPDX-License-Identifier: Apache-2.0\n"
+                '"""Compact noqa without space."""\n\n'
+                "import asyncio  #noqa: F401, TID251\n"
+            ),
+        ),
+        (
+            "src/pachinko_client/stub.pyi",
+            (
+                "# Copyright 2026 Steven Cutting\n"
+                "# SPDX-License-Identifier: Apache-2.0\n"
+                "import asyncio  # noqa: F401, TID251\n"
+            ),
+        ),
+    ],
+)
+def test_noqa_guard_rejects_secondary_directives_and_stubs_that_ruff_honours(
+    tmp_path: Path,
+    rel_path: str,
+    content: str,
+) -> None:
+    """Directives ruff honours (# fmt: skip # noqa: ..., # note # noqa: ..., .pyi) must fail."""
+    mod = _load_script("check_py_lint.py")
+    _make_mini_repo(tmp_path)
+    ruff_bin = _tool_bin("ruff")
+    target = tmp_path / rel_path
+    target.write_text(content, encoding="utf-8")
+
+    # Confirm ruff itself exits 0 (honours these suppressions).
+    ruff_proc = subprocess.run(
+        [ruff_bin, "check", "--no-cache", "--config", str(tmp_path / "ruff.toml"), "."],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ruff_proc.returncode == 0, ruff_proc.stdout + ruff_proc.stderr
+
+    # Confirm check_py_lint.py rejects them.
+    lint_proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "check_py_lint.py"), "--repo-root", str(tmp_path)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert lint_proc.returncode == 1, lint_proc.stdout + lint_proc.stderr
+    assert rel_path in lint_proc.stderr
+    assert mod.check_noqa_suppressions([target], tmp_path)
+
+
 # -------------------------------------------------------- positive controls ---
 
 
