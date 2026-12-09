@@ -189,6 +189,7 @@ def _init_full_repo_for_gate(repo: Path) -> Path:
         "pyproject.toml",
         "pytest.ini",
         "ruff.toml",
+        "tach.toml",
         "taplo.toml",
         "uv.lock",
     ):

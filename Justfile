@@ -65,6 +65,12 @@ py-typecheck:
     uv run --frozen mypy
     uv run --frozen python scripts/check_py_typecheck.py
 
+# Verify module boundaries, declared external dependencies, and positive controls with tach, offline.
+boundaries:
+    uv run --frozen --offline tach check
+    uv run --frozen --offline tach check-external
+    uv run --frozen --offline python scripts/check_boundaries.py
+
 # Check TOML formatting and lint rules offline without honoring document schemas.
 toml-check:
     uv run --frozen python scripts/check_toml.py
@@ -109,6 +115,7 @@ check:
         lock-check \
         py-lint \
         py-typecheck \
+        boundaries \
         lint \
         spec-gate \
         coverage \

@@ -6,7 +6,7 @@ from typing import Annotated
 
 import typer
 
-import pachinko_client
+from pachinko_client import __version__
 
 app = typer.Typer(name="pachinko-client", no_args_is_help=True, add_completion=False)
 
@@ -14,7 +14,7 @@ app = typer.Typer(name="pachinko-client", no_args_is_help=True, add_completion=F
 def _print_version(*, requested: bool) -> None:
     """Print the package version and exit when `--version` is passed."""
     if requested:
-        typer.echo(f"pachinko-client {pachinko_client.__version__}")
+        typer.echo(f"pachinko-client {__version__}")
         raise typer.Exit
 
 
@@ -38,4 +38,4 @@ def main(
 @app.command("version")
 def version_command() -> None:
     """Print the version."""
-    typer.echo(f"pachinko-client {pachinko_client.__version__}")
+    typer.echo(f"pachinko-client {__version__}")

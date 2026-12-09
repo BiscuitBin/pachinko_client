@@ -50,11 +50,4 @@ Add each new record to the index below.
 | [0014](0014-ci-workflow-and-check-gate.md) | CI workflow and required `check` gate |
 | [0015](0015-allium-specs-and-spec-gate.md) | Allium specifications and the `alliumpy` spec gate |
 | [0016](0016-vulnerability-audit-and-renovate.md) | Vulnerability audit and Renovate dependency update configuration |
-
-### Planned records (owned by other bootstrap tickets)
-
-Later bootstrap tickets author and number these records when they land (taking the next available `NNNN` number on rebase):
-
-| Ticket | Planned decision record |
-| --- | --- |
-| 13 | Module boundaries with `tach` |
+| [0017](0017-module-boundaries-with-tach.md) | Module boundaries with `tach` |
