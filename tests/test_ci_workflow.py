@@ -56,6 +56,29 @@ def _strip_yaml_comments(text: str) -> str:
     return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
 
 
+def _unpin_external_action(text: str, action_repo: str) -> str:
+    """Replace the current SHA pin for `action_repo` with an unpinned major version tag."""
+    pattern = re.compile(
+        rf"(^\s*-?\s*uses:\s*{re.escape(action_repo)})@[0-9a-f]{{40}}\s+#\s*(v\d+)[^\n]*",
+        re.MULTILINE,
+    )
+    mutated, count = pattern.subn(r"\1@\2", text)
+    assert count > 0, f"expected SHA-pinned reference to {action_repo!r}"
+    return mutated
+
+
+def _bump_external_action_pins(text: str) -> str:
+    """Simulate Renovate bumping every SHA-pinned external `uses:` line to a new SHA and tag."""
+    bumped_sha = "f" * HEX_SHA_LEN
+    pattern = re.compile(
+        r"(^\s*-?\s*uses:\s*[^@\s#]+)@[0-9a-f]{40}(\s+#\s*v)\d+(?:\.\d+)*([^\n]*)",
+        re.MULTILINE,
+    )
+    bumped, count = pattern.subn(rf"\g<1>@{bumped_sha}\g<2>99.0.0\g<3>", text)
+    assert count > 0, "expected at least one SHA-pinned external action"
+    return bumped
+
+
 def _parse_gate_matrix_legs(body: str) -> list[str]:
     """Extract `<os>-py<python-version>` identifiers from `gate`'s matrix definition."""
     return [
@@ -418,24 +441,12 @@ def test_setup_action_exists_and_meets_invariants() -> None:
     assert _validate_setup_action_text(raw) == []
 
 
-def test_ci_workflow_validator_catches_regressions() -> None:
-    """Negative controls prove workflow invariant checks reject weakened configs."""
-    assert CI_WORKFLOW.is_file(), f"missing {CI_WORKFLOW}"
-    healthy = CI_WORKFLOW.read_text(encoding="utf-8")
-
-    mutations = (
-        healthy.replace(
-            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
-            "actions/checkout@v7",
-        ),
-        healthy.replace(
-            "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2",
-            "actions/upload-artifact@v7",
-        ),
-        healthy.replace(
-            "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2",
-            "actions/download-artifact@v8",
-        ),
+def _ci_workflow_mutations(healthy: str) -> tuple[str, ...]:
+    """Build negative-control mutations derived from an arbitrary healthy CI workflow."""
+    return (
+        _unpin_external_action(healthy, "actions/checkout"),
+        _unpin_external_action(healthy, "actions/upload-artifact"),
+        _unpin_external_action(healthy, "actions/download-artifact"),
         healthy.replace("persist-credentials: false", "persist-credentials: true"),
         healthy.replace("contents: read", "contents: write"),
         healthy.replace("run: just check", "env:\n          TOK: ${{ secrets.MY_SECRET }}"),
@@ -468,8 +479,33 @@ def test_ci_workflow_validator_catches_regressions() -> None:
             "\"${{ join(needs.*.result, ', ') }}\"",
         ),
     )
-    for mutated in mutations:
+
+
+def test_ci_workflow_validator_catches_regressions() -> None:
+    """Negative controls prove workflow invariant checks reject weakened configs."""
+    assert CI_WORKFLOW.is_file(), f"missing {CI_WORKFLOW}"
+    healthy = CI_WORKFLOW.read_text(encoding="utf-8")
+
+    for mutated in _ci_workflow_mutations(healthy):
         assert mutated != healthy
+        assert _validate_ci_workflow_text(mutated)
+
+
+def test_ci_workflow_allows_simulated_renovate_pin_bump() -> None:
+    """Valid Renovate action pin bumps pass CI validation and unpinned actions still fail."""
+    healthy = CI_WORKFLOW.read_text(encoding="utf-8")
+    bumped = _bump_external_action_pins(healthy)
+
+    assert bumped != healthy
+    assert _validate_ci_workflow_text(bumped) == []
+
+    for repo in ("actions/checkout", "actions/upload-artifact", "actions/download-artifact"):
+        unpinned = _unpin_external_action(bumped, repo)
+        assert unpinned != bumped
+        assert _validate_ci_workflow_text(unpinned)
+
+    for mutated in _ci_workflow_mutations(bumped):
+        assert mutated != bumped
         assert _validate_ci_workflow_text(mutated)
 
 
@@ -482,12 +518,9 @@ def _remove_yaml_step(text: str, step_name: str) -> str:
     return pattern.sub("", text)
 
 
-def test_setup_action_validator_catches_regressions() -> None:
-    """Negative controls prove setup validation fails when pins, secrets, or cache steps drop."""
-    assert SETUP_ACTION.is_file(), f"missing {SETUP_ACTION}"
-    healthy = SETUP_ACTION.read_text(encoding="utf-8")
-
-    mutations = (
+def _setup_action_mutations(healthy: str) -> tuple[str, ...]:
+    """Build negative-control mutations derived from an arbitrary healthy setup action."""
+    return (
         re.sub(r"rust-just==\d+\.\d+\.\d+", "rust-just", healthy),
         re.sub(r"version:\s*['\"]\d+\.\d+\.\d+['\"]", "version: 'latest'", healthy),
         healthy.replace(
@@ -500,14 +533,9 @@ def test_setup_action_validator_catches_regressions() -> None:
         _remove_yaml_step(healthy, "Restore prek cache"),
         _remove_yaml_step(healthy, "Check whether prek cache was populated"),
         _remove_yaml_step(healthy, "Save prek cache"),
-        healthy.replace(
-            "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0",
-            "actions/cache/restore@v6",
-        ),
-        healthy.replace(
-            "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0",
-            "actions/cache/save@v6",
-        ),
+        _unpin_external_action(healthy, "astral-sh/setup-uv"),
+        _unpin_external_action(healthy, "actions/cache/restore"),
+        _unpin_external_action(healthy, "actions/cache/save"),
         healthy.replace(
             "run: just initialize",
             "env:\n        GITHUB_TOKEN: ${{ github.token }}\n      run: just initialize",
@@ -517,8 +545,35 @@ def test_setup_action_validator_catches_regressions() -> None:
             "run: UV_PYTHON=${{ inputs.python-version }} just initialize",
         ),
     )
-    for mutated in mutations:
+
+
+def test_setup_action_validator_catches_regressions() -> None:
+    """Negative controls prove setup validation fails when pins, secrets, or cache steps drop."""
+    assert SETUP_ACTION.is_file(), f"missing {SETUP_ACTION}"
+    healthy = SETUP_ACTION.read_text(encoding="utf-8")
+
+    for mutated in _setup_action_mutations(healthy):
         assert mutated != healthy
+        assert _validate_setup_action_text(mutated)
+
+
+def test_setup_action_allows_simulated_renovate_pin_bump() -> None:
+    """Valid Renovate pin bumps in setup/action.yml pass and unpinned actions still fail."""
+    healthy = SETUP_ACTION.read_text(encoding="utf-8")
+    bumped = _bump_external_action_pins(healthy)
+    bumped = re.sub(r"(version:\s*['\"])\d+\.\d+\.\d+(['\"])", r"\g<1>99.0.0\g<2>", bumped)
+    bumped = re.sub(r"rust-just==\d+\.\d+\.\d+", "rust-just==99.0.0", bumped)
+
+    assert bumped != healthy
+    assert _validate_setup_action_text(bumped) == []
+
+    for repo in ("astral-sh/setup-uv", "actions/cache/restore", "actions/cache/save"):
+        unpinned = _unpin_external_action(bumped, repo)
+        assert unpinned != bumped
+        assert _validate_setup_action_text(unpinned)
+
+    for mutated in _setup_action_mutations(bumped):
+        assert mutated != bumped
         assert _validate_setup_action_text(mutated)
 
 

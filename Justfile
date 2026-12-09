@@ -113,3 +113,9 @@ check:
         spec-gate \
         coverage \
         wheel-smoke
+
+# ------------------------------------------------------------------ audit ---
+
+# Check locked dependencies for known vulnerabilities (requires network; excluded from check).
+audit:
+    uv audit --locked

@@ -53,7 +53,21 @@ Run `just initialize` again afterward to return `.venv` to the default Python ve
 
 ### Updating dependencies
 
-Edit [pyproject.toml](pyproject.toml), then run `just lock` (requires network) followed by `just sync` and `just check`. Never edit `uv.lock` by hand. See [decision 0004](docs/decisions/0004-dependency-pinning-policy.md) for the pinning policy.
+Automated dependency updates (including security remediation suggestions via `vulnerabilityAlerts`) arrive through [Renovate](renovate.json) on an early-Monday UTC schedule (`schedule:earlyMondays` with `updateNotScheduled: false`), waiting on Dependency Dashboard approval with automerge disabled (`automerge: false`). Renovate tracks:
+
+- runtime dependencies, dev dependencies, and the `hatchling` build-backend pin in [pyproject.toml](pyproject.toml), plus weekly [uv.lock](uv.lock) lockfile maintenance;
+- third-party `prek` hook commit SHAs (keeping `# vX.Y.Z` version annotations) in [.pre-commit-config.yaml](.pre-commit-config.yaml) and [.pre-commit-fix.yaml](.pre-commit-fix.yaml);
+- `LYCHEE_VERSION` in [.pre-commit-config.yaml](.pre-commit-config.yaml) (grouped with the `lycheeverse/lychee` hook commit);
+- GitHub Actions commit digests and the `uv` version in workflow and action definitions;
+- the pinned `rust-just` version in [.github/actions/setup/action.yml](.github/actions/setup/action.yml).
+
+Both `requires-python` in [pyproject.toml](pyproject.toml) and [.python-version](.python-version) are updated manually only. When Renovate updates `lycheeverse/lychee` (`LYCHEE_VERSION`), update the pinned archive and binary SHA-256 digests in [scripts/install_hooks.py](scripts/install_hooks.py) on that PR before merging so `just initialize` and CI verification succeed.
+
+To update Python dependencies manually, edit [pyproject.toml](pyproject.toml), then run `just lock` (requires network) followed by `just sync` and `just check`. Never edit `uv.lock` by hand. See [decision 0004](docs/decisions/0004-dependency-pinning-policy.md) and [decision 0016](docs/decisions/0016-vulnerability-audit-and-renovate.md) for the pinning and update policy.
+
+### Vulnerability audits
+
+Run `just audit` (`uv audit --locked`, requires network) to check locked dependencies in [uv.lock](uv.lock) against known security advisories. Because `just check` is offline-only, `just audit` runs outside `just check` and executes in [.github/workflows/audit.yml](.github/workflows/audit.yml) on pull requests, weekly on Mondays, and via `workflow_dispatch` as a non-required check (`check` in [.github/workflows/ci.yml](.github/workflows/ci.yml) remains the single required status check).
 
 ## Secondary worktrees
 
