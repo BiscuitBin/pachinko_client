@@ -6,31 +6,31 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** in-review
 
 ## Package
 
-- [ ] Distribution `pachinko-client`, import package `pachinko_client`, console script `pachinko-client`
-- [ ] Uses a src layout, ships `py.typed`, supports Python 3.11 and later, and carries the Apache-2.0 licence file and metadata; the tooling interpreter (`.python-version`) is the newest stable Python
-- [ ] The version is written in exactly one place. `pachinko-client --version` prints it, `pachinko_client.__version__` exposes it, and `pachinko-client --help` works
-- [ ] The direct runtime dependencies are exactly anyio, httpx2 (not httpx, which is unmaintained) and typer, each as a compatible range; `uv.lock` holds the real pins. The typer range must overlap `>=0.29.2,<0.30`, which is alliumpy's range (see ticket 06)
-- [ ] `import pachinko_client` never imports typer, click or rich; a test proves it in a fresh interpreter. Only the CLI module imports Typer
-- [ ] The build backend is hatchling, exact-pinned. Development tools are exact pins in a `dev` dependency group, at the stable version current when this ticket is done, and the lockfile is committed
-- [ ] The pytest anyio plugin is active. One async test runs on both the asyncio and trio backends (trio is a dev dependency only)
+- [x] Distribution `pachinko-client`, import package `pachinko_client`, console script `pachinko-client`
+- [x] Uses a src layout, ships `py.typed`, supports Python 3.11 and later, and carries the Apache-2.0 licence file and metadata; the tooling interpreter (`.python-version`) is the newest stable Python
+- [x] The version is written in exactly one place. `pachinko-client --version` prints it, `pachinko_client.__version__` exposes it, and `pachinko-client --help` works
+- [x] The direct runtime dependencies are exactly anyio, httpx2 (not httpx, which is unmaintained) and typer, each as a compatible range; `uv.lock` holds the real pins. The typer range must overlap `>=0.29.2,<0.30`, which is alliumpy's range (see ticket 06)
+- [x] `import pachinko_client` never imports typer, click or rich; a test proves it in a fresh interpreter. Only the CLI module imports Typer
+- [x] The build backend is hatchling, exact-pinned. Development tools are exact pins in a `dev` dependency group, at the stable version current when this ticket is done, and the lockfile is committed
+- [x] The pytest anyio plugin is active. One async test runs on both the asyncio and trio backends (trio is a dev dependency only)
 
 ## One green check
 
-- [ ] `just` is the task runner. Recipes run tools through `uv run --frozen`
-- [ ] `just check` runs the lockfile check, ruff lint and format check, mypy strict and pytest, and stops at the first failure
-- [ ] `just check` fails if any step changes the worktree, and still works when there were uncommitted changes before it started. This guard is a small repository script written here; smolquint's check runner shows the pattern
+- [x] `just` is the task runner. Recipes run tools through `uv run --frozen`
+- [x] `just check` runs the lockfile check, ruff lint and format check, mypy strict and pytest, and stops at the first failure
+- [x] `just check` fails if any step changes the worktree, and still works when there were uncommitted changes before it started. This guard is a small repository script written here; smolquint's check runner shows the pattern
   - What it protects: HEAD, the index, and the content hash of every tracked file and every untracked file that isn't ignored, taken before the first step and compared after each one. Files that were already dirty are fingerprinted too, so a step that rewrites them is caught.
   - What it doesn't: generated output. Every tool that writes (coverage data, the wheel build and smoke environment, Pact files, caches) writes into its own named, gitignored location, listed in one place in `.gitignore` with a comment per entry. Writing anywhere else is a failure.
-- [ ] `just format` applies automatic fixes; no check does
-- [ ] After `just initialize`, `just check` passes with no network. The hand-back proves it with outside network access actually blocked (loopback still available), not just with tools' offline flags
-- [ ] Both commands work in a fresh clone and in a secondary git worktree, and two worktrees do not share an environment
-- [ ] Before hand-back, rebase onto the current `main`, resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, the hook config, the check sequence) by keeping every gate already on `main`, and re-run `just check`
+- [x] `just format` applies automatic fixes; no check does
+- [x] After `just initialize`, `just check` passes with no network. The hand-back proves it with outside network access actually blocked (loopback still available), not just with tools' offline flags
+- [x] Both commands work in a fresh clone and in a secondary git worktree, and two worktrees do not share an environment
+- [x] Before hand-back, rebase onto the current `main`, resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, the hook config, the check sequence) by keeping every gate already on `main`, and re-run `just check`
 - [ ] Before hand-back, request an adversarial Codex review of the branch against `main` (the Codex plugin's adversarial-review), then fix or rebut each finding in the hand-back
-- [ ] The hand-back shows each check failing on a deliberate violation, then passing once it is removed
+- [x] The hand-back shows each check failing on a deliberate violation, then passing once it is removed
 
 ## Lint and type rules (state these exactly)
 
@@ -108,8 +108,8 @@ filterwarnings =
     error
 ```
 
-- [ ] The three configs above are in place, with no rule weakened or ignore added
-- [ ] `CPY001` (missing copyright notice) is enforced, not ignored. Every Python file, including tests, scripts and fixtures, opens with:
+- [x] The three configs above are in place, with no rule weakened or ignore added
+- [x] `CPY001` (missing copyright notice) is enforced, not ignored. Every Python file, including tests, scripts and fixtures, opens with:
 
   ```python
   # Copyright <year> <holder>
@@ -117,5 +117,5 @@ filterwarnings =
   ```
 
   The holder matches the LICENSE file and the package metadata; ask the maintainer if it isn't settled. `notice-rgx` requires both lines, and a test or positive control shows a file without them fails lint. Replace `<holder>` in the regex with the real holder, escaped. The anchored form was checked against ruff 0.17.6 with a sample holder: it accepts the header, with or without a shebang line above it, and rejects a missing SPDX line, a different holder, and the same two lines inside a module docstring
-- [ ] Every inline suppression names its rule and a reason (`# noqa: XXX123  reason`, `# type: ignore[code]  reason`), and every per-file ignore carries a comment
-- [ ] No other type checker (pyright, basedpyright, ty) is added
+- [x] Every inline suppression names its rule and a reason (`# noqa: XXX123  reason`, `# type: ignore[code]  reason`), and every per-file ignore carries a comment
+- [x] No other type checker (pyright, basedpyright, ty) is added
