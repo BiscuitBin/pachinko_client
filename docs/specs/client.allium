@@ -23,7 +23,7 @@ entity CliInvocation {
     }
 }
 
-actor LibraryConsumer {
+actor LibraryCaller {
     identified_by: true
 }
 
@@ -32,7 +32,7 @@ actor Operator {
 }
 
 surface LibrarySurface {
-    facing consumer: LibraryConsumer
+    facing caller: LibraryCaller
     context release: PackageRelease
 
     exposes:
