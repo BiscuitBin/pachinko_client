@@ -297,6 +297,36 @@ def _validate_ci_workflow_text(text: str) -> list[str]:
 def _validate_setup_action_text(text: str) -> list[str]:
     """Check ticket 09 invariants against the composite setup action YAML."""
     body = _strip_yaml_comments(text)
+    restore_step_re = re.compile(
+        r"-\s*name:\s*Restore prek cache\s*\n"
+        r"\s+id:\s*prek-cache\s*\n"
+        r"\s+if:\s*inputs\.cache == 'true' && inputs\.initialize == 'true'\s*\n"
+        r"\s+uses:\s*actions/cache/restore@[0-9a-f]{40}[^\n]*\n"
+        r"\s+with:\s*\n"
+        r"\s+path:\s*~/\.cache/prek\s*\n"
+        r"\s+key:\s*[^\n]*runner\.os[^\n]*runner\.arch[^\n]*inputs\.python-version"
+        r"[^\n]*\.pre-commit-\*\.yaml[^\n]*pyproject\.toml[^\n]*uv\.lock"
+        r"[^\n]*scripts/install_hooks\.py",
+        re.MULTILINE,
+    )
+    populated_step_re = re.compile(
+        r"-\s*name:\s*Check whether prek cache was populated\s*\n"
+        r"\s+id:\s*prek-cache-state\s*\n"
+        r"\s+if:\s*inputs\.cache == 'true' && inputs\.initialize == 'true'\s*\n"
+        r"\s+shell:\s*bash\s*\n",
+        re.MULTILINE,
+    )
+    save_step_re = re.compile(
+        r"-\s*name:\s*Save prek cache\s*\n"
+        r"\s+if:\s*inputs\.cache == 'true' && inputs\.initialize == 'true' "
+        r"&& steps\.prek-cache\.outputs\.cache-hit != 'true' "
+        r"&& steps\.prek-cache-state\.outputs\.populated == 'true'\s*\n"
+        r"\s+uses:\s*actions/cache/save@[0-9a-f]{40}[^\n]*\n"
+        r"\s+with:\s*\n"
+        r"\s+path:\s*~/\.cache/prek\s*\n"
+        r"\s+key:\s*\$\{\{\s*steps\.prek-cache\.outputs\.cache-primary-key\s*\}\}",
+        re.MULTILINE,
+    )
     checks = (
         (
             bool(re.search(r"^runs:\s*\n\s+using:\s*composite\s*$", body, re.MULTILINE)),
@@ -315,6 +345,10 @@ def _validate_setup_action_text(text: str) -> list[str]:
             "setup-uv must pin an exact uv version",
         ),
         (
+            "enable-cache: ${{ inputs.cache == 'true' }}" in body,
+            "setup-uv must enable caching when cache input is true",
+        ),
+        (
             "cache-dependency-glob: uv.lock" in body,
             "setup-uv cache must be keyed on uv.lock",
         ),
@@ -331,12 +365,16 @@ def _validate_setup_action_text(text: str) -> list[str]:
             "setup action must pin PREK_HOME outside the worktree",
         ),
         (
-            "uses: actions/cache/restore@" in body and "uses: actions/cache/save@" in body,
-            "setup action must restore and save the prek cache",
+            bool(restore_step_re.search(body)),
+            "setup action must restore the prek cache from ~/.cache/prek",
         ),
         (
-            "path: ~/.cache/prek" in body,
-            "prek cache steps must cache ~/.cache/prek",
+            bool(populated_step_re.search(body)),
+            "setup action must check whether the prek cache was populated",
+        ),
+        (
+            bool(save_step_re.search(body)),
+            "setup action must save the populated prek cache when not a cache hit",
         ),
         (
             bool(re.search(r"^\s*run:\s*just initialize\s*$", body, re.MULTILINE)),
@@ -435,16 +473,41 @@ def test_ci_workflow_validator_catches_regressions() -> None:
         assert _validate_ci_workflow_text(mutated)
 
 
+def _remove_yaml_step(text: str, step_name: str) -> str:
+    """Remove a single `- name: <step_name>` block from a workflow/action YAML string."""
+    pattern = re.compile(
+        rf"^\s*-\s*name:\s*{re.escape(step_name)}\s*\n(?:(?!\s*-\s*name:).*\n)*",
+        re.MULTILINE,
+    )
+    return pattern.sub("", text)
+
+
 def test_setup_action_validator_catches_regressions() -> None:
-    """Negative controls prove setup action checks reject unpinned or secret-using changes."""
+    """Negative controls prove setup validation fails when pins, secrets, or cache steps drop."""
     assert SETUP_ACTION.is_file(), f"missing {SETUP_ACTION}"
     healthy = SETUP_ACTION.read_text(encoding="utf-8")
 
     mutations = (
         re.sub(r"rust-just==\d+\.\d+\.\d+", "rust-just", healthy),
         re.sub(r"version:\s*['\"]\d+\.\d+\.\d+['\"]", "version: 'latest'", healthy),
+        healthy.replace(
+            "enable-cache: ${{ inputs.cache == 'true' }}",
+            "enable-cache: false",
+        ),
         healthy.replace("cache-dependency-glob: uv.lock", "cache-dependency-glob: pyproject.toml"),
         healthy.replace("PREK_HOME=$HOME/.cache/prek", "PREK_HOME=.prek"),
+        _remove_yaml_step(healthy, "Set PREK_HOME"),
+        _remove_yaml_step(healthy, "Restore prek cache"),
+        _remove_yaml_step(healthy, "Check whether prek cache was populated"),
+        _remove_yaml_step(healthy, "Save prek cache"),
+        healthy.replace(
+            "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0",
+            "actions/cache/restore@v6",
+        ),
+        healthy.replace(
+            "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0",
+            "actions/cache/save@v6",
+        ),
         healthy.replace(
             "run: just initialize",
             "env:\n        GITHUB_TOKEN: ${{ github.token }}\n      run: just initialize",
