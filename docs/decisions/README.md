@@ -47,6 +47,7 @@ Add each new record to the index below.
 | [0011](0011-banned-imports-and-no-mocks.md) | Banned imports and no mocks |
 | [0012](0012-structured-concurrency.md) | Structured concurrency |
 | [0013](0013-commit-hooks-and-text-hygiene.md) | Commit hooks, secret scanning, verified `lychee`, and text hygiene |
+| [0014](0014-ci-workflow-and-check-gate.md) | CI workflow and required `check` gate |
 
 ### Planned records (owned by other bootstrap tickets)
 
