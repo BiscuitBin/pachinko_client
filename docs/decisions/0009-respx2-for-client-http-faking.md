@@ -1,4 +1,4 @@
-# 0003: respx2 for client-side HTTP transport faking
+# 0009: respx2 for client-side HTTP transport faking
 
 ## Status
 
@@ -15,7 +15,7 @@ Use `respx2` (`ods/respx2`, exact-pinned in dev dependencies) to fake HTTP trans
 - A shared pytest fixture (`respx2_router`) provides an isolated `respx2.MockRouter` with `assert_all_called=True` and `assert_all_mocked=True`, so unused routes and unmatched requests both fail immediately without reaching the network.
 - `httpx` and `respx` remain completely absent from dependencies and `uv.lock`.
 - Move back to upstream `respx` once its `httpx2` support ships (`lundberg/respx` PR #334).
-- Harness boundary rule: use **Pact** (see [0002: Pact consumer contracts instead of a live server](0002-pact-contract-testing.md)) for anything the provider must honour, and **respx2** for client-side behaviour.
+- Harness boundary rule: use **Pact** (see [0008: Pact consumer contracts instead of a live server](0008-pact-contract-testing.md)) for anything the provider must honour, and **respx2** for client-side behaviour.
 
 ## Consequences
 

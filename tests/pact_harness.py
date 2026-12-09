@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared Pact consumer contract harness helpers."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -47,7 +47,11 @@ class PactHarness:
 
 
 @contextmanager
-def managed_pact_harness(output_dir: Path) -> Iterator[PactHarness]:
+def managed_pact_harness(
+    output_dir: Path,
+    *,
+    should_publish: Callable[[], bool] | None = None,
+) -> Iterator[PactHarness]:
     """Set up a Pact contract, run the mock server, and write matched contracts."""
     pact = Pact(CONSUMER_NAME, PROVIDER_NAME).with_specification("V4")
     stack = ExitStack()
@@ -62,7 +66,7 @@ def managed_pact_harness(output_dir: Path) -> Iterator[PactHarness]:
             if server is None:
                 msg = "Pact mock server was never started; call harness.start()."
                 raise RuntimeError(msg)
-            if server.matched:
+            if server.matched and (should_publish is None or should_publish()):
                 server.write_file(output_dir, overwrite=False)
     finally:
         harness.clear_server()

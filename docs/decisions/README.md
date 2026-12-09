@@ -41,6 +41,8 @@ Add each new record to the index below.
 | [0005](0005-no-biscuit-games-tooling.md) | Self-contained tooling without `biscuit-games-tooling` |
 | [0006](0006-httpx2-over-httpx.md) | Use `httpx2` instead of `httpx` |
 | [0007](0007-typer-out-of-library-import.md) | Keep Typer out of the library import |
+| [0008](0008-pact-contract-testing.md) | Pact consumer contracts instead of a live server |
+| [0009](0009-respx2-for-client-http-faking.md) | `respx2` for client-side HTTP transport faking |
 
 ### Planned records (owned by other bootstrap tickets)
 
@@ -51,5 +53,4 @@ Later bootstrap tickets author and number these records when they land (taking t
 | 02 | Structured concurrency on `anyio`, banned imports, and banning mock libraries |
 | 05 | Secrets scanner (`gitleaks` over `ripsecrets`) and `taplo` choice/pinning |
 | 06 | Allium specifications and the `alliumpy` spec gate |
-| 07 | Pact consumer contracts instead of a live server, and `respx2` over `respx` |
 | 13 | Module boundaries with `tach` |

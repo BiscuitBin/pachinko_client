@@ -30,5 +30,5 @@ build/
 # Setuptools/PEP 517 egg-info metadata directories.
 *.egg-info/
 
-# Generated Pact consumer contract files.
-pacts/
+# Generated Pact consumer contract files at the repository root.
+/pacts/

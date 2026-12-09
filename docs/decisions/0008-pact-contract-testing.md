@@ -1,4 +1,4 @@
-# 0002: Pact consumer contracts instead of a live server
+# 0008: Pact consumer contracts instead of a live server
 
 ## Status
 
@@ -14,8 +14,8 @@ Use Pact consumer contract testing (`pact-python`) instead of a live `pachinko` 
 
 - The Pact consumer name is `pachinko-client` and the provider name is `pachinko`.
 - Consumer tests run offline against Pact's local mock server over loopback, managed by a per-test pytest fixture (`pact_server`).
-- Successful runs write Pact V4 contract files into the gitignored `pacts/` directory so `just check` stays clean under its worktree-change guard.
-- Use Pact for anything the provider must honour (request methods, paths, query parameters, headers, JSON bodies, status codes, and response shapes). Use `respx2` (see [0003: respx2 for client-side HTTP transport faking](0003-respx2-for-client-http-faking.md)) for client-side behaviour that contracts do not capture.
+- Successful runs write Pact V4 contract files into the gitignored `/pacts/` directory so `just check` stays clean under its worktree-change guard.
+- Use Pact for anything the provider must honour (request methods, paths, query parameters, headers, JSON bodies, status codes, and response shapes). Use `respx2` (see [0009: respx2 for client-side HTTP transport faking](0009-respx2-for-client-http-faking.md)) for client-side behaviour that contracts do not capture.
 - How generated pact files reach the `pachinko` provider (committed contract files vs. a Pact Broker) remains open and will be decided when provider verification starts.
 
 ## Consequences

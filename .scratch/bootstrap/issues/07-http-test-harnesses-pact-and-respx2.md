@@ -32,7 +32,8 @@ The service's wire is plain HTTP/1.1 with JSON. It has no schema files, auth or 
 
 ## Both
 
-- [x] Both harnesses run in the normal suite in `just check`, offline, and count toward coverage
+- [ ] Both harnesses run in the normal suite in `just check`, offline, and count toward coverage
+  - Both harnesses run offline in `just check`'s normal pytest suite (`just py-test`). Coverage measurement and the 95% floor depend on ticket 04 (`04-coverage-floor-and-wheel-smoke-test.md`), which has not merged yet.
 - [x] Decision records cover:
   - Pact instead of a real server, because the service has no published image or binary, and building it needs Rust or Docker;
   - the Pact consumer and provider names;
