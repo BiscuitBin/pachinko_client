@@ -291,7 +291,7 @@ def test_sdist_excludes_tickets_ci_config_fixtures_and_scratch_files(tmp_path: P
     (repo / ".github" / "workflows" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
     (repo / "fixtures").mkdir()
     (repo / "fixtures" / "sample.json").write_text("{}\n", encoding="utf-8")
-    (repo / "tests" / "fixtures").mkdir()
+    (repo / "tests" / "fixtures").mkdir(exist_ok=True)
     (repo / "tests" / "fixtures" / "broken.py").write_text("import asyncio\n", encoding="utf-8")
     (repo / "tests" / "foo" / "fixtures").mkdir(parents=True)
     (repo / "tests" / "foo" / "fixtures" / "nested.py").write_text(
