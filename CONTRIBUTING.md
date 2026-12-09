@@ -57,19 +57,19 @@ Edit [pyproject.toml](pyproject.toml), then run `just lock` (requires network) f
 
 ## Secondary worktrees
 
-Work on one ticket per git worktree so branches and environments stay isolated:
+Work on one ticket per git worktree so branches and environments stay isolated (replace `example` and `ticket/example` with your ticket slug and branch name):
 
 ```sh
-git worktree add ../pachinko_client-<name> -b <branch> main
-cd ../pachinko_client-<name>
-just initialize
-just check
+git worktree add ../pachinko_client-example -b ticket/example main \
+  && cd ../pachinko_client-example \
+  && just initialize \
+  && just check
 ```
 
 Each worktree gets its own `.venv` when you run `just initialize` ([Justfile](Justfile) pins `UV_PROJECT_ENVIRONMENT` to the worktree's `.venv` and unexports `VIRTUAL_ENV`), so two worktrees never share an environment. When a branch is done, remove the worktree from the primary checkout:
 
 ```sh
-git worktree remove ../pachinko_client-<name>
+git worktree remove ../pachinko_client-example
 ```
 
 ## Layout and conventions

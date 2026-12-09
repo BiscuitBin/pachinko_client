@@ -14,11 +14,11 @@ Requires `git`, [uv](https://docs.astral.sh/uv/), and [just](https://just.system
 git clone https://github.com/BiscuitBin/pachinko_client.git
 cd pachinko_client
 just initialize
-uv run --frozen pachinko-client --help
-uv run --frozen pachinko-client --version
+.venv/bin/pachinko-client --help
+.venv/bin/pachinko-client --version
 ```
 
-`just initialize` prepares this worktree's environment (it needs the network and leaves tracked files untouched). You can also run `uv run --frozen pachinko-client version` or `uv run --frozen python -m pachinko_client --version`.
+`just initialize` prepares this worktree's `.venv` (it needs the network and leaves tracked files untouched). Calling `.venv/bin/pachinko-client` directly uses this worktree's environment even if `UV_PROJECT_ENVIRONMENT` is set in your shell. You can also run `.venv/bin/pachinko-client version` or `.venv/bin/python -m pachinko_client --version`.
 
 ## Development
 
