@@ -21,6 +21,15 @@ USES_PIN_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)(.*)$")
 SHA_USES_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 VERSION_COMMENT_RE = re.compile(r"#\s*v\d+(?:\.\d+)*\b")
 RUN_HEADER_RE = re.compile(r"^(?P<indent>\s*)(?:-\s*)?run:\s*(?P<rest>.*)$")
+MATRIX_PAIR_RE = re.compile(
+    r"^\s*-\s*os:\s*(?P<os>[A-Za-z0-9_.-]+)\s*\n"
+    r"\s*python-version:\s*['\"](?P<py>[A-Za-z0-9_.-]+)['\"]\s*$",
+    re.MULTILINE,
+)
+EXPECTED_LEGS_RE = re.compile(
+    r"^\s*EXPECTED_LEGS:\s*>-\s*\n(?P<legs>(?:\s+[A-Za-z0-9_.-]+\s*\n)+)",
+    re.MULTILINE,
+)
 HEX_SHA_LEN = 40
 REQUIRED_CHECK_STATUSES = ("'failure'", "'cancelled'", "'skipped'")
 EXPECTED_MATRIX = (
@@ -45,6 +54,21 @@ DISALLOWED_DIRECT_CI_TOOLS = (
 def _strip_yaml_comments(text: str) -> str:
     """Return lines without whole-line `#` comments for structural inspection."""
     return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def _parse_gate_matrix_legs(body: str) -> list[str]:
+    """Extract `<os>-py<python-version>` identifiers from `gate`'s matrix definition."""
+    return [
+        f"{match.group('os')}-py{match.group('py')}" for match in MATRIX_PAIR_RE.finditer(body)
+    ]
+
+
+def _parse_expected_legs(body: str) -> list[str]:
+    """Extract expected leg identifiers declared in the `check` job's `EXPECTED_LEGS`."""
+    match = EXPECTED_LEGS_RE.search(body)
+    if match is None:
+        return []
+    return match.group("legs").split()
 
 
 def _find_run_block_expressions(text: str) -> list[str]:
@@ -154,25 +178,46 @@ def _validate_ci_triggers_and_security(body: str) -> list[str]:
 
 
 def _validate_ci_gate_job(body: str) -> list[str]:
-    """Check CI `gate` matrix legs, checkout credentials, setup delegation, and check call."""
+    """Check CI `gate` matrix legs, setup delegation, `just check`, and leg signal upload."""
     errors: list[str] = []
     if "persist-credentials: false" not in body:
         errors.append("checkout must set persist-credentials: false")
     if "fail-fast: false" not in body:
         errors.append("matrix strategy must set fail-fast: false")
 
+    matrix_legs = _parse_gate_matrix_legs(body)
+    if len(matrix_legs) != len(set(matrix_legs)):
+        errors.append("matrix contains duplicate os/python-version entries")
     for os_name, py_ver in EXPECTED_MATRIX:
-        pair_re = re.compile(
-            rf"-\s*os:\s*{re.escape(os_name)}\s*\n\s*python-version:\s*['\"]{re.escape(py_ver)}['\"]",
-            re.MULTILINE,
-        )
-        if not pair_re.search(body):
+        leg = f"{os_name}-py{py_ver}"
+        if leg not in matrix_legs:
             errors.append(f"matrix missing {os_name} with Python {py_ver}")
 
     if "uses: ./.github/actions/setup" not in body:
         errors.append("gate job must use ./.github/actions/setup")
     if not re.search(r"^\s*run:\s*just check\s*$", body, re.MULTILINE):
         errors.append("gate job must run 'just check'")
+
+    record_re = re.compile(
+        r"-\s*name:\s*Record leg success signal\s*\n"
+        r"\s+env:\s*\n",
+        re.MULTILINE,
+    )
+    if not record_re.search(body):
+        errors.append("gate job must record per-leg signal only when just check passes")
+
+    upload_re = re.compile(
+        r"-\s*name:\s*Upload leg success signal\s*\n"
+        r"\s+uses:\s*actions/upload-artifact@[0-9a-f]{40}[^\n]*\n"
+        r"\s+with:\s*\n"
+        r"\s+name:\s*gate-ok-\$\{\{\s*matrix\.os\s*\}\}-py\$\{\{\s*matrix\.python-version\s*\}\}\s*\n"
+        r"\s+path:\s*\$\{\{\s*runner\.temp\s*\}\}/"
+        r"gate-ok-\$\{\{\s*matrix\.os\s*\}\}-py\$\{\{\s*matrix\.python-version\s*\}\}\s*\n"
+        r"\s+if-no-files-found:\s*error\s*\n",
+        re.MULTILINE,
+    )
+    if not upload_re.search(body):
+        errors.append("gate job must upload per-leg success artifact after just check passes")
 
     errors.extend(
         f"CI workflow must not call {tool!r} directly outside just check"
@@ -183,7 +228,7 @@ def _validate_ci_gate_job(body: str) -> list[str]:
 
 
 def _validate_ci_check_job(body: str) -> list[str]:
-    """Check the summary `check` job that aggregates all required upstream jobs."""
+    """Check summary `check` job checks `needs.*.result` and every expected matrix leg."""
     errors: list[str] = []
     check_job_re = re.compile(
         r"^\s{2}check:\s*\n"
@@ -194,13 +239,46 @@ def _validate_ci_check_job(body: str) -> list[str]:
     )
     if not check_job_re.search(body):
         errors.append("workflow must define summary job 'check' with needs: [gate] and always()")
+
+    download_re = re.compile(
+        r"-\s*name:\s*Download gate leg signals\s*\n"
+        r"\s+if:\s*always\(\)\s*\n"
+        r"\s+uses:\s*actions/download-artifact@[0-9a-f]{40}[^\n]*\n"
+        r"\s+with:\s*\n"
+        r"\s+pattern:\s*gate-ok-\*\s*\n"
+        r"\s+path:\s*\$\{\{\s*runner\.temp\s*\}\}/gate-signals\s*\n"
+        r"\s+merge-multiple:\s*true\s*$",
+        re.MULTILINE,
+    )
+    if not download_re.search(body):
+        errors.append("check job must download gate-ok-* artifacts under if: always()")
+
+    verify_step_re = re.compile(
+        r"-\s*name:\s*Verify every expected job and matrix leg succeeded\s*\n"
+        r"\s+if:\s*always\(\)\s*$",
+        re.MULTILINE,
+    )
+    if not verify_step_re.search(body):
+        errors.append("check verification step must evaluate under if: always()")
+
     errors.extend(
         f"check job must fail when needs.*.result contains {status}"
         for status in REQUIRED_CHECK_STATUSES
         if f"contains(needs.*.result, {status})" not in body
     )
-    if not re.search(r"if:\s*always\(\)\s*&&", body):
-        errors.append("check failure step must evaluate under always()")
+
+    matrix_legs = _parse_gate_matrix_legs(body)
+    expected_legs = _parse_expected_legs(body)
+    if not expected_legs:
+        errors.append("check job must declare EXPECTED_LEGS")
+    elif len(expected_legs) != len(set(expected_legs)):
+        errors.append("check job EXPECTED_LEGS contains duplicate entries")
+    elif sorted(expected_legs) != sorted(matrix_legs):
+        errors.append(
+            "check job EXPECTED_LEGS does not match gate matrix: "
+            f"expected={sorted(expected_legs)} matrix={sorted(matrix_legs)}"
+        )
+
     errors.extend(_find_run_block_expressions(body))
     return errors
 
@@ -279,6 +357,20 @@ def test_ci_workflow_exists_and_meets_invariants() -> None:
     assert _validate_ci_workflow_text(raw) == []
 
 
+def test_check_expected_legs_matches_gate_matrix() -> None:
+    """The `check` job's expected leg set equals the exact `gate` strategy matrix."""
+    assert CI_WORKFLOW.is_file(), f"missing {CI_WORKFLOW}"
+    body = _strip_yaml_comments(CI_WORKFLOW.read_text(encoding="utf-8"))
+    matrix_legs = _parse_gate_matrix_legs(body)
+    expected_legs = _parse_expected_legs(body)
+
+    assert matrix_legs
+    assert len(matrix_legs) == len(set(matrix_legs))
+    assert len(expected_legs) == len(set(expected_legs))
+    assert set(expected_legs) == set(matrix_legs)
+    assert set(matrix_legs) >= {f"{os_name}-py{py_ver}" for os_name, py_ver in EXPECTED_MATRIX}
+
+
 def test_setup_action_exists_and_meets_invariants() -> None:
     """`.github/actions/setup/action.yml` exists and satisfies composite setup invariants."""
     assert SETUP_ACTION.is_file(), f"missing {SETUP_ACTION}"
@@ -298,6 +390,14 @@ def test_ci_workflow_validator_catches_regressions() -> None:
             "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
             "actions/checkout@v7",
         ),
+        healthy.replace(
+            "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2",
+            "actions/upload-artifact@v7",
+        ),
+        healthy.replace(
+            "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2",
+            "actions/download-artifact@v8",
+        ),
         healthy.replace("persist-credentials: false", "persist-credentials: true"),
         healthy.replace("contents: read", "contents: write"),
         healthy.replace("run: just check", "env:\n          TOK: ${{ secrets.MY_SECRET }}"),
@@ -310,6 +410,21 @@ def test_ci_workflow_validator_catches_regressions() -> None:
         healthy.replace("    if: always()\n", ""),
         healthy.replace(" || contains(needs.*.result, 'skipped')", ""),
         healthy.replace("run: just check", "run: pytest"),
+        healthy.replace("if-no-files-found: error", "if-no-files-found: ignore"),
+        healthy.replace("merge-multiple: true", "merge-multiple: false"),
+        healthy.replace(
+            "- name: Record leg success signal\n",
+            "- name: Record leg success signal\n        if: always()\n",
+        ),
+        healthy.replace(
+            "- name: Upload leg success signal\n",
+            "- name: Upload leg success signal\n        if: always()\n",
+        ),
+        healthy.replace("            macos-latest-py3.15\n", ""),
+        healthy.replace(
+            "            macos-latest-py3.15\n",
+            "            macos-latest-py3.15\n            ubuntu-latest-py3.13\n",
+        ),
         healthy.replace(
             '"$NEEDED_RESULTS"',
             "\"${{ join(needs.*.result, ', ') }}\"",
