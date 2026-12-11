@@ -14,7 +14,9 @@ The wire facts this relies on (`http-api.md`, "Routes" and the paragraphs on a l
 - A pull, ack, nack or renew under the lease extends it. A refused action extends nothing.
 - A lease that is not extended lapses some time after `expires_at`. The delay is up to one sweep, plus the sweep in progress and the command being applied, and a sweep reads the clock once. There is no upper bound the client can rely on. After the lapse, every lease route answers `lease_not_active`.
 - Release ends the lease and reconciles the held set. A release applied before the lapse succeeds even when it is late.
-- A batch lost to a 408 or a disconnect is recovered by pulling with `{"limit": 0}`.
+- A batch lost to a 408 or a disconnect is recovered through the lease read, `GET /consumers/{consumer_id}/lease`, which returns `lease_id` and the held set and does not extend the lease. A pull with `{"limit": 0}` also returns the lease id, and extends the lease.
+
+One fact about the server's clock comes from upstream decision 0026 ("Open point 7: the source"), not `http-api.md`: its clock is anchored monotonic (T55), so after a host suspend that the monotonic clock does not count, its `expires_at` stamps fall behind true time. The hand-back cites it from 0026.
 
 **Constraints:**
 
@@ -43,7 +45,7 @@ Each criterion is a test on both backends.
 - [ ] A renew answers `lease_not_active` or `lease_not_yours`: the body is cancelled or not, a release is sent or not, and the caller sees the error, each as 0018 decided.
 - [ ] A renew fails with a transport error or a 408: the helper behaves as 0018 decided, with a test for each path. If 0018 allows retries, a test shows they stop at 0018's bound.
 - [ ] The release fails or exceeds its bound: the helper exits within the bound, and the caller sees what 0018 says. It never hangs.
-- [ ] Lost-batch recovery behaves as 0018 decided: done by the helper with `limit: 0`, or documented as the caller's job, with an example.
+- [ ] Lost-batch recovery behaves as 0018 decided: done by the helper through the lease read or `limit: 0`, or documented as the caller's job, with an example.
 - [ ] No task the helper started outlives the `async with`. A test checks this in every path above. If the helper borrows the caller's task group, the test also shows that the caller's other tasks keep running.
 
 ## Library surface

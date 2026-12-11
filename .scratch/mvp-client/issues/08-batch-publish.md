@@ -12,15 +12,18 @@ The wire at the pin (`http-api.md`, "Routes", "Batch publish" and "Request timeo
 - **Row order:** rows apply in order and independently. A row's outcome never undoes an earlier row, and a batch is never undone as a set.
 - **Refusals of the whole request,** before any row applies, by the first check that fails:
   1. 413 `body_too_large`;
-  2. 400 `bad_request`, for a malformed body or an empty `records`;
+  2. 400 `bad_request`, for a body that is not the JSON the route takes or an empty `records`. This includes an unknown field on the body or on any row (T54), and a rank outside the signed 64-bit range on any row (T48, "Context"). One bad row refuses the whole batch;
   3. 413 `too_many_rows`;
-  4. 400 `bad_request` naming the first row whose payload is not base64;
-  5. 413 `payload_too_large` naming the first oversized row.
+  4. 400 `bad_request` naming the first row whose payload is not base64 (`row N:`);
+  5. 413 `payload_too_large` naming the first oversized row (`row N`).
 
-  Rows are counted from 1. Every row is checked for base64 before any row's size is checked.
+  Rows are named two ways. A deserialization error (an unknown, missing or wrongly typed field in a row) names the row by serde's path, `records[n]`, counted from 0. The route's own base64 and size checks name `row N`, counted from 1. Every row is checked for base64 before any row's size is checked.
 - **Retries:** after a 408, the batch may have been applied. Retrying is safe, and rows answered `stale` or `equal_rank` on retry do not prove the first attempt landed.
 
-Upstream decision 0025 keeps this route's shape and states that a rank out of range on any row refuses the whole batch with 400.
+Ruled changes that have not landed (`.scratch/mvp-client/README.md`, "Ruled, not landed"):
+
+- T48 changes nothing on this route: a rank out of range on any row already refuses the whole batch with 400 at the pin.
+- T60 adds key rules and the `InvalidRecordName` refusal. On this route it answers 400 `bad_request` for a bad row, checked across all rows before any row applies, while `equal_rank` stays a per-row outcome. Where it sits among the checks above is still open upstream.
 
 **Constraints:**
 
@@ -38,9 +41,11 @@ Upstream decision 0025 keeps this route's shape and states that a rank out of ra
 
 - [ ] The batch publish method returns per-row outcomes in the type 0018 gives, in row order. A response whose outcome count differs from the row count is handled as 0018 says, with a test.
 - [ ] An empty row list, and a rank out of range on any row, are handled as 0018 decided: refused on the client, or sent and refused by the server.
-- [ ] The row named by a `bad_request` or `payload_too_large` message reaches the caller as 0018's error model says. The message text is not parsed unless 0018 decided to parse it.
+- [ ] The key checks 0018 chose, including any for empty keys or T60's key rules, apply to every row through ticket 03's shared codecs, with a test that a refused key in any row stops the whole batch before sending.
+- [ ] The row named by a `bad_request` or `payload_too_large` message reaches the caller as 0018's error model says. The message text is not parsed unless 0018 decided to parse it. If it is parsed, both namings are handled: `records[n]` from 0 and `row N` from 1, with a test for each.
+- [ ] The request body is exactly `{"records": [...]}`, and each row is exactly `pocket_key`, `record_key`, `rank` and `payload`. A test asserts the decoded body, so that no extra field, which the pin refuses for the whole batch, is ever sent.
 - [ ] An unknown per-row outcome is handled as 0018 says, with a test.
-- [ ] A cross-route test publishes the same unusual keys (with `/`, `%`, a space and non-ASCII text) through the single and the batch methods. It asserts that the path segment is encoded and the JSON body value is not.
+- [ ] A cross-route test publishes the same unusual keys (with `/`, `%`, a space and non-ASCII text) through the single and the batch methods. For each key that 0018's key checks allow, it asserts that the path segment is encoded and the JSON body value is not. A key that 0018's checks refuse is refused before sending on both routes, and the respx2 router records no call.
 
 ## Contract and client tests
 

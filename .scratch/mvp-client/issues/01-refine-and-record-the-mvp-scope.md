@@ -23,11 +23,12 @@ The wire facts are in `.scratch/mvp-client/README.md` and in upstream `docs/refe
 ## Upstream pin and terminology
 
 - [ ] The record names the upstream pin. It must be a full 40-character SHA on `BiscuitBin/pachinko` branch `quint-spec`, with the date it was fetched.
-  - Keep `1fe682d` by default. Tickets 05–07 quote its wire in their checkboxes. Re-pin to a newer commit only with the maintainer's agreement, recorded in the hand-back, and then the README's rule applies: the change table wins over every ticket's text.
-  - If the pin is not `1fe682d`, diff the whole of upstream `docs/reference/http-api.md` between `1fe682d` and the new pin, not only the facts the README quotes. The record has a table of every wire change in that diff. Each row gives the fact before, the fact after, and the `http-api.md` section. The table may be empty, and the hand-back shows the diff command used.
-- [ ] `docs/terminology.md` is refreshed from upstream `docs/project/terminology.md` at the pin. Upstream rewrote that page in `fc568f4` and `b715254`, after our recorded `cccf280`.
+  - Keep `6778e9b` (`6778e9bb353af899382b127a4c20b6610dac58eb`) by default. Tickets 03–10 quote its wire in their checkboxes. Re-pin to a newer commit only with the maintainer's agreement, recorded in the hand-back, and then the README's rule applies: the change table wins over every ticket's text.
+  - If the pin is not `6778e9b`, diff the whole of upstream `docs/reference/http-api.md` between `6778e9b` and the new pin, not only the facts the README quotes. The record has a table of every wire change in that diff. Each row gives the fact before, the fact after, and the `http-api.md` section. The table may be empty, and the hand-back shows the diff command used. Also re-read the T60 ticket and the decision records at the new pin, and record which rows of the README's "Ruled, not landed" table have landed and what was newly ruled.
+- [ ] `docs/terminology.md` is refreshed from upstream `docs/project/terminology.md` at the pin. Upstream rewrote that page in `fc568f4` and `b715254`, after our recorded `cccf280`, and changed it again before the pin: **Lease** now says each lease has a unique id that batches and the lease read carry, and **Queue** records the last lease id granted.
   - Update the recorded commit, the domain terms and the words to avoid.
-  - Add the wire-level terms the client will name in its API, such as outcome, refusal, lease id and consumer id, if upstream defines them.
+  - Add the wire-level terms the client will name in its API, such as refusal, lease id and consumer id, if upstream defines them.
+  - At the pin, upstream defines **Outcome** as a specification term: one trigger firing together with every event its chain emits, committed or rejected as one unit. It also adds **Latest time**, **Due** and **Tick**. Choose the client's word for the wire's `outcome` field, such as a publish or pull outcome, so that it does not clash with upstream's Outcome, and record the choice and the reason. Ticket 02's spec, ticket 03's types and exit-code table, and the public names and docs in tickets 04–10 follow it.
   - List in the hand-back every term that changed meaning or was added, because later tickets name public API after them.
 
 ## Decisions the record must make
@@ -45,20 +46,25 @@ Each item below needs a decision and a reason. Where it gives an example, the ex
     - A release retried after the first was applied answers `lease_not_active`, and the pocket's fate is lost.
   - transport errors (connect, read, write, pool and timeout) and how they map to the error model.
   - keys and consumer ids that contain `/`, `%`, spaces or non-ASCII text, or that are exactly `.` or `..`. Say how they are percent-encoded in the path. `.` and `..` are unreserved, so URL normalization would remove them unless they are encoded or refused.
+    - At the pin, a `/` in a key travels in its path segment as `%2F`: the router matches the encoded path, and the service decodes each segment after the match. The service's own HTTP test sends a `pocket_key` holding `/` as `%2F` (T60, "What exists today", read at upstream `504de39`; `http-api.md` does not say).
+    - T60's ruled key rules are an input to the decision on client-side key checks (README, "Ruled, not landed"). A `pocket_key` is one or more non-empty `/` segments, and a `record_key` is one non-empty segment with no `/`. The decoded full name is at most 1,024 UTF-8 bytes. NUL, CR, LF, `.` and `..` segments are refused, and so is a raw `%2F` or `%2f` on the new route. Apart from the router's 404 for an empty `record_key` on the single `PUT`, none of these rules is enforced at the pin. Decide whether the client checks any of them before T60 lands, and say why. A check the server does not make yet would refuse keys the service accepts today.
   - empty values: whether an empty pocket key, record key, consumer id or lease id is refused on the client. In a path it would leave an empty segment, and in a JSON body (batch publish, and the lease actions' `consumer_id`) it would reach the service.
+    - At the pin, a single `PUT` with an empty `record_key` gets an empty 404 from the router, while an empty `pocket_key` is accepted. Batch publish accepts both empty keys (T60, "Context", read at upstream `504de39`). T60 rules that neither key may be empty (T60, "The ruling this ticket lands").
+  - URL length: the service answers 414 URI Too Long to a request target over 65,534 bytes, encoded (T60, "Context"). The client rarely gets that far: `httpx2` raises `httpx2.InvalidURL`, which is not an `httpx2.HTTPError`, when it builds a request whose full URL is over 65,536 characters, before anything is sent. Decide how that error reaches the caller on every route that puts a key, consumer id or lease id in the path, and whether the client checks the length itself first.
+  - exact request bodies: every JSON request body at the pin refuses an unknown field with 400 `bad_request` (T54). The client sends exactly the fields each route reads and nothing else. That includes forward-compatible fields: before T60 lands, sending `pocket_key` on ack or nack is refused.
   - rank range: decide whether the client refuses a rank outside the signed 64-bit range before sending it.
   - payloads: bytes in, standard base64 with padding on the wire, bytes out.
-  - the lease id: decide whether the client treats it as an opaque string or checks its shape. Absorbing the README's drift table is the reason to weigh.
-  - pull `limit`: whether the client refuses a negative limit. `limit: 0` must stay sendable, because lost-batch recovery depends on it.
+  - the lease id: decide whether the client treats it as an opaque string or checks its shape. At the pin its shape is known: a 36-character hyphenated lower-case UUIDv7 (`8-4-4-4-12`). Any other shape answers 400 `bad_request`, checked before anything else. An id of that shape that is not a valid UUIDv7, such as a lower-case hyphenated UUIDv4, passes the service's shape check and answers 409 `lease_not_active`. If the client checks the shape, say whether it checks the version too. A client that refuses a non-v7 UUID turns the service's 409 into a client-side error.
+  - pull `limit`: whether the client refuses a negative limit. `limit: 0` must stay sendable: it is one of the two lost-batch recovery paths below, and it is what a pull under a lease uses to extend the lease without taking records.
   - the shared wire codecs that ticket 03 builds for every later slice: the path-segment encoder, payload base64, the rank range, and the lease-id type.
 - [ ] **Response validation and result types.** For each route, give the result type's fields, and decide how each of these is handled. Later tickets test them against this record.
   - `healthz`: a 200 whose body is not `ok`. `readyz`: whether 503 `not_ready` is a result value or the shared `not_ready` error, and a 204 that carries a body;
   - an unknown `outcome` value on publish or pull, an unknown `mark` on the lease read, and an unknown `pocket` value on release;
   - a 204 that carries a body, and a 200 with an empty body, on the lease read;
-  - an extra field the client does not know, such as `lease_id` on the lease read or release after 0025;
-  - ack and nack answering `expires_at` in place of `outcome`, the 0025 shape;
+  - an extra field the client does not know, such as `lease_id` on release once T51 lands. At the pin, `lease_id` on the lease read is expected, not extra, and a lease read without it is malformed;
+  - ack and nack answering `expires_at` in place of `outcome`, the T51 shape;
   - batch publish: an empty row list, and a response whose outcome count differs from the row count;
-  - refusal messages: whether the client ever parses `message`, for example the row number in a batch refusal, or only passes it through.
+  - refusal messages: whether the client ever parses `message`, for example the row a batch refusal names, or only passes it through. At the pin a batch refusal names its row two ways: `records[n]`, counted from 0, for a deserialization error, and `row N`, counted from 1, for the base64 and size checks.
 - [ ] **Client lifecycle.** Decide the async context manager that owns one `httpx2.AsyncClient`, and record:
   - the base URL, and how it is validated and normalized (scheme, trailing slash, any path prefix);
   - the default timeouts and how to override them;
@@ -85,9 +91,14 @@ Each item below needs a decision and a reason. Where it gives an example, the ex
     - which exception wins when the body and the renew or the release both fail.
     - Renew is idempotent, so the helper may try it again on a transport error or a 408. Decide whether it does. If it does, say how many times and within what bound, and state this as the one exception to the MVP's no-automatic-retry rule.
   - **Release on exit:** the release is shielded from cancellation and bounded by a timeout. Decide the bound, and what happens when the release fails or times out.
-  - **Lost-batch recovery:** decide whether the helper or the caller recovers a batch lost to a 408 or a disconnect by pulling with `limit: 0` (`http-api.md`, "Routes", the paragraph on a lost batch).
+  - **Lost-batch recovery:** decide whether the helper or the caller recovers a batch lost to a 408 or a disconnect, and how (`http-api.md`, "Routes", the paragraph on a lost batch). At the pin there are two ways:
+    - the lease read returns `lease_id` and the held set, and does not extend the lease;
+    - a pull with `{"limit": 0}` returns the lease id and extends the lease. If the lease has already lapsed, it claims a queued pocket under a new lease, where the lease read would answer 204. Once T46 lands, it answers `nothing_claimed` when there is no lease, instead of claiming a pocket.
+
+    Weigh the two, and say which one the client uses or documents.
   - **Pulls and acks:** whether the helper pulls, or only holds a lease that the caller's pull created. Also decide what the `async with` yields, and whether it offers ack and nack on what it yields. Ticket 09 is blocked only by ticket 07. If the helper offers ack or nack, say in the hand-back that ticket 09 also needs ticket 06, so the maintainer can add that edge before ticket 09 starts.
-- [ ] **Drift policy.** Decide how the 0025 changes in the README's drift table are absorbed. At minimum, the client builds against one pinned SHA, a re-pin happens only through a ticket, and that ticket updates the record, the spec and the Pact interactions together. Also decide whether the MVP tolerates both lease-id shapes in the meantime.
+- [ ] **Drift policy.** Decide how the client absorbs the changes in the README's "Ruled, not landed" table: T51's answers, T46's `nothing_claimed` and T60's route, key rules, `InvalidRecordName` and `pocket_key` on ack and nack. At minimum, the client builds against one pinned SHA, a re-pin happens only through a ticket, and that ticket updates the record, the spec and the Pact interactions together.
+  - Decide whether the ack and nack methods take a pocket key in their signature now, ahead of the wire, or only when T60 lands. Either way, the MVP does not send `pocket_key` until the wire takes it (T54), and T60 has not settled whether it will be required.
 - [ ] **Out of scope.** The record lists, with a reason for each:
   - authentication and TLS settings beyond what `httpx2` does by default;
   - a sync API;

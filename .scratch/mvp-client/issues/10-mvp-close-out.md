@@ -48,8 +48,8 @@
 
 - [ ] A follow-up list is added to this ticket and to a "Status" section in `README.md`. Accepted decision records are not edited. The list holds at least:
   - **Provider verification of the pact files:** how they reach `pachinko`, which decision 0008 left open.
-  - **The 0025 drift:** a re-pin ticket that names each item in the README's drift table.
-  - **Risks and untested items:** every risk the slice hand-backs named, such as `%2F` in path segments, and every wire fact the audit found untested.
+  - **The ruled, not landed drift (T51, T46, T60):** a re-pin ticket that names each row of the README's "Ruled, not landed" table that changes the wire. T48 and T52 change nothing on the wire.
+  - **Risks and untested items:** every risk the slice hand-backs named, such as the router edges ticket 04 took from T60's context rather than `http-api.md`, and every wire fact the audit found untested.
 
 ## Done
 

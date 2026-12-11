@@ -18,17 +18,14 @@ The wire at the pin (`http-api.md`, "Routes" and the paragraphs that follow it):
   - With no lease, it claims a queued pocket and returns an empty batch, or answers `no_pocket` when no pocket is queued.
   - A `limit` above the service's maximum returns at most that many.
 - **Lease read:** `GET /consumers/{consumer_id}/lease`.
-  - With a lease, it answers 200 `{"pocket_key", "expires_at", "records": [{"record_key", "rank", "payload", "mark"}]}`. The records are smallest position first, and `mark` is `unsettled`, `acked` or `nacked`. The body has **no `lease_id`**.
+  - With a lease, it answers 200 `{"lease_id", "pocket_key", "expires_at", "records": [{"record_key", "rank", "payload", "mark"}]}`. The records are smallest position first, and `mark` is `unsettled`, `acked` or `nacked`. The body **carries `lease_id`** (T50). Reading the lease does not extend it: only pull, ack, nack and renew do (upstream `docs/project/terminology.md`, the "Lease" row under "The domain"), and `http-api.md`'s paragraph on a lost batch contrasts the lease read with a `limit: 0` pull, "which also extends the lease".
   - With no lease, it answers 204 with no body, for any consumer id.
-- **Field formats:** `expires_at` is milliseconds since the Unix epoch on the server's clock. `lease_id` is 32 lower-case hex digits at the pin.
+- **Field formats:** `expires_at` is milliseconds since the Unix epoch on the server's clock. `lease_id` is a 36-character hyphenated lower-case UUIDv7 (`8-4-4-4-12`).
+- **Request bodies:** the pull body is exactly `{"limit": <int>}`. An unknown field is refused with 400 `bad_request` naming it (T54).
 - **Shared consumer ids:** two consumers that send the same consumer id share one lease, and nothing detects it.
-- **Lost batch:** a pull that is answered 408, or whose client disconnects while it is applied, loses its batch. The records stay held and are not handed out again. To recover, pull with `{"limit": 0}`, which returns the lease id, then release the lease or act on the held records.
+- **Lost batch:** a pull that is answered 408, or whose client disconnects while it is applied, never sees the batch reply. Its held records and `lease_id` are visible through the lease read, and they are not handed out again. To recover without pulling more records, read `lease_id` and the held set from the lease read, or pull with `{"limit": 0}`, which also extends the lease. Then act on the held records or release the lease.
 
-The drift from upstream decision 0025 hits this ticket hardest (`.scratch/mvp-client/README.md`, "Known wire drift"):
-
-- `limit` below 1 with no lease will answer `{"outcome": "nothing_claimed"}` and claim nothing;
-- the lease read will gain `lease_id`;
-- the lease id becomes a hyphenated UUIDv7.
+One ruled change has not landed (`.scratch/mvp-client/README.md`, "Ruled, not landed"): once T46 lands, a `limit` below 1 with no lease answers `{"outcome": "nothing_claimed"}` and claims nothing.
 
 **Constraints:**
 
@@ -43,11 +40,14 @@ The drift from upstream decision 0025 hits this ticket hardest (`.scratch/mvp-cl
 ## Library
 
 - [ ] The pull method returns the batch type or the no-pocket type that 0018 names. A batch carries its lease id as 0018 says: opaque, or shape-checked.
-- [ ] The lease-read method returns the lease type with each record's mark, or none on 204. A 200 with an empty body, and a 204 with a body, are handled as 0018 says.
+- [ ] The lease-read method returns the lease type with its lease id, held as the batch's is, and each record's mark, or none on 204. A 200 with an empty body, and a 204 with a body, are handled as 0018 says.
 - [ ] Records decode their payload from base64 to bytes, and rank as a signed 64-bit integer. An unknown `outcome` or `mark` value is handled as 0018 says.
-- [ ] The consumer id is percent-encoded with ticket 03's shared path-segment encoder, with a test on the exact path.
-- [ ] A negative `limit` is handled as 0018 decided. `limit: 0` is always sent, never refused on the client, because recovery depends on it. The test or the docstring names the 0025 drift for `limit` below 1 with no lease.
-- [ ] The lost-batch recovery is documented in the pull method's docstring (ticket 10 carries it into the user docs), with a test of the `limit: 0` call returning a batch with no records and a lease id.
+- [ ] The consumer id is percent-encoded with ticket 03's shared path-segment encoder, with a test on the exact path. A consumer id that makes the URL too long for `httpx2` is handled as 0018 says, with a test.
+- [ ] A negative `limit` is handled as 0018 decided. `limit: 0` is always sent, never refused on the client, because recovery may depend on it. The test or the docstring names T46's `nothing_claimed` for `limit` below 1 with no lease.
+- [ ] The pull request body is exactly `{"limit": <int>}`, with a test that asserts the decoded body, so that no extra field, which the pin refuses, is ever sent.
+- [ ] The lost-batch recovery is documented in the pull method's docstring (ticket 10 carries it into the user docs), as 0018 decided, with a test for each path:
+  - the lease read returning the `lease_id` and the held records after a pull was lost;
+  - the `limit: 0` call returning a batch with no records and a lease id.
 
 ## Contract and client tests
 
@@ -59,7 +59,7 @@ The drift from upstream decision 0025 hits this ticket hardest (`.scratch/mvp-cl
   - a lease read with records under each mark;
   - a lease read answering 204.
 - [ ] respx2 tests cover:
-  - the lease read with an extra `lease_id` field (the 0025 shape), an unknown `mark`, a 200 with an empty body and a 204 with a body, each handled as 0018 says;
+  - a lease read missing `lease_id`, an unknown `mark`, a 200 with an empty body and a 204 with a body, each handled as 0018 says;
   - an unknown outcome;
   - a batch whose lease id has the wrong shape (or a test that the id is passed through opaquely, as 0018 decided);
   - a 408 on pull, not retried, with the lost-batch error or outcome 0018 names;
@@ -79,6 +79,6 @@ The drift from upstream decision 0025 hits this ticket hardest (`.scratch/mvp-cl
 - [ ] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
 - [ ] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Re-run `just check`, then run the `handback` review, and fix or rebut each finding.
 - [ ] Fail-then-pass evidence in the hand-back:
-  - the lease-read Pact interaction failing when the client expects a `lease_id` in the body, then passing;
+  - the lease-read Pact interaction failing when the client drops or ignores `lease_id`, so that the lease type does not carry it, then passing;
   - the 204 test failing when the client tries to decode a body, then passing.
-- [ ] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections. It also names every 0025 drift item this ticket will have to absorb at the next re-pin.
+- [ ] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections. It also names every item in the README's "Ruled, not landed" table that this ticket will have to absorb at the next re-pin.

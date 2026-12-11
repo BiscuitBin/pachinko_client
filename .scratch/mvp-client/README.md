@@ -11,26 +11,54 @@ The library also gets a held-lease helper. The work is done as tracer bullets: t
 
 ## Upstream pin
 
-The wire facts quoted in these tickets come from `BiscuitBin/pachinko` branch `quint-spec` at commit `1fe682d` (`1fe682d44bc4aa9cb1235b91c4b1e312e8132231`, fetched 2026-12-09). The sources are:
+The wire facts quoted in these tickets come from `BiscuitBin/pachinko` branch `quint-spec` at commit `6778e9b` (`6778e9bb353af899382b127a4c20b6610dac58eb`, fetched 2026-12-11). The sources are:
 
-- [`docs/reference/http-api.md`](https://github.com/BiscuitBin/pachinko/blob/1fe682d44bc4aa9cb1235b91c4b1e312e8132231/docs/reference/http-api.md), which owns the wire;
-- [`docs/decisions/0025-caller-contract.md`](https://github.com/BiscuitBin/pachinko/blob/1fe682d44bc4aa9cb1235b91c4b1e312e8132231/docs/decisions/0025-caller-contract.md), which is decided but has not landed. Its section "The wire" lists the coming changes.
+- [`docs/reference/http-api.md`](https://github.com/BiscuitBin/pachinko/blob/6778e9bb353af899382b127a4c20b6610dac58eb/docs/reference/http-api.md), which owns the wire;
+- [`docs/decisions/0025-caller-contract.md`](https://github.com/BiscuitBin/pachinko/blob/6778e9bb353af899382b127a4c20b6610dac58eb/docs/decisions/0025-caller-contract.md), decided on 2026-12-07. Its section "The wire" lists its changes. Its lease id has landed (T50); its answers and the pull that claims nothing have not;
+- [`docs/decisions/0026-clock-model.md`](https://github.com/BiscuitBin/pachinko/blob/6778e9bb353af899382b127a4c20b6610dac58eb/docs/decisions/0026-clock-model.md), the service's clock, which has landed (T55);
+- [`tickets/T60-record-names-and-put-route.md`](https://github.com/BiscuitBin/pachinko/blob/6778e9bb353af899382b127a4c20b6610dac58eb/tickets/T60-record-names-and-put-route.md), the source for the maintainer's T60 ruling of 2026-12-10. That ruling will become decision 0030, which is not written yet. These tickets treat as ruled only what T60's section "The ruling this ticket lands" fixes, and take nothing from the details it leaves open for its step 2. A few router facts come from its sections "Context" and "What exists today", which describe the service as read at upstream `504de39`, not `http-api.md`; the tickets that use them say so.
 
-Ticket 01 records the authoritative pin in a decision record. If that pin differs from `1fe682d`, the record lists every wire fact that changed. **That list wins over the text of tickets 03–10**, including the text of their checkboxes and their fail-then-pass evidence. Where a fact in a checkbox changed, the implementing agent reads the checkbox with the new fact, ticks it on that reading, and names each such checkbox in its hand-back.
+Ticket 01 records the authoritative pin in a decision record. If that pin differs from `6778e9b`, the record lists every wire fact that changed. **That list wins over the text of tickets 03–10**, including the text of their checkboxes and their fail-then-pass evidence. Where a fact in a checkbox changed, the implementing agent reads the checkbox with the new fact, ticks it on that reading, and names each such checkbox in its hand-back.
 
-### Known wire drift
+### Changed since `1fe682d`, at the pin
 
-Upstream decision 0025 was decided on 2026-12-07. It lands through upstream tickets T50 (the lease id), T51 (the answers) and T52 (the refusals), together with T46 (the pull that claims nothing) and T48 (the rank range). At `1fe682d` none of it is on the wire. Once it lands, these things change (0025, "The wire", "The lease's id, its sources and its text form" and "Consequences"):
+These tickets were first written against `1fe682d` (`1fe682d44bc4aa9cb1235b91c4b1e312e8132231`, fetched 2026-12-09). Between it and the pin, upstream landed T50 (0025's lease id), T54 (unknown fields are refused) and T55 (the clock, decision 0026). In `http-api.md`, these facts changed:
 
-| Today, at `1fe682d` | After 0025 |
-| --- | --- |
-| `lease_id` is 32 lower-case hex digits | a 36-character hyphenated lower-case UUIDv7. Any other shape is 400 `bad_request`, and a well-formed non-v7 UUID is 409 `lease_not_active` |
-| ack and nack answer `{"outcome": "acked"}` or `{"outcome": "nacked"}` | `{"expires_at": ...}`, the same for a first mark and a repeat |
-| a pull with `limit` of zero or less and no lease claims a queued pocket and answers an empty batch, or answers `no_pocket` when none is queued | 200 `{"outcome": "nothing_claimed"}` whatever is queued, and nothing is claimed |
-| the lease read carries no `lease_id` | it gains a `lease_id` field |
-| release answers `{"pocket": "queued"}` or `{"pocket": "idle"}` | `{"pocket": ..., "lease_id": ...}` |
+| At `1fe682d` | At the pin | Source and `http-api.md` section |
+| --- | --- | --- |
+| `lease_id` is 32 lower-case hex digits | a 36-character hyphenated lower-case UUIDv7 (`8-4-4-4-12`). Any other shape is 400 `bad_request`, checked first. A 36-character hyphenated lower-case UUID that is not a valid UUIDv7, such as a UUIDv4, passes the shape check and is 409 `lease_not_active` | T50; "Routes" (the check order of a lease route) and "Errors" |
+| the lease read carries no `lease_id` | it carries `lease_id` | T50; "Routes" |
+| a lost batch is recovered by a pull with `{"limit": 0}`, which returns the lease id | read `lease_id` and the held set from the lease read, or pull with `{"limit": 0}`, which also extends the lease | T50; "Routes" (the paragraph on a lost batch) |
+| the server ignores JSON fields a route does not read | every JSON request body refuses an unknown field with 400 `bad_request` naming it, and nothing is applied. On a batch row the message uses serde's 0-based path, such as `records[1].publisher_id`, and no row applies | T54; "Routes", "Batch publish" and "Errors" |
+| a batch refusal names its row counted from 1 | a deserialization error (an unknown, missing or wrongly typed field in a row) names `records[n]`, counted from 0. The route's own base64 and size checks still name `row N`, counted from 1 | T54; "Batch publish" |
 
-The error body `{"error": code, "message": text}` and the code-to-status map do not change. Ticket 01 decides how the client absorbs this drift.
+T55 changes no route shape. Its stamps carry the wall clock's error at the service's start, and they fall behind true time across a host suspend that the monotonic clock does not count (0026, "Open point 7: the source", the ruling on calendar time). This is a fact about the server's clock, not a route.
+
+### Ruled, not landed
+
+These are ruled upstream but are not on the wire at the pin. A later re-pin ticket absorbs them, and ticket 01 decides how the client prepares for them.
+
+| Upstream | Today, at the pin | Once it lands |
+| --- | --- | --- |
+| T51 (0025, "The wire") | ack and nack answer `{"outcome": "acked"}` or `{"outcome": "nacked"}`; release answers `{"pocket": "queued"}` or `{"pocket": "idle"}` | ack and nack answer `{"expires_at": ...}`, the same for a first mark and a repeat; release answers `{"pocket": ..., "lease_id": ...}` |
+| T46 (0025, "The wire") | a pull with a `limit` below 1 and no lease claims a queued pocket and answers an empty batch, or answers `no_pocket` when none is queued | 200 `{"outcome": "nothing_claimed"}` whatever is queued, and nothing is claimed |
+| T48 | a rank outside the signed 64-bit range is refused with 400 `bad_request` (T48, "Context"), and on batch publish it refuses the whole batch, because every check precedes any row | no wire change |
+| T52 ("Goal": "The wire's statuses, codes and error shape are unchanged") | the error body `{"error": code, "message": text}` and the code-to-status map in `http-api.md`, "Errors" | no wire change |
+| T60 (ruled 2026-12-10, decision 0030 to come) | single publish is `PUT /pockets/{pocket_key}/records/{record_key}`, and keys have no rules beyond what the router imposes; the ack and nack body is exactly `consumer_id` and `record_key`, so `pocket_key` is refused (T54) | see below |
+
+T60's ruling, quoted from its section "The ruling this ticket lands":
+
+- **Route:** single publish moves to `PUT /records/{*name}`, and the name is split at its last `/` into `pocket_key` and `record_key`.
+- **Key rules:**
+  - a `pocket_key` is one or more non-empty `/` segments, and a `record_key` is one non-empty segment, so it has no `/`;
+  - the decoded full name, `pocket_key + "/" + record_key`, is at most 1,024 UTF-8 bytes;
+  - NUL, CR, LF, and any segment equal to `.` or `..` are refused, and nothing is normalized;
+  - on `PUT /records/{*name}`, an encoded slash (`%2F` or `%2f`) in the raw request path is refused.
+- **`InvalidRecordName`:** a new named refusal, checked after `RankOutOfRange` and before `EqualRank`. On `POST /records` it answers 400 `bad_request` for a bad row, checked across all rows before any row applies. Its 400 on the new `PUT` is T60's own inference, still to be confirmed.
+- **Ack and nack:** the body gains `pocket_key` beside `consumer_id` and `record_key`. Whether it is required, and what a missing, wrong or malformed one answers, are still open.
+- **Still open upstream:** the wire check order, what `PUT /records/` answers, whether a key may hold a literal `%2F` after decoding, and how malformed percent escapes are handled.
+
+Decision 0025 and T52 keep the error body `{"error": code, "message": text}` and the code-to-status map. T60 may not: a wrong `pocket_key` on ack or nack could get a new named refusal, and `InvalidRecordName`'s status on the new `PUT` is not confirmed. Ticket 01's "Wire edges" item decides how the client meets a code it does not know.
 
 ## Tickets
 
@@ -79,14 +107,23 @@ The two moments are:
 
 Both reviewers run read-only. Run these commands from the root of the ticket's worktree. `<name>` is `mvp-<NN>-<moment>`, for example `mvp-03-design`.
 
-1. Fetch the pinned upstream sources into the worktree, so that both reviewers can read them offline. When ticket 01 re-pins, also fetch `http-api.md` at `1fe682d` under another name, so reviewers can check its change table. `<sha>` is the full pin from decision 0018, or `1fe682d44bc4aa9cb1235b91c4b1e312e8132231` until that record exists.
+1. Fetch the pinned upstream sources into the worktree, so that both reviewers can read them offline. `<sha>` is the full pin from decision 0018, or `6778e9bb353af899382b127a4c20b6610dac58eb` until that record exists. If T60's decision record `docs/decisions/0030-record-names-and-put-route.md` exists at the pin, add it to the loop.
 
    ```sh
    mkdir -p ai_tmp/upstream
-   for f in reference/http-api.md decisions/0025-caller-contract.md project/terminology.md; do
-     gh api "repos/BiscuitBin/pachinko/contents/docs/$f?ref=<sha>" --jq .content \
-       | base64 -d >| "ai_tmp/upstream/${f##*/}"
+   for p in docs/reference/http-api.md docs/decisions/0025-caller-contract.md \
+       docs/decisions/0026-clock-model.md docs/project/terminology.md \
+       tickets/T60-record-names-and-put-route.md; do
+     gh api "repos/BiscuitBin/pachinko/contents/$p?ref=<sha>" --jq .content \
+       | base64 -d >| "ai_tmp/upstream/${p##*/}"
    done
+   ```
+
+   When ticket 01 re-pins, also fetch `http-api.md` at the previous pin, this README's `6778e9b`, so reviewers can check the record's change table:
+
+   ```sh
+   gh api "repos/BiscuitBin/pachinko/contents/docs/reference/http-api.md?ref=6778e9bb353af899382b127a4c20b6610dac58eb" \
+     --jq .content | base64 -d >| ai_tmp/upstream/http-api-previous.md
    ```
 
 2. Write the prompt: copy the template below to `ai_tmp/reviews/<name>-prompt.md` and fill in the placeholders.
@@ -138,8 +175,12 @@ records under `docs/decisions/`.
 
 Moment: <design | handback>.
 Review: the branch diff `git diff main...HEAD`<, and these design artefacts: ...>.
-Upstream wire, pinned at <SHA from decision 0018>: `ai_tmp/upstream/http-api.md`, with the
-coming changes in `ai_tmp/upstream/0025-caller-contract.md`.
+Upstream wire, pinned at <SHA from decision 0018>: `ai_tmp/upstream/http-api.md`. Also read
+`ai_tmp/upstream/0025-caller-contract.md` (its lease id has landed in `http-api.md`; its answers
+and the pull that claims nothing have not), `ai_tmp/upstream/T60-record-names-and-put-route.md`
+(only its section "The ruling this ticket lands" is settled; its "Open details" and "Open points"
+are not), `ai_tmp/upstream/0026-clock-model.md`, `ai_tmp/upstream/terminology.md`<, and for a
+re-pin `ai_tmp/upstream/http-api-previous.md`>.
 
 Find what is wrong; do not summarise what is right. Focus on:
 1. Correctness: behaviour that does not do what the ticket and spec say.
@@ -162,5 +203,5 @@ Each hand-back includes these items:
 
 - **Review table:** every finding from both reviews at both moments, each with its reviewer and moment, and marked either *fixed* (with the commit) or *rebutted* (with the reason).
 - **Fail-then-pass evidence:** the evidence the ticket asks for, showing the new test or control failing before the change and passing after it.
-- **Wire facts:** the upstream wire facts the ticket relied on, each with an `http-api.md` section reference at the pin, and any difference from this README's pin.
+- **Wire facts:** the upstream wire facts the ticket relied on, each with an `http-api.md` section reference at the pin, and any difference from this README's pin. A fact that `http-api.md` does not state, such as a router edge from T60's "What exists today" or the clock from decision 0026, names the upstream file and section it came from instead, and is listed as a risk, because only `http-api.md` owns the wire.
 - **Spec divergence:** any place where the implementation diverged from `docs/specs/`. The spec is amended first, on the same branch (ticket 02's rule).
