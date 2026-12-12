@@ -17,7 +17,7 @@
 
 **Blocked by:** 01 (Refine and record the MVP scope), which must be signed off
 
-**Status:** ready-for-agent
+**Status:** awaiting sign-off
 
 ## How the spec names service concepts
 
@@ -281,6 +281,20 @@ alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: 
 
 ### Gate verification
 
-- **Manager full gate on `72d7b03`:** `just check` exited `0`, all tests passed, worktree unchanged.
+- **Manager full gate on `72d7b03`** (the commit the `handback` review read): `just check` exited `0`, 258 tests passed, worktree unchanged.
+- **Manager full gate on `6e06206`** (every review fix applied): `just check` exited `0`, 258 tests passed, worktree unchanged, `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`. The commit after it changes only this ticket file.
 - **Builder sandbox checks on `ece85dc`:** `UV_OFFLINE=1 uv run --frozen python scripts/spec_gate.py` passed (`alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`); `scripts/check_boundaries.py`, `scripts/check_lockfile.py`, `scripts/check_toml.py`, `scripts/check_py_lint.py`, `scripts/check_py_typecheck.py`, and `uv run --frozen pytest` (`239 passed` across the suite, including all `9` non-`just`/`prek` tests in `tests/test_specs.py` plus simulated `Placeholder`/`allium.entity.unused` fail-then-pass on `ece85dc`; only tests invoking `just` or `lychee`, which are absent from the builder sandbox, cannot run locally) all passed.
-- **Final `just check` on HEAD:** to be confirmed by the ticket 02 manager (`just` is not installed in the builder sandbox).
+
+The spec gate checks names, not fields or enum literals (see the import proof). The manager checked those by reading the spec against decision 0018, as did both reviewers. The fixes in `ece85dc` came after the last external review; only the manager's read and the gate cover them.
+
+### Spec divergence
+
+None. The spec models what decision 0018 lists, and there is no implementation yet to differ from it. `ExceptionCause`, `ForeignException` and `ProtocolError.reason` are marked modelling-only: they are not public names.
+
+### Process notes
+
+- **`main`:** it stayed at `b07e78d` throughout, so there was nothing to rebase onto or merge in. With a live remote builder and no force-push, the manager's brief would have merged `main` rather than rebased.
+- **Spec-to-code coupling:** no gate couples the spec to the code. `rg` found `VersionOnlyLibrarySurface` only in `docs/specs/client.allium`.
+- **Amendment rule:** tickets 03 to 09 each already say to amend the spec first on their own branch and to report it, so none needed an edit.
+- **Builder:** remote Antigravity agent, model `gemini-4-neon-xhigh`, one session, no relaunch.
+- **Authorization:** the maintainer authorized pushing this branch and opening its pull request on 2026-12-11.
