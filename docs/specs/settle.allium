@@ -43,6 +43,10 @@ entity AckCall {
         pending -> failed
         terminal: succeeded, refused, failed
     }
+
+    invariant NonEmptyAckConsumerId {
+        consumer_id != ""
+    }
 }
 
 -- In-flight `POST /leases/{lease_id}/nack` call.
@@ -59,6 +63,10 @@ entity NackCall {
         pending -> refused
         pending -> failed
         terminal: succeeded, refused, failed
+    }
+
+    invariant NonEmptyNackConsumerId {
+        consumer_id != ""
     }
 }
 
@@ -118,11 +126,12 @@ surface SettleLibrarySurface {
         -- (4) `404 record_not_held` (record not held under this lease's pocket),
         -- (5) `409 mark_conflict` (record already marked the opposite way).
         -- Cross-cutting refusals are `413 body_too_large`,
-        -- `408 request_timeout`, and `503 not_ready` (plus
-        -- `client/WireRefusalMappingSurface`'s uniform refusal decoder for all
-        -- 11 pairs). The two `409` codes (`lease_not_active` and
-        -- `mark_conflict`) are distinguished strictly by refusal `code`, never
-        -- by HTTP status alone. A refused action extends and resets nothing.
+        -- `408 request_timeout`, and `503 not_ready`; any refusal from the
+        -- 11-row map maps to its typed `RefusalError` (never `PullTimeoutError`)
+        -- through `client/WireRefusalMappingSurface`. The two `409` codes
+        -- (`lease_not_active` and `mark_conflict`) are distinguished strictly
+        -- by refusal `code`, never by HTTP status alone. A refused action
+        -- extends and resets nothing.
 }
 
 -- Service replies observed on the wire for an in-flight ack call.
@@ -139,7 +148,7 @@ surface AckWireSurface {
             when call.ack_state = pending
         DeliverAckRefusal(service, call, refusal)
             when call.ack_state = pending
-        FailAckCall(service, call, error)
+        FailAckCall(service, call, failure)
             when call.ack_state = pending
 }
 
@@ -157,7 +166,7 @@ surface NackWireSurface {
             when call.nack_state = pending
         DeliverNackRefusal(service, call, refusal)
             when call.nack_state = pending
-        FailNackCall(service, call, error)
+        FailNackCall(service, call, failure)
             when call.nack_state = pending
 }
 
@@ -216,22 +225,31 @@ rule DeliverAckResult {
     requires: call.ack_state = pending
     requires: expires_at >= 0
     ensures:
-        let result = MarkResult.created(expires_at: expires_at)
-        call.result = result
+        let mark_result = MarkResult.created(expires_at: expires_at)
+        call.result = mark_result
     ensures: call.ack_state = succeeded
 }
 
 rule DeliverAckRefusal {
     when: DeliverAckRefusal(service, call, refusal)
     requires: call.ack_state = pending
-    requires: refusal.code in {bad_request, lease_not_active, lease_not_yours, record_not_held, mark_conflict, body_too_large, request_timeout, not_ready}
+    requires: refusal.kind != PullTimeoutError
     ensures: call.ack_state = refused
 }
 
 rule FailAckCall {
-    when: FailAckCall(service, call, error)
+    when: FailAckCall(service, call, failure)
     requires: call.ack_state = pending
-    requires: error.kind in {TransportError, TransportTimeoutError, ProtocolError}
+    requires:
+        (failure.cause_kind = from_pachinko_error
+            and failure.pachinko_error.kind in {
+                ClientClosedError,
+                InvalidArgumentError,
+                TransportError,
+                TransportTimeoutError,
+                ProtocolError
+            })
+        or failure.cause_kind = from_foreign_exception
     ensures: call.ack_state = failed
 }
 
@@ -260,22 +278,31 @@ rule DeliverNackResult {
     requires: call.nack_state = pending
     requires: expires_at >= 0
     ensures:
-        let result = MarkResult.created(expires_at: expires_at)
-        call.result = result
+        let mark_result = MarkResult.created(expires_at: expires_at)
+        call.result = mark_result
     ensures: call.nack_state = succeeded
 }
 
 rule DeliverNackRefusal {
     when: DeliverNackRefusal(service, call, refusal)
     requires: call.nack_state = pending
-    requires: refusal.code in {bad_request, lease_not_active, lease_not_yours, record_not_held, mark_conflict, body_too_large, request_timeout, not_ready}
+    requires: refusal.kind != PullTimeoutError
     ensures: call.nack_state = refused
 }
 
 rule FailNackCall {
-    when: FailNackCall(service, call, error)
+    when: FailNackCall(service, call, failure)
     requires: call.nack_state = pending
-    requires: error.kind in {TransportError, TransportTimeoutError, ProtocolError}
+    requires:
+        (failure.cause_kind = from_pachinko_error
+            and failure.pachinko_error.kind in {
+                ClientClosedError,
+                InvalidArgumentError,
+                TransportError,
+                TransportTimeoutError,
+                ProtocolError
+            })
+        or failure.cause_kind = from_foreign_exception
     ensures: call.nack_state = failed
 }
 

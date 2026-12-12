@@ -73,6 +73,14 @@ entity PublishCall {
         pending -> failed
         terminal: succeeded, refused, failed
     }
+
+    invariant NonEmptyPublishKeys {
+        pocket_key != "" and record_key != ""
+    }
+
+    invariant ValidPublishRank {
+        rank >= wire/config.min_rank and rank <= wire/config.max_rank
+    }
 }
 
 -- In-flight `POST /records` batch publish call.
@@ -87,6 +95,16 @@ entity BatchPublishCall {
         pending -> refused
         pending -> failed
         terminal: succeeded, refused, failed
+    }
+
+    invariant NonEmptyValidBatchRecords {
+        records.count >= 1
+            and records.all(r =>
+                r.pocket_key != ""
+                and r.record_key != ""
+                and r.rank >= wire/config.min_rank
+                and r.rank <= wire/config.max_rank
+            )
     }
 }
 
@@ -127,16 +145,17 @@ surface PublishLibrarySurface {
         -- `{"outcome": "created" | "new_key" | "superseded" | "stale"}` returns
         -- `PublishOutcome`; an unknown value fails closed with `ProtocolError`.
         -- `409 equal_rank` raises `EqualRankError` regardless of payload.
-        -- Other documented refusals are `400 bad_request`,
+        -- Documented refusals are `409 equal_rank`, `400 bad_request`,
         -- `413 payload_too_large` (single `PUT` counts as row 1),
-        -- `413 body_too_large`, `408 request_timeout`, and `503 not_ready`
-        -- (plus `client/WireRefusalMappingSurface`'s uniform refusal decoder
-        -- for all 11 pairs). Retrying after `408` or transport failure is safe
-        -- (never done automatically by the client), though a retry returning
-        -- `stale` or `EqualRankError` shows that rank or higher is stored
-        -- rather than proving the first attempt landed. Unlanded T60
-        -- (`PUT /records/{*name}`, key rules, `InvalidRecordName`) is not
-        -- enforced at pin `2df967e4149c31a71b515d55093835d84905494e`.
+        -- `413 body_too_large`, `408 request_timeout`, and `503 not_ready`;
+        -- any refusal from the 11-row map maps to its typed `RefusalError`
+        -- (never `PullTimeoutError`) through `client/WireRefusalMappingSurface`.
+        -- Retrying after `408` or transport failure is safe (never done
+        -- automatically by the client), though a retry returning `stale` or
+        -- `EqualRankError` shows that rank or higher is stored rather than
+        -- proving the first attempt landed. Unlanded T60 (`PUT /records/{*name}`,
+        -- key rules, `InvalidRecordName`) is not enforced at pin
+        -- `2df967e4149c31a71b515d55093835d84905494e`.
 
     @guarantee PublishBatchWireContract
         -- `PachinkoClient.publish_batch(records) -> BatchPublishResult` takes a
@@ -157,12 +176,13 @@ surface PublishLibrarySurface {
         -- unknown/missing/wrongly typed field, out-of-range rank, or empty
         -- `records`), (3) `413 too_many_rows`, (4) `400 bad_request` (first bad
         -- base64 row), (5) `413 payload_too_large` (first oversized row), plus
-        -- cross-cutting `408 request_timeout` and `503 not_ready` (and the
-        -- uniform refusal decoder for all 11 pairs). Refusal `message` text
-        -- (whether `records[n]` 0-based or `row N` 1-based) is passed through
-        -- verbatim without parsing. Retrying after `408` or transport failure
-        -- is safe (never automatic); per-row `stale` or `equal_rank` on retry
-        -- does not prove the first attempt landed.
+        -- cross-cutting `408 request_timeout` and `503 not_ready`; any refusal
+        -- from the 11-row map maps to its typed `RefusalError` (never
+        -- `PullTimeoutError`) through `client/WireRefusalMappingSurface`.
+        -- Refusal `message` text (whether `records[n]` 0-based or `row N`
+        -- 1-based) is passed through verbatim without parsing. Retrying after
+        -- `408` or transport failure is safe (never automatic); per-row `stale`
+        -- or `equal_rank` on retry does not prove the first attempt landed.
 }
 
 -- Service replies observed on the wire for an in-flight single publish call.
@@ -179,7 +199,7 @@ surface PublishWireSurface {
             when call.publish_state = pending
         DeliverPublishRefusal(service, call, refusal)
             when call.publish_state = pending
-        FailPublishCall(service, call, error)
+        FailPublishCall(service, call, failure)
             when call.publish_state = pending
 }
 
@@ -197,7 +217,7 @@ surface BatchPublishWireSurface {
             when call.batch_publish_state = pending
         DeliverBatchPublishRefusal(service, call, refusal)
             when call.batch_publish_state = pending
-        FailBatchPublishCall(service, call, error)
+        FailBatchPublishCall(service, call, failure)
             when call.batch_publish_state = pending
 }
 
@@ -258,6 +278,7 @@ rule CallPublish {
     when: CallPublish(caller, session, pocket_key, record_key, rank, payload)
     requires: session.state = open
     requires: pocket_key != "" and record_key != ""
+    requires: rank >= wire/config.min_rank and rank <= wire/config.max_rank
     ensures: PublishCall.created(
         session: session,
         pocket_key: pocket_key,
@@ -285,14 +306,23 @@ rule DeliverPublishOutcome {
 rule DeliverPublishRefusal {
     when: DeliverPublishRefusal(service, call, refusal)
     requires: call.publish_state = pending
-    requires: refusal.code in {equal_rank, bad_request, payload_too_large, body_too_large, request_timeout, not_ready}
+    requires: refusal.kind != PullTimeoutError
     ensures: call.publish_state = refused
 }
 
 rule FailPublishCall {
-    when: FailPublishCall(service, call, error)
+    when: FailPublishCall(service, call, failure)
     requires: call.publish_state = pending
-    requires: error.kind in {TransportError, TransportTimeoutError, ProtocolError}
+    requires:
+        (failure.cause_kind = from_pachinko_error
+            and failure.pachinko_error.kind in {
+                ClientClosedError,
+                InvalidArgumentError,
+                TransportError,
+                TransportTimeoutError,
+                ProtocolError
+            })
+        or failure.cause_kind = from_foreign_exception
     ensures: call.publish_state = failed
 }
 
@@ -300,6 +330,12 @@ rule CallPublishBatch {
     when: CallPublishBatch(caller, session, records)
     requires: session.state = open
     requires: records.count >= 1
+    requires: records.all(r =>
+        r.pocket_key != ""
+        and r.record_key != ""
+        and r.rank >= wire/config.min_rank
+        and r.rank <= wire/config.max_rank
+    )
     ensures: BatchPublishCall.created(
         session: session,
         records: records,
@@ -319,22 +355,31 @@ rule DeliverBatchPublishResult {
     requires: call.batch_publish_state = pending
     requires: batch_outcomes.count = call.records.count
     ensures:
-        let result = BatchPublishResult.created(outcomes: batch_outcomes)
-        call.result = result
+        let batch_result = BatchPublishResult.created(outcomes: batch_outcomes)
+        call.result = batch_result
     ensures: call.batch_publish_state = succeeded
 }
 
 rule DeliverBatchPublishRefusal {
     when: DeliverBatchPublishRefusal(service, call, refusal)
     requires: call.batch_publish_state = pending
-    requires: refusal.code in {body_too_large, bad_request, too_many_rows, payload_too_large, request_timeout, not_ready}
+    requires: refusal.kind != PullTimeoutError
     ensures: call.batch_publish_state = refused
 }
 
 rule FailBatchPublishCall {
-    when: FailBatchPublishCall(service, call, error)
+    when: FailBatchPublishCall(service, call, failure)
     requires: call.batch_publish_state = pending
-    requires: error.kind in {TransportError, TransportTimeoutError, ProtocolError}
+    requires:
+        (failure.cause_kind = from_pachinko_error
+            and failure.pachinko_error.kind in {
+                ClientClosedError,
+                InvalidArgumentError,
+                TransportError,
+                TransportTimeoutError,
+                ProtocolError
+            })
+        or failure.cause_kind = from_foreign_exception
     ensures: call.batch_publish_state = failed
 }
 

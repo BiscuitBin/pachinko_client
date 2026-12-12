@@ -42,6 +42,10 @@ value HeldRecord {
     mark: Mark
 }
 
+-- Data reply of `PachinkoClient.pull` when no queued pocket is available
+-- (`NoPocket()`, ticket 05; carries no fields).
+value NoPocket {}
+
 ------------------------------------------------------------
 -- Entities
 ------------------------------------------------------------
@@ -61,30 +65,20 @@ entity Batch {
     }
 }
 
--- Data reply of `PachinkoClient.pull` when no queued pocket is available
--- (`NoPocket`, ticket 05).
-entity NoPocket {
-    pocket_claimed: Boolean
-
-    invariant NoPocketClaimed {
-        pocket_claimed = false
-    }
-}
-
 -- Discriminated return type of `PachinkoClient.pull` (`PullResult = Batch | NoPocket`,
 -- ticket 05), leaving room to add `NothingClaimed` additively when upstream
 -- T46 lands.
 entity PullResult {
-    result_kind: batch | no_pocket
+    result_kind: has_batch | has_no_pocket
     batch: Batch?
     no_pocket: NoPocket?
 
     invariant BatchPullResult {
-        result_kind = batch implies batch != null and no_pocket = null
+        result_kind = has_batch implies batch != null and no_pocket = null
     }
 
     invariant NoPocketPullResult {
-        result_kind = no_pocket implies no_pocket != null and batch = null
+        result_kind = has_no_pocket implies no_pocket != null and batch = null
     }
 }
 
@@ -116,6 +110,10 @@ entity PullCall {
         pending -> failed
         terminal: batch_returned, no_pocket_returned, refused, failed
     }
+
+    invariant ValidPullInputs {
+        consumer_id != "" and limit >= 0
+    }
 }
 
 -- In-flight `GET /consumers/{consumer_id}/lease` call.
@@ -132,7 +130,17 @@ entity LeaseReadCall {
         pending -> failed
         terminal: lease_returned, no_lease_returned, refused, failed
     }
+
+    invariant NonEmptyLeaseReadConsumerId {
+        consumer_id != ""
+    }
 }
+
+------------------------------------------------------------
+-- Defaults
+------------------------------------------------------------
+
+default NoPocket empty_no_pocket = {}
 
 ------------------------------------------------------------
 -- Surfaces
@@ -175,11 +183,13 @@ surface LeaseLibrarySurface {
         -- closed with `ProtocolError`. Documented refusals are
         -- `400 bad_request`, `413 body_too_large`, `408 request_timeout`
         -- (raises `PullTimeoutError` carrying `consumer_id`), and
-        -- `503 not_ready` (plus `client/WireRefusalMappingSurface`'s uniform
-        -- refusal decoder). Never retried automatically. At pin `2df967e`,
-        -- `limit == 0` with no active lease claims a queued pocket and answers
-        -- an empty `Batch` (or `NoPocket` when none is queued); under an active
-        -- lease it answers an empty `Batch` and extends the lease.
+        -- `503 not_ready`; any refusal from the 11-row map maps to its typed
+        -- `RefusalError` through `client/WireRefusalMappingSurface` (with
+        -- `408 request_timeout` always mapping to `PullTimeoutError`). Never
+        -- retried automatically. At pin `2df967e`, `limit == 0` with no active
+        -- lease claims a queued pocket and answers an empty `Batch` (or
+        -- `NoPocket` when none is queued); under an active lease it answers an
+        -- empty `Batch` and extends the lease.
 
     @guarantee PullRecoverFirstRule
         -- `pull` is not safe to retry blindly: `PullTimeoutError` (`408`), any
@@ -206,8 +216,9 @@ surface LeaseLibrarySurface {
         -- non-empty body, unknown `mark`, invalid rank/payload/`lease_id`, or
         -- malformed JSON fails closed with `ProtocolError`. Documented
         -- refusals are `408 request_timeout` and `503 not_ready` (no request
-        -- body, so no `body_too_large`; uniform refusal decoder covers all 11
-        -- pairs).
+        -- body, so no `body_too_large`); any refusal from the 11-row map maps
+        -- to its typed `RefusalError` (never `PullTimeoutError`) through
+        -- `client/WireRefusalMappingSurface`.
 }
 
 -- Service replies observed on the wire for an in-flight pull call.
@@ -226,7 +237,7 @@ surface PullWireSurface {
             when call.pull_state = pending
         DeliverPullRefusal(service, call, refusal)
             when call.pull_state = pending
-        FailPullCall(service, call, error)
+        FailPullCall(service, call, failure)
             when call.pull_state = pending
 }
 
@@ -246,7 +257,7 @@ surface LeaseReadWireSurface {
             when call.lease_read_state = pending
         DeliverLeaseReadRefusal(service, call, refusal)
             when call.lease_read_state = pending
-        FailLeaseReadCall(service, call, error)
+        FailLeaseReadCall(service, call, failure)
             when call.lease_read_state = pending
 }
 
@@ -319,18 +330,18 @@ rule DeliverPullBatch {
     requires: call.pull_state = pending
     requires: expires_at >= 0
     ensures:
-        let batch = Batch.created(
+        let pulled_batch = Batch.created(
             lease_id: lease_id,
             pocket_key: pocket_key,
             expires_at: expires_at,
             records: records
         )
-        let result = PullResult.created(
-            result_kind: batch,
-            batch: batch,
+        let pull_result = PullResult.created(
+            result_kind: has_batch,
+            batch: pulled_batch,
             no_pocket: null
         )
-        call.result = result
+        call.result = pull_result
     ensures: call.pull_state = batch_returned
 }
 
@@ -338,28 +349,35 @@ rule DeliverPullNoPocket {
     when: DeliverPullNoPocket(service, call)
     requires: call.pull_state = pending
     ensures:
-        let no_pocket = NoPocket.created(pocket_claimed: false)
-        let result = PullResult.created(
-            result_kind: no_pocket,
+        let pull_result = PullResult.created(
+            result_kind: has_no_pocket,
             batch: null,
-            no_pocket: no_pocket
+            no_pocket: empty_no_pocket
         )
-        call.result = result
+        call.result = pull_result
     ensures: call.pull_state = no_pocket_returned
 }
 
 rule DeliverPullRefusal {
     when: DeliverPullRefusal(service, call, refusal)
     requires: call.pull_state = pending
-    requires: refusal.code in {bad_request, body_too_large, request_timeout, not_ready}
     requires: refusal.code = request_timeout implies refusal.kind = PullTimeoutError
     ensures: call.pull_state = refused
 }
 
 rule FailPullCall {
-    when: FailPullCall(service, call, error)
+    when: FailPullCall(service, call, failure)
     requires: call.pull_state = pending
-    requires: error.kind in {TransportError, TransportTimeoutError, ProtocolError}
+    requires:
+        (failure.cause_kind = from_pachinko_error
+            and failure.pachinko_error.kind in {
+                ClientClosedError,
+                InvalidArgumentError,
+                TransportError,
+                TransportTimeoutError,
+                ProtocolError
+            })
+        or failure.cause_kind = from_foreign_exception
     ensures: call.pull_state = failed
 }
 
@@ -386,13 +404,13 @@ rule DeliverLeasePresent {
     requires: call.lease_read_state = pending
     requires: expires_at >= 0
     ensures:
-        let lease = Lease.created(
+        let active_lease = Lease.created(
             lease_id: lease_id,
             pocket_key: pocket_key,
             expires_at: expires_at,
             records: records
         )
-        call.lease = lease
+        call.lease = active_lease
     ensures: call.lease_read_state = lease_returned
 }
 
@@ -406,14 +424,23 @@ rule DeliverNoLease {
 rule DeliverLeaseReadRefusal {
     when: DeliverLeaseReadRefusal(service, call, refusal)
     requires: call.lease_read_state = pending
-    requires: refusal.code in {request_timeout, not_ready}
+    requires: refusal.kind != PullTimeoutError
     ensures: call.lease_read_state = refused
 }
 
 rule FailLeaseReadCall {
-    when: FailLeaseReadCall(service, call, error)
+    when: FailLeaseReadCall(service, call, failure)
     requires: call.lease_read_state = pending
-    requires: error.kind in {TransportError, TransportTimeoutError, ProtocolError}
+    requires:
+        (failure.cause_kind = from_pachinko_error
+            and failure.pachinko_error.kind in {
+                ClientClosedError,
+                InvalidArgumentError,
+                TransportError,
+                TransportTimeoutError,
+                ProtocolError
+            })
+        or failure.cause_kind = from_foreign_exception
     ensures: call.lease_read_state = failed
 }
 

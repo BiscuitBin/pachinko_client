@@ -61,6 +61,10 @@ entity RenewCall {
         pending -> failed
         terminal: succeeded, refused, failed
     }
+
+    invariant NonEmptyRenewConsumerId {
+        consumer_id != ""
+    }
 }
 
 -- In-flight `POST /leases/{lease_id}/release` call.
@@ -76,6 +80,10 @@ entity ReleaseCall {
         pending -> refused
         pending -> failed
         terminal: succeeded, refused, failed
+    }
+
+    invariant NonEmptyReleaseConsumerId {
+        consumer_id != ""
     }
 }
 
@@ -142,9 +150,10 @@ surface RenewReleaseLibrarySurface {
         -- well-formed non-v7 UUIDs),
         -- (3) `403 lease_not_yours` (another consumer id's active lease).
         -- Cross-cutting refusals are `413 body_too_large`,
-        -- `408 request_timeout`, and `503 not_ready` (plus
-        -- `client/WireRefusalMappingSurface`'s uniform refusal decoder for all
-        -- 11 pairs). A refused action changes and extends nothing.
+        -- `408 request_timeout`, and `503 not_ready`; any refusal from the
+        -- 11-row map maps to its typed `RefusalError` (never `PullTimeoutError`)
+        -- through `client/WireRefusalMappingSurface`. A refused action changes
+        -- and extends nothing.
 }
 
 -- Service replies observed on the wire for an in-flight renew call.
@@ -161,7 +170,7 @@ surface RenewWireSurface {
             when call.renew_state = pending
         DeliverRenewRefusal(service, call, refusal)
             when call.renew_state = pending
-        FailRenewCall(service, call, error)
+        FailRenewCall(service, call, failure)
             when call.renew_state = pending
 }
 
@@ -179,7 +188,7 @@ surface ReleaseWireSurface {
             when call.release_state = pending
         DeliverReleaseRefusal(service, call, refusal)
             when call.release_state = pending
-        FailReleaseCall(service, call, error)
+        FailReleaseCall(service, call, failure)
             when call.release_state = pending
 }
 
@@ -238,22 +247,31 @@ rule DeliverRenewResult {
     requires: call.renew_state = pending
     requires: expires_at >= 0
     ensures:
-        let result = RenewResult.created(expires_at: expires_at)
-        call.result = result
+        let renew_result = RenewResult.created(expires_at: expires_at)
+        call.result = renew_result
     ensures: call.renew_state = succeeded
 }
 
 rule DeliverRenewRefusal {
     when: DeliverRenewRefusal(service, call, refusal)
     requires: call.renew_state = pending
-    requires: refusal.code in {bad_request, lease_not_active, lease_not_yours, body_too_large, request_timeout, not_ready}
+    requires: refusal.kind != PullTimeoutError
     ensures: call.renew_state = refused
 }
 
 rule FailRenewCall {
-    when: FailRenewCall(service, call, error)
+    when: FailRenewCall(service, call, failure)
     requires: call.renew_state = pending
-    requires: error.kind in {TransportError, TransportTimeoutError, ProtocolError}
+    requires:
+        (failure.cause_kind = from_pachinko_error
+            and failure.pachinko_error.kind in {
+                ClientClosedError,
+                InvalidArgumentError,
+                TransportError,
+                TransportTimeoutError,
+                ProtocolError
+            })
+        or failure.cause_kind = from_foreign_exception
     ensures: call.renew_state = failed
 }
 
@@ -281,22 +299,31 @@ rule DeliverReleaseResult {
     requires: call.release_state = pending
     requires: returned_lease_id = call.lease_id
     ensures:
-        let result = ReleaseResult.created(pocket: pocket, lease_id: returned_lease_id)
-        call.result = result
+        let release_result = ReleaseResult.created(pocket: pocket, lease_id: returned_lease_id)
+        call.result = release_result
     ensures: call.release_state = succeeded
 }
 
 rule DeliverReleaseRefusal {
     when: DeliverReleaseRefusal(service, call, refusal)
     requires: call.release_state = pending
-    requires: refusal.code in {bad_request, lease_not_active, lease_not_yours, body_too_large, request_timeout, not_ready}
+    requires: refusal.kind != PullTimeoutError
     ensures: call.release_state = refused
 }
 
 rule FailReleaseCall {
-    when: FailReleaseCall(service, call, error)
+    when: FailReleaseCall(service, call, failure)
     requires: call.release_state = pending
-    requires: error.kind in {TransportError, TransportTimeoutError, ProtocolError}
+    requires:
+        (failure.cause_kind = from_pachinko_error
+            and failure.pachinko_error.kind in {
+                ClientClosedError,
+                InvalidArgumentError,
+                TransportError,
+                TransportTimeoutError,
+                ProtocolError
+            })
+        or failure.cause_kind = from_foreign_exception
     ensures: call.release_state = failed
 }
 

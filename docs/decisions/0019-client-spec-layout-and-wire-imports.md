@@ -18,9 +18,9 @@ Ticket 02 drafts the full MVP behavioural specification before implementation ti
 
 ### 1. Cross-file import proof (`alliumpy 3.6.1.post1`)
 
-The maintainer verified cross-file `use` resolution with `alliumpy 3.6.1.post1` using `alliumpy gate --fail-on warning <path>` against a throwaway pair (`wire.allium` defining `Batch`, and `client.allium` declaring `use "./wire.allium" as wire` and referencing `wire/Batch`):
+The ticket 02 manager verified cross-file `use` resolution with `.venv/bin/alliumpy` (`alliumpy 3.6.1.post1`) from the worktree root against throwaway pairs (`wire.allium` defining `Batch`, and `client.allium` declaring `use "./wire.allium" as wire` and referencing `wire/Batch` in `ai_tmp/probe/a`, or `wire/Nonexistent` in `ai_tmp/probe/b`):
 
-- **Both files in the check set (valid import):**
+- **Both files in the check set (`alliumpy gate --fail-on warning ai_tmp/probe/a`):**
 
   ```text
   alliumpy gate: 2 files, 0 errors, 0 warnings, 0 info, 0 findings, 0 unreadable: passed
@@ -28,7 +28,7 @@ The maintainer verified cross-file `use` resolution with `alliumpy 3.6.1.post1` 
 
   Exit status: `0`.
 
-- **Unknown imported name (`wire/Nonexistent`):**
+- **Unknown imported name `wire/Nonexistent` (`alliumpy gate --fail-on warning ai_tmp/probe/b`):**
 
   ```text
   warning: Reference 'wire/Nonexistent' names 'Nonexistent', which imported module 'wire' does not define. [allium.reference.unknownName]
@@ -36,7 +36,7 @@ The maintainer verified cross-file `use` resolution with `alliumpy 3.6.1.post1` 
 
   Total: `2 warnings`, exit status: `1`.
 
-- **Importing file checked alone (`client.allium` without `wire.allium` in the check set):**
+- **Importing file checked alone (`alliumpy gate --fail-on warning ai_tmp/probe/a/client.allium`):**
 
   ```text
   warning: Use path "./wire.allium" does not resolve to a file in the current check set. [allium.use.unresolvedPath]

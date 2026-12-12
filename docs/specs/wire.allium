@@ -27,6 +27,14 @@ value LeaseId {
     value: String
 }
 
+-- Modelling-only representation of an arbitrary non-`httpx2` Python `Exception`
+-- raised by a caller-supplied transport, response hook, or custom
+-- `policy.sleep` (not a `pachinko_client` public export).
+value ForeignException {
+    type_name: String
+    detail: String
+}
+
 ------------------------------------------------------------
 -- Contracts
 ------------------------------------------------------------
@@ -144,11 +152,14 @@ variant TransportError : PachinkoError {}
 variant TransportTimeoutError : PachinkoError {}
 
 -- Fail-closed protocol error (`ProtocolError`, direct subclass of
--- `PachinkoError`). `body_excerpt` is truncated to
--- `config.body_excerpt_max_chars` (256 UTF-8 characters).
+-- `PachinkoError`). Decision 0018 defines the public attributes `status_code`,
+-- `detail` (inherited from `PachinkoError`), and `body_excerpt` (truncated to
+-- `config.body_excerpt_max_chars` = 256 UTF-8 characters). `reason` below is a
+-- modelling-only failure classification, not a public Python attribute.
 variant ProtocolError : PachinkoError {
     status_code: Integer
     body_excerpt: String?
+    -- Modelling-only classification of fail-closed triggers (not a Python field).
     reason: unknown_refusal_code | refusal_status_mismatch | non_json_refusal_body
         | malformed_refusal_body | unexpected_http_status | http_status_error_hook
         | invalid_2xx_json | missing_required_field | wrong_json_field_type
@@ -242,6 +253,32 @@ variant RequestTimeoutError : RefusalError {}
 -- from `pull` and carries `consumer_id` to signal recover-first semantics.
 variant PullTimeoutError : RefusalError {
     consumer_id: String
+}
+
+-- Modelling-only union representing Python's `Exception` type (not a
+-- `pachinko_client` public export): preserves the original typed exception
+-- (`PachinkoError`, `RefusalError`, or unexpected `ForeignException`) for
+-- route failures and `LeaseLostError.cause` / `LeaseReleaseError.cause`.
+entity ExceptionCause {
+    cause_kind: from_pachinko_error | from_refusal_error | from_foreign_exception
+    pachinko_error: PachinkoError?
+    refusal_error: RefusalError?
+    foreign_exception: ForeignException?
+
+    invariant PachinkoCausePresent {
+        cause_kind = from_pachinko_error
+            implies pachinko_error != null and refusal_error = null and foreign_exception = null
+    }
+
+    invariant RefusalCausePresent {
+        cause_kind = from_refusal_error
+            implies refusal_error != null and pachinko_error = null and foreign_exception = null
+    }
+
+    invariant ForeignCausePresent {
+        cause_kind = from_foreign_exception
+            implies foreign_exception != null and pachinko_error = null and refusal_error = null
+    }
 }
 
 ------------------------------------------------------------

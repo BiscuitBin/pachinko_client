@@ -106,6 +106,21 @@ entity PachinkoClient {
     invariant NoTrustEnvWithSuppliedHttpClient {
         not owns_http_client implies trust_env = null
     }
+
+    invariant OwnedClientHasBooleanTrustEnv {
+        owns_http_client implies trust_env != null
+    }
+
+    invariant OwnedClientNotExternallyClosed {
+        owns_http_client implies not supplied_client_closed
+    }
+
+    invariant ValidClientTimeout {
+        (timeout.connect = null or timeout.connect > 0)
+            and (timeout.read = null or timeout.read > 0)
+            and (timeout.write = null or timeout.write > 0)
+            and (timeout.pool = null or timeout.pool > 0)
+    }
 }
 
 -- Observable result of invoking one of the ten CLI route commands.
@@ -203,6 +218,34 @@ entity CliRouteInvocation {
     invariant PullTimeoutExitsThirtyOne {
         exit_class = pull_timeout implies exit_code = 31 and not stdout_json and stderr_json
     }
+
+    invariant NotReadyDataOnlyOnReadyz {
+        exit_class = not_ready_data implies command = readyz
+    }
+
+    invariant NoPocketDataOnlyOnPull {
+        exit_class = no_pocket_data implies command = pull
+    }
+
+    invariant NoLeaseDataOnlyOnLease {
+        exit_class = no_lease_data implies command = lease
+    }
+
+    invariant BatchEqualRankOnlyOnPublishBatch {
+        exit_class = batch_equal_rank_data implies command = `publish-batch`
+    }
+
+    invariant NotReadyRefusalNotOnReadyz {
+        exit_class = not_ready implies command != readyz
+    }
+
+    invariant RequestTimeoutNotOnPull {
+        exit_class = request_timeout implies command != pull
+    }
+
+    invariant PullTimeoutOnlyOnPull {
+        exit_class = pull_timeout implies command = pull
+    }
 }
 
 ------------------------------------------------------------
@@ -275,8 +318,10 @@ surface ClientLifecycleSurface {
 
     provides:
         ConstructClientWithDefaults(caller, base_url)
-        ConstructClient(caller, base_url, timeout, trust_env?, owns_http_client)
+        ConstructClient(caller, base_url, timeout, trust_env?, owns_http_client, supplied_client_closed)
         RejectClientConstruction(caller, detail)
+        CloseSuppliedHttpClient(caller, client)
+            when not client.owns_http_client and not client.supplied_client_closed
         EnterClient(caller, client)
         ExitClient(caller, client, body_raised)
             when client.state = open
@@ -313,8 +358,9 @@ surface ClientLifecycleSurface {
         -- resolve relative route paths against `base_url`; supplied clients
         -- request absolute URLs combining `base_url` and the route path
         -- regardless of the supplied client's own base URL. `PachinkoClient`
-        -- never closes a caller-supplied `http_client` on exit. A closed
-        -- supplied `http_client` raises `ClientClosedError`, never a raw
+        -- never closes a caller-supplied `http_client` on exit. A supplied
+        -- `http_client` that is already closed at entry, or closed before or
+        -- during a request, raises `ClientClosedError`, never a raw
         -- `RuntimeError`.
 
     @guarantee ShieldedCloseAndCancellationCheckpoint
@@ -339,8 +385,8 @@ surface ClientLifecycleSurface {
         -- `--max-pull-batch`) are never hard-coded as client invariants.
 }
 
--- Shared wire refusal, protocol, and transport error mapping surface (defined
--- once here and shared by every route family).
+-- Shared wire refusal, protocol, transport, invalid-URL, and foreign-exception
+-- mapping surface (defined once here and shared by every route family).
 surface WireRefusalMappingSurface {
     facing service: wire/Service
     context client: PachinkoClient
@@ -376,6 +422,10 @@ surface WireRefusalMappingSurface {
             when client.state = open
         MapTransportTimeoutError(service, client, detail)
             when client.state = open
+        MapInvalidUrlError(service, client, detail)
+            when client.state = open
+        PropagateForeignException(service, client, foreign_exception)
+            when client.state = open
 
     @guarantee UniformRefusalDecoder
         -- Every route shares the same refusal decoder: any of the 11
@@ -383,10 +433,10 @@ surface WireRefusalMappingSurface {
         -- `RefusalError` subclass on every route, even if that route is not
         -- documented to answer that code. The only two route-specific
         -- exceptions are `408 request_timeout` on `pull` (which raises
-        -- `PullTimeoutError` carrying `consumer_id`) and `503 not_ready` on
-        -- `readyz` (which returns `ReadinessStatus(ready=False, message=<text>)`
-        -- as data). Refusal `message` text is passed through verbatim without
-        -- parsing.
+        -- `PullTimeoutError` carrying `consumer_id`; no other route may raise
+        -- `PullTimeoutError`) and `503 not_ready` on `readyz` (which returns
+        -- `ReadinessStatus(ready=False, message=<text>)` as data). Refusal
+        -- `message` text is passed through verbatim without parsing.
 
     @guarantee FailClosedProtocolAndTransportMapping
         -- No raw `httpx2` exception escapes a public `PachinkoClient` method:
@@ -465,7 +515,7 @@ surface CliRuntimeSurface {
     provides:
         InvokeRouteWithoutBaseUrl(operator, options, command)
             when options.base_url = null or options.base_url = ""
-        EmitCliErrorExit(operator, command, exit_class, exit_code)
+        EmitCliErrorExit(operator, command, exit_class)
 
     @guarantee SharedRootOptions
         -- Invocation shape is
@@ -556,22 +606,44 @@ rule ConstructClientWithDefaults {
     )
 }
 
-rule ConstructClient {
-    when: ConstructClient(caller, base_url, timeout, trust_env?, owns_http_client)
+rule ConstructOwnedClient {
+    when: ConstructClient(caller, base_url, timeout, trust_env?, owns_http_client, supplied_client_closed)
     requires: base_url != ""
-    requires: owns_http_client or trust_env = null
+    requires: owns_http_client and not supplied_client_closed
+    requires: (timeout.connect = null or timeout.connect > 0)
+        and (timeout.read = null or timeout.read > 0)
+        and (timeout.write = null or timeout.write > 0)
+        and (timeout.pool = null or timeout.pool > 0)
     ensures: PachinkoClient.created(
         base_url: base_url,
         timeout: timeout,
-        trust_env: trust_env,
-        owns_http_client: owns_http_client,
+        trust_env: trust_env ?? false,
+        owns_http_client: true,
         supplied_client_closed: false,
         state: new
     )
 }
 
+rule ConstructSuppliedClient {
+    when: ConstructClient(caller, base_url, timeout, trust_env?, owns_http_client, supplied_client_closed)
+    requires: base_url != ""
+    requires: not owns_http_client and trust_env = null
+    requires: (timeout.connect = null or timeout.connect > 0)
+        and (timeout.read = null or timeout.read > 0)
+        and (timeout.write = null or timeout.write > 0)
+        and (timeout.pool = null or timeout.pool > 0)
+    ensures: PachinkoClient.created(
+        base_url: base_url,
+        timeout: timeout,
+        trust_env: null,
+        owns_http_client: false,
+        supplied_client_closed: supplied_client_closed,
+        state: new
+    )
+}
+
 rule RejectTrustEnvWithSuppliedHttpClient {
-    when: ConstructClient(caller, base_url, timeout, trust_env?, owns_http_client)
+    when: ConstructClient(caller, base_url, timeout, trust_env?, owns_http_client, supplied_client_closed)
     requires: base_url != ""
     requires: not owns_http_client and trust_env != null
     ensures: wire/InvalidArgumentError.created(
@@ -582,6 +654,13 @@ rule RejectTrustEnvWithSuppliedHttpClient {
 rule RejectClientConstruction {
     when: RejectClientConstruction(caller, detail)
     ensures: wire/InvalidArgumentError.created(detail: detail)
+}
+
+rule CloseSuppliedHttpClient {
+    when: CloseSuppliedHttpClient(caller, client)
+    requires: not client.owns_http_client
+    requires: not client.supplied_client_closed
+    ensures: client.supplied_client_closed = true
 }
 
 rule EnterNewClient {
@@ -739,6 +818,23 @@ rule MapTransportTimeoutError {
     ensures: wire/TransportTimeoutError.created(detail: detail)
 }
 
+rule MapInvalidUrlError {
+    when: MapInvalidUrlError(service, client, detail)
+    requires: client.state = open
+    ensures: wire/InvalidArgumentError.created(detail: detail)
+}
+
+rule PropagateForeignException {
+    when: PropagateForeignException(service, client, foreign_exception)
+    requires: client.state = open
+    ensures: wire/ExceptionCause.created(
+        cause_kind: from_foreign_exception,
+        pachinko_error: null,
+        refusal_error: null,
+        foreign_exception: foreign_exception
+    )
+}
+
 rule InvokeRouteWithoutBaseUrl {
     when: InvokeRouteWithoutBaseUrl(operator, options, command)
     requires: options.base_url = null or options.base_url = ""
@@ -751,13 +847,208 @@ rule InvokeRouteWithoutBaseUrl {
     )
 }
 
-rule EmitCliErrorExit {
-    when: EmitCliErrorExit(operator, command, exit_class, exit_code)
-    requires: exit_class not in {succeeded, not_ready_data, no_pocket_data, no_lease_data, batch_equal_rank_data}
+rule EmitCliInternalError {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = internal_error
     ensures: CliRouteInvocation.created(
         command: command,
-        exit_class: exit_class,
-        exit_code: exit_code,
+        exit_class: internal_error,
+        exit_code: 1,
+        stdout_json: false,
+        stderr_json: true
+    )
+}
+
+rule EmitCliInvalidArgument {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = invalid_argument
+    ensures: CliRouteInvocation.created(
+        command: command,
+        exit_class: invalid_argument,
+        exit_code: 2,
+        stdout_json: false,
+        stderr_json: true
+    )
+}
+
+rule EmitCliTransportError {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = transport_error
+    ensures: CliRouteInvocation.created(
+        command: command,
+        exit_class: transport_error,
+        exit_code: 10,
+        stdout_json: false,
+        stderr_json: true
+    )
+}
+
+rule EmitCliTransportTimeout {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = transport_timeout
+    ensures: CliRouteInvocation.created(
+        command: command,
+        exit_class: transport_timeout,
+        exit_code: 11,
+        stdout_json: false,
+        stderr_json: true
+    )
+}
+
+rule EmitCliProtocolError {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = protocol_error
+    ensures: CliRouteInvocation.created(
+        command: command,
+        exit_class: protocol_error,
+        exit_code: 12,
+        stdout_json: false,
+        stderr_json: true
+    )
+}
+
+rule EmitCliBadRequest {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = bad_request
+    ensures: CliRouteInvocation.created(
+        command: command,
+        exit_class: bad_request,
+        exit_code: 20,
+        stdout_json: false,
+        stderr_json: true
+    )
+}
+
+rule EmitCliEqualRank {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = equal_rank
+    ensures: CliRouteInvocation.created(
+        command: command,
+        exit_class: equal_rank,
+        exit_code: 21,
+        stdout_json: false,
+        stderr_json: true
+    )
+}
+
+rule EmitCliLeaseNotActive {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = lease_not_active
+    ensures: CliRouteInvocation.created(
+        command: command,
+        exit_class: lease_not_active,
+        exit_code: 22,
+        stdout_json: false,
+        stderr_json: true
+    )
+}
+
+rule EmitCliLeaseNotYours {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = lease_not_yours
+    ensures: CliRouteInvocation.created(
+        command: command,
+        exit_class: lease_not_yours,
+        exit_code: 23,
+        stdout_json: false,
+        stderr_json: true
+    )
+}
+
+rule EmitCliRecordNotHeld {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = record_not_held
+    ensures: CliRouteInvocation.created(
+        command: command,
+        exit_class: record_not_held,
+        exit_code: 24,
+        stdout_json: false,
+        stderr_json: true
+    )
+}
+
+rule EmitCliMarkConflict {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = mark_conflict
+    ensures: CliRouteInvocation.created(
+        command: command,
+        exit_class: mark_conflict,
+        exit_code: 25,
+        stdout_json: false,
+        stderr_json: true
+    )
+}
+
+rule EmitCliTooManyRows {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = too_many_rows
+    ensures: CliRouteInvocation.created(
+        command: command,
+        exit_class: too_many_rows,
+        exit_code: 26,
+        stdout_json: false,
+        stderr_json: true
+    )
+}
+
+rule EmitCliPayloadTooLarge {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = payload_too_large
+    ensures: CliRouteInvocation.created(
+        command: command,
+        exit_class: payload_too_large,
+        exit_code: 27,
+        stdout_json: false,
+        stderr_json: true
+    )
+}
+
+rule EmitCliBodyTooLarge {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = body_too_large
+    ensures: CliRouteInvocation.created(
+        command: command,
+        exit_class: body_too_large,
+        exit_code: 28,
+        stdout_json: false,
+        stderr_json: true
+    )
+}
+
+rule EmitCliNotReady {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = not_ready
+    requires: command != readyz
+    ensures: CliRouteInvocation.created(
+        command: command,
+        exit_class: not_ready,
+        exit_code: 29,
+        stdout_json: false,
+        stderr_json: true
+    )
+}
+
+rule EmitCliRequestTimeout {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = request_timeout
+    requires: command != pull
+    ensures: CliRouteInvocation.created(
+        command: command,
+        exit_class: request_timeout,
+        exit_code: 30,
+        stdout_json: false,
+        stderr_json: true
+    )
+}
+
+rule EmitCliPullTimeout {
+    when: EmitCliErrorExit(operator, command, exit_class)
+    requires: exit_class = pull_timeout
+    requires: command = pull
+    ensures: CliRouteInvocation.created(
+        command: command,
+        exit_class: pull_timeout,
+        exit_code: 31,
         stdout_json: false,
         stderr_json: true
     )
