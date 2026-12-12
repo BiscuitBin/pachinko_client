@@ -69,10 +69,10 @@ Service refusals reach library callers as **typed exceptions** rooted at `Pachin
 
 ```text
 PachinkoError (Exception)
-├── ClientClosedError
+├── ClientClosedError                    # unentered/closed PachinkoClient, or closed supplied httpx2.AsyncClient
 ├── InvalidArgumentError
-├── TransportError                       # detail: str; __cause__ is httpx2.RequestError
-│   └── TransportTimeoutError            # httpx2.TimeoutException
+├── TransportError                       # detail: str; __cause__ is httpx2.RequestError (or cycle timeout)
+│   └── TransportTimeoutError            # httpx2.TimeoutException, or renew_cycle_timeout expiry in hold_lease
 ├── ProtocolError                        # status_code: int, detail: str, body_excerpt: str | None
 ├── RefusalError                         # status_code: int, code: str, message: str
 │   ├── BadRequestError                  # 400 bad_request
@@ -123,13 +123,13 @@ The client **fails closed with `ProtocolError`** (with `status_code`, diagnostic
 - an unknown refusal `error` code (including any future refusal code not in the table above);
 - a known refusal `error` code returned at any HTTP status other than its row above;
 - a non-2xx refusal whose body is not a JSON object with string `error` and string `message`;
-- an unexpected HTTP status (including `3xx` — owned clients set `follow_redirects=False` — empty `404`, `414 URI Too Long`, `500`, or `201`);
+- an unexpected HTTP status (including `3xx` — `follow_redirects=False` is passed on every request for both owned and caller-supplied `httpx2.AsyncClient` instances — empty `404`, `414 URI Too Long`, `500`, or `201`);
 - a 2xx body that is not valid JSON of the expected shape, misses a required field, carries the wrong JSON type (explicitly rejecting `bool` where `int` is required), or carries an unknown enum value (`outcome`, per-row batch outcome, `mark`, or `pocket`);
 - a `204` response with a non-empty body (`readyz` or `get_lease`), a `200` `healthz` whose text is not exact `"ok"`, or a `200` `get_lease` with an empty body.
 
 #### `408 request_timeout`, `503 not_ready`, and retry safety
 
-The MVP **never retries automatically** on any route method (`408`, `503`, or transport failure). The sole exception is the bounded renew retry inside `hold_lease` (Section 8). Per upstream `http-api.md` ("Request timeout" and "Shutdown"), a command handed to the service's owner before a 408 is not withdrawn, and during shutdown routes answer `503 not_ready` once the owner stops (the queue is in memory, so a restarted service starts empty).
+The MVP **never retries automatically** on any route method (`408`, `503`, or transport failure). The sole exception is the bounded renew retry inside `hold_lease` (Section 8). Per upstream [`http-api.md`, "Request timeout"](https://github.com/BiscuitBin/pachinko/blob/2df967e4149c31a71b515d55093835d84905494e/docs/reference/http-api.md#request-timeout) and [`http-api.md`, "Shutdown"](https://github.com/BiscuitBin/pachinko/blob/2df967e4149c31a71b515d55093835d84905494e/docs/reference/http-api.md#shutdown), a command handed to the service's owner before a 408 is not withdrawn, and during shutdown routes answer `503 not_ready` once the owner stops (the queue is in memory, so a restarted service starts empty).
 
 | Route | Safe to retry after `408`? | Effect of retrying after `408` |
 | --- | --- | --- |
@@ -137,8 +137,8 @@ The MVP **never retries automatically** on any route method (`408`, `503`, or tr
 | `POST /records` | Yes (upstream guarantee) | Safe. Rows apply independently in order; per-row `stale` or `equal_rank` does not prove the first attempt landed. |
 | `POST /consumers/{consumer_id}/pull` | **No — recover first** | The timed-out pull may have claimed a pocket and held records that are never handed out again under that lease. A retry pulls *more* records under the same lease (or claims a pocket if none was claimed). The client raises distinct **`PullTimeoutError`** (subclass of `RequestTimeoutError`, carrying `consumer_id`) so callers recover via `get_lease(consumer_id)` before pulling again. |
 | `GET /consumers/{consumer_id}/lease` | Yes (read-only) | Idempotent read; does not extend the lease or mutate state. |
-| `POST /leases/{lease_id}/ack` | Yes (same mark only) | Fenced to `lease_id`. If the first ack landed, a repeat sets `expires_at` and answers `expires_at` (indistinguishable from a first mark); if the lease ended, answers `409 lease_not_active`. Switching to `nack` yields `409 mark_conflict`. |
-| `POST /leases/{lease_id}/nack` | Yes (same mark only) | Same as `ack` for `nack`. |
+| `POST /leases/{lease_id}/ack` | Yes (same mark only) | Fenced to `lease_id`. If the first ack landed, a repeat sets `expires_at` and answers `expires_at` (indistinguishable from a first mark). If the lease ended meanwhile, the retry answers `409 lease_not_active`, which does not tell whether the first mark applied before the lease ended. Switching to `nack` yields `409 mark_conflict`. |
+| `POST /leases/{lease_id}/nack` | Yes (same mark only) | Same as `ack` for `nack` (including `409 lease_not_active` not telling whether the first mark applied before the lease ended). |
 | `POST /leases/{lease_id}/renew` | Yes (fenced) | Harmlessly extends the same lease again, or answers `409 lease_not_active` if it ended. |
 | `POST /leases/{lease_id}/release` | **No (loses pocket fate)** | If the first release already applied, a retry answers `409 lease_not_active`, and the pocket's `PocketFate` (`queued` or `idle`) is lost (the caller already knows `lease_id`). |
 | `GET /healthz` | Yes (read-only; unbounded by request timeout) | Idempotent liveness check. |
@@ -146,28 +146,40 @@ The MVP **never retries automatically** on any route method (`408`, `503`, or tr
 
 #### Transport error mapping (`httpx2 2.18.1`)
 
-No raw `httpx2` exception escapes a public `PachinkoClient` method:
+No raw `httpx2` exception (nor `httpx2`'s closed-client `RuntimeError`) escapes a public `PachinkoClient` method:
 
 - `httpx2.TimeoutException` (`ConnectTimeout`, `ReadTimeout`, `WriteTimeout`, `PoolTimeout`) maps to `TransportTimeoutError` (chained `from exc`).
 - Every other `httpx2.RequestError` (`ConnectError`, `ReadError`, `WriteError`, `CloseError`, `ProxyError`, `UnsupportedProtocol`, `httpx2.ProtocolError`, `SSEError`, `DecodingError`, `TooManyRedirects`) maps to `TransportError` (chained `from exc`).
 - `httpx2.InvalidURL` (which inherits directly from `Exception`, not `httpx2.HTTPError`) maps to `InvalidArgumentError` (chained `from exc`).
+- A closed caller-supplied `httpx2.AsyncClient` (which raises bare `RuntimeError("Cannot send a request, as the client has been closed.")` in `httpx2 2.18.1`) maps to `ClientClosedError` (checked via `is_closed` at entry and before sending, and caught when `RuntimeError` occurs while `is_closed` is `True`).
 - `httpx2.HTTPStatusError` is never triggered because the client inspects `response.status_code` directly and never calls `raise_for_status()`.
 
 #### Identifiers, path-segment encoding, T60 rules, and URL length
 
-- **Empty values and lone surrogates:** `pocket_key`, `record_key`, `consumer_id`, and `lease_id` must all be non-empty `str` values encodable as strict UTF-8 (rejecting `""` and lone UTF-16 surrogates `\ud800`–`\udfff`, which otherwise raise `UnicodeEncodeError` from `urllib.parse.quote`). Violations raise `InvalidArgumentError` before any request is sent, identically on both path routes and JSON body routes (including every row of `publish_batch`). Refusing empty keys uniformly avoids the pinned single-`PUT` router 404 on empty `record_key`, avoids empty path segments, and matches T60's ruled ban on empty keys.
+- **Empty values and lone surrogates:**
+  - Every string identifier (`pocket_key`, `record_key`, `consumer_id`, `lease_id`) must be a `str` encodable as strict UTF-8 (rejecting non-`str` and lone UTF-16 surrogates `\ud800`–`\udfff`, which otherwise raise `UnicodeEncodeError` from `urllib.parse.quote`) with `InvalidArgumentError`.
+  - **Empty string `""` is refused** with `InvalidArgumentError` before sending on:
+    - `pocket_key` and `record_key` in `publish` and `publish_batch` / `PublishRecord` (avoids the pinned single-`PUT` router 404 on empty `record_key`, avoids empty path segments, keeps single and batch publish consistent, and aligns with T60's ruled ban on empty publish keys);
+    - `consumer_id` on every consumer and lease route (`pull`, `get_lease`, `ack`, `nack`, `renew`, `release`, `hold_lease`);
+    - `lease_id` (implied by the 36-character UUID shape check).
+  - **Empty string `""` is accepted** on:
+    - **Response decoding** of `Batch` and `Lease` (`pocket_key` and `record_key` need only be `str`), because another publisher against the pinned service can publish empty keys via `POST /records` (or an empty `pocket_key` via `PUT`), and failing closed on decode would discard an already-granted lease and held batch;
+    - **`record_key` in `ack` and `nack`** (where `record_key` travels in the JSON body, not in the URL path), so a consumer that receives a held record with `record_key == ""` from another publisher can still settle it.
 - **Unlanded T60 key rules:** Before T60 lands, the client does **not** enforce T60's remaining key rules (forbidding `/` in `record_key`, 1,024-byte full-name limit, forbidding NUL/CR/LF, or forbidding `.`/`..` segments). At `2df967e`, the pinned service accepts those keys (its own HTTP test sends `/` in `pocket_key` as `%2F` per T60 "What exists today"), and enforcing unlanded rules early would reject keys the service accepts while T60's wire details remain open.
 - **Path-segment encoding:** One shared encoder `encode_path_segment(value: str) -> str` encodes every path parameter (`pocket_key`, `record_key`, `consumer_id`, `lease_id`):
   1. Validate non-empty and strict UTF-8 (`InvalidArgumentError` otherwise).
   2. Map exact `"."` to `"%2E"` and exact `".."` to `"%2E%2E"`. Measured on `httpx2 2.18.1`: plain `.` and `..` remain unencoded after `urllib.parse.quote(safe="")` and are stripped by URL normalization, whereas `%2E` and `%2E%2E` survive unchanged on the wire.
   3. Encode all other values once with `urllib.parse.quote(value, safe="", encoding="utf-8", errors="strict")`. Measured on `httpx2 2.18.1`: `%2F`, `%25`, `%20`, `%3F`, `%23`, `%2B`, and UTF-8 percent escapes survive unchanged on the wire, and base-URL path prefixes are preserved.
-- **JSON body identifiers:** `pocket_key`, `record_key`, and `consumer_id` in JSON bodies (`POST /records`, `ack`, `nack`, `renew`, `release`) are validated non-empty + strict UTF-8 and sent **unencoded** (e.g. `"a/b"` stays `"a/b"`).
-- **URL length:** Measured on `httpx2 2.18.1`, `httpx2` enforces its 65,536-character limit per URL string or relative path component (not on the joined URL). A relative path over 65,536 characters raises `httpx2.InvalidURL`, which the client catches and maps to `InvalidArgumentError`. With `base_url` plus a relative path, an encoded request target of 65,535 or 65,536 bytes (or longer with a base-URL path prefix) can reach the service, whose router caps encoded targets at 65,534 bytes and returns `414 URI Too Long` (T60, "Context"). The client does not hard-code a 65,534-byte cap (that cap is an undocumented router detail, not an `http-api.md` contract); an HTTP `414` fails closed with `ProtocolError(status_code=414)`.
+- **JSON body identifiers:** `pocket_key`, `record_key`, and `consumer_id` in JSON bodies (`POST /records`, `ack`, `nack`, `renew`, `release`) are validated as above and sent **unencoded** (e.g. `"a/b"` stays `"a/b"`).
+- **URL length (owned vs. caller-supplied `httpx2.AsyncClient`):** Measured on `httpx2 2.18.1`, `httpx2` enforces its 65,536-character limit per URL string or component it parses (raising `httpx2.InvalidURL`, mapped to `InvalidArgumentError`), while the service router caps encoded HTTP/1.1 request targets at 65,534 bytes (`414 URI Too Long`, T60 "Context"):
+  - With an **owned** `httpx2.AsyncClient(base_url=self._base_url, ...)`, the client passes a relative `route_path`, so `httpx2`'s 65,536-character limit applies to `route_path` alone; an encoded request target of 65,535–65,536 bytes (or longer with a base-URL path prefix) can reach the service and receive `414 URI Too Long`.
+  - With a **caller-supplied** `http_client`, the client passes the absolute URL `f"{self._base_url}{route_path}"`, so `httpx2`'s 65,536-character limit applies to the full absolute URL string (raising `httpx2.InvalidURL` -> `InvalidArgumentError` before sending, earlier by the scheme/authority/prefix length).
+  - The client does not hard-code a 65,534-byte cap (that cap is an undocumented router detail, not an `http-api.md` contract); any HTTP `414` received fails closed with `ProtocolError(status_code=414)`.
 
 #### Exact request bodies, ranks, payloads, `LeaseId`, and pull `limit`
 
 - **Exact request bodies (T54):** Because the pinned service refuses any unknown JSON request field with `400 bad_request`, every route sends strictly the fields `http-api.md` documents and nothing else (no `publisher_id`, no `pocket_key` on `ack`/`nack`).
-- **Rank range:** Signed 64-bit integer `[-9223372036854775808, 9223372036854775807]` (`-2**63` to `2**63 - 1`, inclusive). Reject `bool` and non-`int` and out-of-range values before sending with `InvalidArgumentError` (on `publish` and on every row of `publish_batch`), and reject invalid or out-of-range decoded ranks in responses with `ProtocolError`.
+- **Rank range:** Signed 64-bit integer `[-9223372036854775808, 9223372036854775807]` (`-2**63` to `2**63 - 1`, inclusive). Reject `bool`, non-`int`, and out-of-range values before sending with `InvalidArgumentError` (on `publish` and on `PublishRecord` construction / `publish_batch`), and reject invalid or out-of-range decoded ranks in responses with `ProtocolError`.
 - **Payloads:** Library methods accept `bytes` strictly (rejecting non-`bytes` with `InvalidArgumentError`), encode to standard RFC 4648 base64 with `=` padding (`base64.b64encode(payload).decode("ascii")`), and decode responses strictly (`isinstance(raw, str)` and `raw.isascii()` and `base64.b64decode(raw, validate=True)`, raising `ProtocolError` on malformed base64). Empty `b""` round-trips as `""`.
 - **Lease id (`LeaseId`):** Public frozen value object `LeaseId(value: str)` (with `__str__` returning `value`) enforcing the service parser's exact 36-character hyphenated lower-case UUID shape: `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`. **Version and variant bits are intentionally NOT checked.**
   - Malformed strings (empty, upper-case, mixed-case, unhyphenated, non-hex) fail fast with `InvalidArgumentError` before sending (preventing guaranteed `400 bad_request` calls).
@@ -181,19 +193,19 @@ No raw `httpx2` exception escapes a public `PachinkoClient` method:
 Ticket 03 builds and unit-tests these six shared codecs so parallel tickets 04–08 never duplicate them:
 
 1. `encode_path_segment(value: str) -> str`
-2. `validate_identifier(value: str, *, field: str) -> str` (non-empty + strict UTF-8 for both paths and JSON bodies)
+2. `validate_identifier(value: str, *, field: str, allow_empty: bool = False) -> str` (strict UTF-8 for both paths and JSON bodies; `allow_empty=True` used only for `ack`/`nack`'s JSON `record_key`)
 3. `encode_payload(payload: bytes) -> str` and `decode_payload(encoded: str) -> bytes`
 4. `validate_rank(rank: int) -> int` (and response-side variant raising `ProtocolError`)
 5. `LeaseId` and `coerce_lease_id(lease_id: LeaseId | str) -> LeaseId`
-6. Shared refusal decoder & strict JSON field helpers (rejecting `bool` for `int` fields and verifying `(status_code, code)` pairs).
+6. Shared refusal decoder & strict JSON field helpers (rejecting `bool` for `int` fields, requiring non-negative `int` for `expires_at`, and verifying `(status_code, code)` pairs).
 
 ### 5. Response validation and result types
 
-All result dataclasses are `@dataclass(frozen=True, slots=True)`; all string enums inherit `enum.StrEnum`.
+All result and input dataclasses are `@dataclass(frozen=True, slots=True)`; all string enums inherit `enum.StrEnum`.
 
 | Route | Success wire shape at `2df967e` | Return type and fields |
 | --- | --- | --- |
-| `GET /healthz` | `200` exact text `"ok"` | `HealthStatus(ok: bool)` |
+| `GET /healthz` | `200` exact text `"ok"` | `HealthStatus(ok: Literal[True] = True)` |
 | `GET /readyz` | `204` empty body, or `503 {"error": "not_ready", "message": "<text>"}` | `ReadinessStatus(ready: bool, message: str \| None = None)` |
 | `PUT /pockets/{pocket_key}/records/{record_key}` | `200 {"outcome": "created" \| "new_key" \| "superseded" \| "stale"}` | `PublishOutcome` (`StrEnum`: `CREATED`, `NEW_KEY`, `SUPERSEDED`, `STALE`) |
 | `POST /records` | `200 {"outcomes": ["created" \| "new_key" \| "superseded" \| "stale" \| "equal_rank", ...]}` | `BatchPublishResult(outcomes: tuple[BatchPublishOutcome, ...])` |
@@ -204,13 +216,28 @@ All result dataclasses are `@dataclass(frozen=True, slots=True)`; all string enu
 | `POST /leases/{lease_id}/renew` | `200 {"expires_at": <int>}` | `RenewResult(expires_at: int)` |
 | `POST /leases/{lease_id}/release` | `200 {"pocket": "queued" \| "idle", "lease_id": "<uuidv7>"}` | `ReleaseResult(pocket: PocketFate, lease_id: LeaseId)`, `PocketFate` (`StrEnum`: `QUEUED`, `IDLE`) |
 
+Input row type for `publish_batch`:
+
+```python
+@dataclass(frozen=True, slots=True)
+class PublishRecord:
+    pocket_key: str
+    record_key: str
+    rank: int
+    payload: bytes
+```
+
+`PublishRecord` validates on construction in `__post_init__` using ticket 03's shared codecs (`validate_identifier` with `allow_empty=False` on `pocket_key` and `record_key`, `validate_rank` on `rank`, and `isinstance(payload, bytes)` check), raising `InvalidArgumentError`. `publish_batch` additionally rejects an empty `records` sequence or any non-`PublishRecord` element with `InvalidArgumentError` before sending anything.
+
 Response-validation rules:
 
+- **Why `HealthStatus(ok: Literal[True] = True)` exists:** Any `healthz` reply other than `200` with exact text `"ok"` raises `ProtocolError` (or `RefusalError`), so a returned `HealthStatus` can only ever be healthy. Typing `ok` as `Literal[True]` communicates that statically (preventing dead `if not status.ok:` branches) while returning a named result object symmetric with `ReadinessStatus` and extensible additively if `/healthz` ever grows metadata.
 - **Extra unknown JSON fields:** Ignored on 200 JSON objects and valid refusal JSON objects for additive forward compatibility. Missing required fields always raise `ProtocolError`.
-- **Post-T51 required shapes:** `ack` and `nack` require integer `expires_at` (pre-T51 `{"outcome": "acked"}` or `{"outcome": "nacked"}` fails closed with `ProtocolError`). `release` requires both `pocket` (`queued` or `idle`) and `lease_id`, and `lease_id` must match the requested `lease_id` (pre-T51 `{"pocket": "queued"}` without `lease_id`, invalid shape, or a mismatched `lease_id` fails closed with `ProtocolError`). `get_lease` 200 requires `lease_id` (missing `lease_id` or empty body fails closed with `ProtocolError`).
-- **Batch publish validation:** An empty input `records` sequence raises `InvalidArgumentError` before sending (never sent to the service). A 200 response where `len(outcomes) != len(records)` raises `ProtocolError`.
+- **Empty keys on decode:** `Batch.pocket_key`, `Lease.pocket_key`, `PulledRecord.record_key`, and `HeldRecord.record_key` accept any `str` including `""` (see Section 4).
+- **Post-T51 required shapes:** `ack` and `nack` require non-negative `int` (not `bool`) `expires_at` (pre-T51 `{"outcome": "acked"}` or `{"outcome": "nacked"}` fails closed with `ProtocolError`). `release` requires both `pocket` (`queued` or `idle`) and `lease_id`, and `lease_id` must match the requested `lease_id` (pre-T51 `{"pocket": "queued"}` without `lease_id`, invalid shape, or a mismatched `lease_id` fails closed with `ProtocolError`). `get_lease` 200 requires `lease_id` (missing `lease_id` or empty body fails closed with `ProtocolError`).
+- **Batch publish validation:** An empty input `records` sequence raises `InvalidArgumentError` before sending. A 200 response where `len(outcomes) != len(records)` raises `ProtocolError`.
 - **Refusal `message` text:** Never parsed by the client; passed through verbatim on `RefusalError.message` (and `ReadinessStatus.message`). Batch refusals format row positions two ways at the pin (`records[n]` 0-based for JSON deserialization vs `row N` 1-based for base64/size checks), so parsing prose messages would be brittle.
-- **`expires_at` clock semantics:** On `Batch`, `Lease`, `MarkResult`, `RenewResult`, and `HeldLease`, `expires_at` is an `int` count of milliseconds since the Unix epoch on the service's anchored monotonic clock (upstream decision 0026, "Open point 7: the source"). Docstrings state explicitly that `expires_at` is not comparable with the local wall clock and falls behind wall time across a host suspend.
+- **`expires_at` clock semantics:** On `Batch`, `Lease`, `MarkResult`, `RenewResult`, and `HeldLease`, `expires_at` is a non-negative `int` count of milliseconds since the Unix epoch on the service's anchored monotonic clock (upstream decision 0026, "Open point 7: the source"). Docstrings state explicitly that `expires_at` is not comparable with the local wall clock and falls behind wall time across a host suspend.
 - **Separate `MarkResult` and `RenewResult`:** Kept as distinct types even though both hold `expires_at: int`, so parallel tickets 06 and 07 each own their own exported type without conflict and the two routes remain decoupled if either evolves independently.
 
 ### 6. Client lifecycle
@@ -238,65 +265,67 @@ class PachinkoClient:
 - **Default timeouts:** `httpx2`'s default is 5.0 s for every phase, whereas `pachinko`'s default `--request-timeout-ms` is 30,000 ms (30 s); a 5 s read timeout would turn every service `408 request_timeout` into a client-side `TransportTimeoutError`. Therefore:
   - `ClientTimeout(connect: float | None = 5.0, read: float | None = 35.0, write: float | None = 10.0, pool: float | None = 5.0)` (`DEFAULT_TIMEOUT = ClientTimeout()`).
   - The 35.0 s read timeout gives a 5 s margin above the service's 30 s default so `408` replies arrive cleanly while still bounding hung connections.
-  - Passing a positive finite `float` sets all four phases to that value. Passing `bool`, non-finite (`NaN`/`inf`), or `<= 0` raises `InvalidArgumentError`. Passing `None` for a `ClientTimeout` field disables that phase's timeout.
+  - Passing a positive finite `int | float` (rejecting `bool`, `NaN`, `inf`, `<= 0` with `InvalidArgumentError`) sets all four phases to that value. Passing `None` for an individual `ClientTimeout` field disables that phase's timeout (validating non-`None` fields with the same rule).
   - All service limits and timers (`--lease-ttl-ms`, `--sweep-ms`, `--request-timeout-ms`, `--shutdown-grace-ms`, `--max-batch-rows`, `--max-payload-bytes`, `--max-body-bytes`, `--max-pull-batch`) are operator-configurable and unexposed; the client never hard-codes them as invariants, and callers running against longer `--request-timeout-ms` pass a larger `ClientTimeout(read=...)`.
-- **`trust_env` and proxies:** Defaults to `trust_env=False` (when `http_client is None`) so ambient `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` variables never hijack loopback or cluster traffic and `tests/test_pact.py`'s proxy-environment test passes through the real `PachinkoClient`. Callers opt in with `trust_env=True`. Owned `httpx2.AsyncClient` instances always set `follow_redirects=False`.
-- **Caller-supplied `http_client`:** Allowed via keyword-only `http_client: httpx2.AsyncClient | None = None` (for shared pools, custom TLS/CA bundles, or custom `httpx2.AsyncBaseTransport`). Passing a non-`None` `timeout` or `trust_env` alongside `http_client` raises `InvalidArgumentError` so configuration is never silently ignored. `PachinkoClient` does **not** close a caller-supplied `http_client` on `__aexit__`; for requests it sends `f"{self._base_url}{route_path}"` (honouring `base_url` and any path prefix regardless of `http_client.base_url`), whereas an owned `httpx2.AsyncClient` is constructed with `base_url=self._base_url` and receives relative `route_path` (e.g. `"/healthz"`).
+- **`trust_env`, proxies, and redirects:** Defaults to `trust_env=False` (when `http_client is None`) so ambient `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` variables never hijack loopback or cluster traffic and `tests/test_pact.py`'s proxy-environment test passes through the real `PachinkoClient`. Callers opt in with `trust_env=True`. **`follow_redirects=False` is passed on every HTTP request** (both owned and caller-supplied `httpx2.AsyncClient` instances), so a supplied client configured with `follow_redirects=True` can never follow a `307` and repeat a `PUT`/`POST`.
+- **Caller-supplied `http_client`:** Allowed via keyword-only `http_client: httpx2.AsyncClient | None = None` (for shared pools, custom TLS/CA bundles, or custom `httpx2.AsyncBaseTransport`). Passing a non-`None` `timeout` or `trust_env` alongside `http_client` raises `InvalidArgumentError` so configuration is never silently ignored. `PachinkoClient` does **not** close a caller-supplied `http_client` on `__aexit__`. Requests through a supplied `http_client` pass the absolute URL `f"{self._base_url}{route_path}"` (honouring `base_url` and any path prefix regardless of `http_client.base_url`), whereas an owned `httpx2.AsyncClient` is constructed with `base_url=self._base_url` and receives relative `route_path` (e.g. `"/healthz"`). If a supplied `http_client` is already closed (`is_closed` is `True`) at `__aenter__` or is closed later before or during a request, `PachinkoClient` raises `ClientClosedError` (never letting `httpx2`'s bare `RuntimeError` escape).
 - **Lifecycle states:**
-  - `NEW` (constructed, not yet entered): calling any route method or entering `hold_lease` raises `ClientClosedError`. `__aenter__` opens the owned `httpx2.AsyncClient` (if any) and transitions to `OPEN`.
+  - `NEW` (constructed, not yet entered): calling any route method or entering `hold_lease` raises `ClientClosedError`. `__aenter__` checks `http_client.is_closed` (if supplied, raising `ClientClosedError` without transitioning to `OPEN`), otherwise opens the owned `httpx2.AsyncClient` (if any) and transitions to `OPEN`.
   - `OPEN`: route methods and `hold_lease` operate normally; calling `__aenter__` a second time raises `InvalidArgumentError`. `__aexit__` closes an owned `httpx2.AsyncClient` inside `with anyio.CancelScope(shield=True):`, transitions to `CLOSED`, and never suppresses exceptions.
   - `CLOSED`: calling any route method, entering `hold_lease`, or re-entering `async with` raises `ClientClosedError` without touching the transport.
 
 ### 7. Public API surface
 
-Every symbol exported in `pachinko_client.__all__` is listed below. Only names imported by `pachinko_client.cli` belong in `tach.toml` `[[interfaces]] expose` ([decision 0017](0017-module-boundaries-with-tach.md)); library-only symbols stay in `__all__` and out of `expose`.
+Every symbol exported in `pachinko_client.__all__` is listed below. Per [decision 0017](0017-module-boundaries-with-tach.md), `tach.toml` `[[interfaces]] expose` contains **only** the exact names `pachinko_client.cli` imports and uses at runtime (no type-only or unused imports that would fail Ruff `F401`); every other symbol stays in `__all__` and out of `expose`.
 
-| Public name | Kind | Ticket | In `tach.toml` `expose`? |
-| --- | --- | --- | --- |
-| `__version__` | `str` | existing | Yes |
-| `PachinkoClient` | class (async CM) | 03 | Yes |
-| `ClientTimeout` | frozen dataclass | 03 | No |
-| `DEFAULT_TIMEOUT` | `ClientTimeout` constant | 03 | No |
-| `LeaseId` | frozen value object | 03 | No |
-| `HealthStatus` | frozen dataclass | 03 | Yes |
-| `ReadinessStatus` | frozen dataclass | 03 | Yes |
-| `PachinkoError` | base exception | 03 | Yes |
-| `ClientClosedError` | exception | 03 | Yes |
-| `InvalidArgumentError` | exception | 03 | Yes |
-| `TransportError` | exception | 03 | Yes |
-| `TransportTimeoutError` | exception | 03 | Yes |
-| `ProtocolError` | exception | 03 | Yes |
-| `RefusalError` | exception | 03 | Yes |
-| `BadRequestError` | exception | 03 | Yes |
-| `EqualRankError` | exception | 03 | Yes |
-| `LeaseNotActiveError` | exception | 03 | Yes |
-| `LeaseNotYoursError` | exception | 03 | Yes |
-| `RecordNotHeldError` | exception | 03 | Yes |
-| `MarkConflictError` | exception | 03 | Yes |
-| `TooManyRowsError` | exception | 03 | Yes |
-| `PayloadTooLargeError` | exception | 03 | Yes |
-| `BodyTooLargeError` | exception | 03 | Yes |
-| `NotReadyError` | exception | 03 | Yes |
-| `RequestTimeoutError` | exception | 03 | Yes |
-| `PullTimeoutError` | exception | 03 | Yes |
-| `PublishOutcome` | `StrEnum` | 04 | Yes |
-| `PulledRecord` | frozen dataclass | 05 | No |
-| `Batch` | frozen dataclass | 05 | Yes |
-| `NoPocket` | frozen dataclass | 05 | Yes |
-| `PullResult` | `TypeAlias = Batch \| NoPocket` | 05 | No |
-| `Mark` | `StrEnum` | 05 | No |
-| `HeldRecord` | frozen dataclass | 05 | No |
-| `Lease` | frozen dataclass | 05 | Yes |
-| `MarkResult` | frozen dataclass | 06 | Yes |
-| `RenewResult` | frozen dataclass | 07 | Yes |
-| `PocketFate` | `StrEnum` | 07 | No |
-| `ReleaseResult` | frozen dataclass | 07 | Yes |
-| `PublishRecord` | frozen dataclass | 08 | Yes |
-| `BatchPublishOutcome` | `StrEnum` | 08 | Yes |
-| `BatchPublishResult` | frozen dataclass | 08 | Yes |
-| `HeldLease` | read-only handle class | 09 | No |
-| `LeaseLostError` | exception | 09 | No |
-| `LeaseReleaseError` | exception | 09 | No |
+| Public name | Kind | Ticket | In `tach.toml` `expose`? | Runtime use in `cli.py` |
+| --- | --- | --- | --- | --- |
+| `__version__` | `str` | existing | Yes | Printed by `--version` and `version` |
+| `PachinkoClient` | class (async CM) | 03 | Yes | Instantiated by the shared CLI runner |
+| `ClientTimeout` | frozen dataclass | 03 | No | — |
+| `DEFAULT_TIMEOUT` | `ClientTimeout` constant | 03 | No | — |
+| `LeaseId` | frozen value object | 03 | No | — |
+| `HealthStatus` | frozen dataclass | 03 | No | — (attributes read inline) |
+| `ReadinessStatus` | frozen dataclass | 03 | No | — (attributes read inline) |
+| `PachinkoError` | base exception | 03 | Yes | Caught by shared CLI runner and key type of `ERROR_EXIT_CODES` |
+| `ClientClosedError` | exception | 03 | No | — (falls into unexpected exit `1` fallback) |
+| `InvalidArgumentError` | exception | 03 | Yes | `ERROR_EXIT_CODES` entry (exit `2`) |
+| `TransportError` | exception | 03 | Yes | `ERROR_EXIT_CODES` entry (exit `10`) |
+| `TransportTimeoutError` | exception | 03 | Yes | `ERROR_EXIT_CODES` entry (exit `11`) |
+| `ProtocolError` | exception | 03 | Yes | `ERROR_EXIT_CODES` entry (exit `12`) and `isinstance` check for `status_code` |
+| `RefusalError` | exception | 03 | Yes | `isinstance` check to format `code`, `status_code`, and `message` |
+| `BadRequestError` | exception | 03 | Yes | `ERROR_EXIT_CODES` entry (exit `20`) |
+| `EqualRankError` | exception | 03 | Yes | `ERROR_EXIT_CODES` entry (exit `21`) |
+| `LeaseNotActiveError` | exception | 03 | Yes | `ERROR_EXIT_CODES` entry (exit `22`) |
+| `LeaseNotYoursError` | exception | 03 | Yes | `ERROR_EXIT_CODES` entry (exit `23`) |
+| `RecordNotHeldError` | exception | 03 | Yes | `ERROR_EXIT_CODES` entry (exit `24`) |
+| `MarkConflictError` | exception | 03 | Yes | `ERROR_EXIT_CODES` entry (exit `25`) |
+| `TooManyRowsError` | exception | 03 | Yes | `ERROR_EXIT_CODES` entry (exit `26`) |
+| `PayloadTooLargeError` | exception | 03 | Yes | `ERROR_EXIT_CODES` entry (exit `27`) |
+| `BodyTooLargeError` | exception | 03 | Yes | `ERROR_EXIT_CODES` entry (exit `28`) |
+| `NotReadyError` | exception | 03 | Yes | `ERROR_EXIT_CODES` entry (exit `29`) |
+| `RequestTimeoutError` | exception | 03 | Yes | `ERROR_EXIT_CODES` entry (exit `30`) |
+| `PullTimeoutError` | exception | 03 | Yes | `ERROR_EXIT_CODES` entry (exit `31`) and `isinstance` check for `consumer_id` |
+| `PublishOutcome` | `StrEnum` | 04 | No | — (`.value` read inline) |
+| `PulledRecord` | frozen dataclass | 05 | No | — |
+| `Batch` | frozen dataclass | 05 | No | — (mypy narrows `else` branch after `isinstance(result, NoPocket)`) |
+| `NoPocket` | frozen dataclass | 05 | Yes | `isinstance(result, NoPocket)` dispatch for exit `4` vs batch JSON |
+| `PullResult` | `TypeAlias = Batch \| NoPocket` | 05 | No | — |
+| `Mark` | `StrEnum` | 05 | No | — |
+| `HeldRecord` | frozen dataclass | 05 | No | — |
+| `Lease` | frozen dataclass | 05 | No | — (narrowed via `if lease is None:`) |
+| `MarkResult` | frozen dataclass | 06 | No | — (`.expires_at` read inline) |
+| `RenewResult` | frozen dataclass | 07 | No | — (`.expires_at` read inline) |
+| `PocketFate` | `StrEnum` | 07 | No | — |
+| `ReleaseResult` | frozen dataclass | 07 | No | — (`.pocket.value` and `.lease_id.value` read inline) |
+| `PublishRecord` | frozen dataclass | 08 | Yes | Instantiated per JSONL input row for `publish_batch` |
+| `BatchPublishOutcome` | `StrEnum` | 08 | Yes | `BatchPublishOutcome.EQUAL_RANK in result.outcomes` check for exit `6` |
+| `BatchPublishResult` | frozen dataclass | 08 | No | — (`.outcomes` read inline) |
+| `HeldLease` | read-only handle class | 09 | No | — |
+| `LeaseLostError` | exception | 09 | No | — |
+| `LeaseReleaseError` | exception | 09 | No | — |
+
+Tickets 04, 06, and 07 add no CLI imports and therefore do not modify `tach.toml` `expose`; tickets 03, 05, and 08 extend `expose` by the exact rows marked `Yes` above.
 
 #### `PachinkoClient` methods
 
@@ -348,6 +377,7 @@ def hold_lease(
     task_group: TaskGroup,
     initial_expires_at: int | None = None,
     renew_interval: float = 30.0,
+    renew_cycle_timeout: float = 15.0,
     release_timeout: float = 5.0,
     renew_retry_limit: int = 2,
     renew_retry_delay: float = 1.0,
@@ -357,17 +387,34 @@ def hold_lease(
 
 ### 8. Held-lease helper
 
-#### Task group and structured concurrency (satisfies decision 0012)
+#### Task group, startup, and structured concurrency (satisfies decision 0012)
 
 `hold_lease` **takes the caller's `task_group: anyio.abc.TaskGroup`** (required keyword-only parameter), satisfying [decision 0012](0012-structured-concurrency.md) ("Every concurrent task lives inside an `anyio` task group (`anyio.create_task_group()`) owned by the caller") literally without superseding 0012 or editing `AGENTS.md`. The caller must pass an active task group enclosing the `async with` block.
 
+Parameter validation in `__aenter__` (any invalid value raises `InvalidArgumentError` before starting any task; an unentered or closed client raises `ClientClosedError`):
+
+| Parameter | Valid values |
+| --- | --- |
+| `lease_id` | `LeaseId` or 36-char hyphenated lower-case UUID `str` |
+| `consumer_id` | Non-empty strict-UTF-8 `str` |
+| `initial_expires_at` | `None`, or `int` (reject `bool` and `float`) `>= 0` |
+| `renew_interval` | `int \| float` (reject `bool`), finite and `> 0` (default `30.0`) |
+| `renew_cycle_timeout` | `int \| float` (reject `bool`), finite and `> 0` (default `15.0`) |
+| `release_timeout` | `int \| float` (reject `bool`), finite and `> 0` (default `5.0`) |
+| `renew_retry_limit` | `int` strictly (reject `bool` and `float`), `>= 0` (default `2`) |
+| `renew_retry_delay` | `int \| float` (reject `bool`), finite and `>= 0` (default `1.0`) |
+| `sleep` | Callable taking `float` and returning an `Awaitable[None]` (default `anyio.sleep`) |
+
 Mechanical guarantees across both `asyncio` and `trio`:
 
-1. `__aenter__` validates open state (`ClientClosedError`) and arguments (`lease_id`, `consumer_id`, `initial_expires_at`, finite `renew_interval > 0`, finite `release_timeout > 0`, `renew_retry_limit >= 0`, finite `renew_retry_delay >= 0` — `InvalidArgumentError` on invalid input), then launches `_renew_loop` with **`await task_group.start(_renew_loop)`**.
-2. `_renew_loop` enters `try: ... finally: renew_done.set()` and calls `task_status.started()` immediately before any sleep or HTTP call. Using `task_group.start` guarantees `renew_done.set()` always runs on both `asyncio` and `trio` (preventing the `asyncio` pre-start cancellation deadlock where `start_soon` can cancel a task before entering `try:`).
-3. `_renew_loop` runs inside its own `renew_scope = anyio.CancelScope()` and catches `PachinkoError` internally, never raising into `task_group` and never calling `task_group.cancel_scope.cancel()`. Sibling tasks in the caller's `task_group` keep running undisturbed.
-4. The body runs inside `body_scope = anyio.CancelScope()`.
-5. On `__aexit__` (return, exception, or cancellation), `hold_lease` cancels `renew_scope` and awaits `renew_done.wait()` inside `with anyio.CancelScope(shield=True):`. When `__aexit__` finishes, no task started by `hold_lease` is still running.
+1. `__aenter__` validates open state and parameters, then launches `_renew_loop` via **`await task_group.start(_renew_loop)`**.
+2. `_renew_loop` enters its `try: ... finally: renew_done.set()` block and calls `task_status.started()` immediately before any sleep or HTTP call. Using `task_group.start` guarantees that once `start` returns, `_renew_loop` is already executing inside its `try` / `finally` with `renew_scope` armed and `renew_done.set()` guaranteed on exit.
+3. **If `task_group.start` raises** (including `Cancelled` when the caller's scope is already cancelled on entry, or `RuntimeError` for a closed `task_group`), `__aenter__` propagates the exception directly **without waiting on `renew_done` and without sending `release`**. Specifically, if the caller is already cancelled on entry, the body never runs, `__aexit__` does not run, and no release is sent (the lease lapses after `--lease-ttl-ms` unless the caller releases it explicitly).
+4. **No checkpoint after `start` returns:** There must be **no `await` and no checkpoint** between `await task_group.start(_renew_loop)` returning and entering the `try` / `body_scope` that guards the caller's body (or returning `held` from `__aenter__` in a class-based context manager). If cancellation is pending when `start` returns, the background task is alive and Python is guaranteed to enter `__aexit__`, which cancels `renew_scope` and awaits `renew_done.wait()`.
+5. `_renew_loop` runs inside its own `renew_scope = anyio.CancelScope()` and catches `PachinkoError` internally, never raising into `task_group` and never calling `task_group.cancel_scope.cancel()`. Sibling tasks in the caller's `task_group` keep running undisturbed.
+6. The body runs inside `body_scope = anyio.CancelScope()`.
+7. On `__aexit__` (return, exception, or cancellation), `hold_lease` runs cleanup inside `with anyio.CancelScope(shield=True):`: first cancel `renew_scope` and await `renew_done.wait()` (guaranteeing no helper task outlives the `async with`), then run the bounded `release` (unless skipped below).
+8. **Pending outer cancellation delivery:** Immediately **after** the shielded cleanup block exits — and **before** returning normally or raising `LeaseLostError`, `LeaseReleaseError`, or `body_exc` — `__aexit__` calls **`await anyio.lowlevel.checkpoint_if_cancelled()`**. On both `asyncio` and `trio`, outer cancellation that arrived during the shielded release is not delivered automatically when the shield ends; this checkpoint ensures outer cancellation always wins and propagates.
 
 #### What `hold_lease` yields and what it does not do
 
@@ -375,36 +422,64 @@ Mechanical guarantees across both `asyncio` and `trio`:
 
 #### Renew cadence and test injection
 
-- Renew cadence is an explicit **`renew_interval: float = 30.0`** seconds (never derived by comparing `expires_at` against the local wall clock, because the service's clock is anchored monotonic and `--lease-ttl-ms` is unexposed). Thirty seconds gives ~9 renewals within the service's 300 s default TTL; operators using shorter TTLs pass a smaller `renew_interval`.
+- Renew cadence is an explicit **`renew_interval: float = 30.0`** seconds (never derived by comparing `expires_at` against the local wall clock, because the service's clock is anchored monotonic and `--lease-ttl-ms` is unexposed). **`_renew_loop` sleeps `renew_interval` before its first `renew` call**, avoiding a redundant immediate HTTP round trip after a fresh `pull`.
+- Against the service's 300 s default `--lease-ttl-ms`, `renew_interval = 30.0` with `renew_cycle_timeout = 15.0` yields a worst-case 45 s cycle (>255 s headroom). Callers running against shorter operator-configured `--lease-ttl-ms` values must lower both `renew_interval` and `renew_cycle_timeout` so `renew_interval + renew_cycle_timeout` fits well below the lease TTL.
 - Timing is injected via **`sleep: Callable[[float], Awaitable[None]] = anyio.sleep`**, used for both `renew_interval` waits and `renew_retry_delay` backoff, so ticket 09's tests drive renewal deterministically with a hand-written fake async sleep (no mocks per [decision 0011](0011-banned-imports-and-no-mocks.md)) and zero wall-clock sleeps.
 
-#### Failed renew, bounded renew retry, release on exit, and exception precedence
+#### Failed renew, bounded renew retry, and release on exit
 
-- **Renew retry (the single MVP exception to no-automatic-retry):** Because `renew` is fenced by `lease_id` and idempotent, `_renew_loop` retries **`TransportError`** (including `TransportTimeoutError`) and **`RequestTimeoutError`** (408) up to **`renew_retry_limit = 2`** additional attempts (3 total attempts per cycle), waiting **`renew_retry_delay = 1.0`** second between attempts via `sleep`. Each attempt remains bounded by the client's HTTP timeout. If a retry succeeds, `held.expires_at` updates and normal `renew_interval` pacing resumes.
-- **Immediate fatal renew failures (never retried):** `LeaseNotActiveError` (409), `LeaseNotYoursError` (403), `BadRequestError` (400), `NotReadyError` (503), `ProtocolError`, `ClientClosedError`, and exhausted retries on `TransportError`/`RequestTimeoutError`.
-- **Action on fatal renew failure:** `_renew_loop` records `renew_error = LeaseLostError(lease_id=..., consumer_id=..., cause=last_exc)`, calls `body_scope.cancel()`, and returns cleanly (no `ExceptionGroup`).
-- **Release on exit:** After `_renew_loop` finishes, unless `renew_error.cause` is `LeaseNotActiveError` or `LeaseNotYoursError` (where the service already confirmed the lease is gone or not owned), `hold_lease` sends `self.release(lease_id, consumer_id)` inside `with anyio.CancelScope(shield=True):` and `with anyio.move_on_after(release_timeout):` (**`release_timeout: float = 5.0`** seconds, matching the service's 5 s default `--shutdown-grace-ms`). Timeout produces `LeaseReleaseError(lease_id=..., consumer_id=..., cause=None, timed_out=True)`; any `PachinkoError` from `release` (including `LeaseNotActiveError` if the lease silently lapsed before exit) produces `LeaseReleaseError(lease_id=..., consumer_id=..., cause=exc, timed_out=False)`.
-- **No `ExceptionGroup` and exact exception precedence:** Because `_renew_loop` never raises into `task_group`, `hold_lease` never wraps exceptions in an `ExceptionGroup` (a caller-raised `ExceptionGroup` propagates unchanged):
+- **Renew retry and finite cycle deadline (the single MVP exception to no-automatic-retry):** Because `renew` is fenced by `lease_id` and idempotent, `_renew_loop` retries **only `TransportError`** (including `TransportTimeoutError`) and **`RequestTimeoutError`** (408), up to **`renew_retry_limit = 2`** additional attempts (3 total attempts per cycle), waiting **`renew_retry_delay = 1.0`** second between attempts via `sleep`.
+  - Because `ClientTimeout(read=None)`, a supplied `http_client`, or a trickling HTTP response can defeat per-read `httpx2` timeouts, the **entire renewal cycle** (all attempts plus retry delays) runs inside a single finite `anyio` deadline: `with anyio.move_on_after(renew_cycle_timeout) as cycle_scope:` (**`renew_cycle_timeout: float = 15.0`** seconds).
+  - If `cycle_scope.cancelled_caught` is `True` (while `renew_scope` was not cancelled), the cycle failed its deadline: `_renew_loop` constructs `cause = TransportTimeoutError(f"Lease renew cycle exceeded {renew_cycle_timeout}s deadline")` (chained from the last retryable attempt error if one occurred) and treats it as a fatal renew failure.
+  - If an attempt succeeds before the deadline, `held.expires_at` updates and normal `renew_interval` pacing resumes.
+- **Fatal renew failures (exhaustive rule):** **Every `PachinkoError` that is not retryable is fatal immediately** (for example `LeaseNotActiveError`, `LeaseNotYoursError`, `BadRequestError`, `BodyTooLargeError`, `NotReadyError`, `ProtocolError`, `ClientClosedError`), and any retryable error becomes fatal once `renew_retry_limit` is exhausted or `renew_cycle_timeout` expires.
+- **Action on fatal renew failure:** `_renew_loop` records `renew_error = LeaseLostError(lease_id=..., consumer_id=..., cause=last_exc)`, calls `body_scope.cancel()`, and returns cleanly without raising into `task_group`.
+- **Release on exit:** After `_renew_loop` finishes, exit `release` is skipped **only** when `renew_error.cause` is `LeaseNotActiveError` or `LeaseNotYoursError` (the two refusals proving the lease already ended or is not owned). In every other case, `hold_lease` sends `self.release(lease_id, consumer_id)` inside `with anyio.CancelScope(shield=True):` and `with anyio.move_on_after(release_timeout):` (**`release_timeout: float = 5.0`** seconds, matching the service's 5 s default `--shutdown-grace-ms`). Timeout produces `LeaseReleaseError(lease_id=..., consumer_id=..., cause=None, timed_out=True)`; any `PachinkoError` from `release` (including `LeaseNotActiveError` if the lease silently lapsed before exit) produces `LeaseReleaseError(lease_id=..., consumer_id=..., cause=exc, timed_out=False)`.
 
-| Body exit | Background renew (`renew_error`) | Exit release (`release_error`) | Outcome for caller |
+#### Exception precedence and `ExceptionGroup`
+
+At the **`async with client.hold_lease(...)` boundary**, `hold_lease` never wraps exceptions in an `ExceptionGroup` (because `_renew_loop` catches its own errors and returns cleanly; a caller-raised `ExceptionGroup` propagates unchanged):
+
+| Body exit | Background renew (`renew_error`) | Exit release (`release_error`) | Outcome at `async with hold_lease` |
 | --- | --- | --- | --- |
-| Returned normally | None | None | Normal return |
+| Returned normally | None | None | Normal return (after `checkpoint_if_cancelled()`) |
 | Returned normally | None | `LeaseReleaseError` | Raises `LeaseReleaseError` (`from cause` when `cause` is set) |
 | Returned or cancelled by `body_scope` | `LeaseLostError` | None or skipped | Raises `LeaseLostError` (`from cause`) |
 | Returned or cancelled by `body_scope` | `LeaseLostError` | `LeaseReleaseError` | Raises `LeaseLostError` (`from cause`), adding `release_error` via `add_note(...)` |
 | Raised `body_exc` (non-cancellation) | None | None | Re-raises `body_exc` unchanged |
 | Raised `body_exc` (non-cancellation) | None | `LeaseReleaseError` | Re-raises `body_exc` unchanged, adding `release_error` via `add_note(...)` |
 | Raised `body_exc` (non-cancellation) | `LeaseLostError` | None or `LeaseReleaseError` | Re-raises `body_exc` unchanged, adding `renew_error` (and `release_error` if any) via `add_note(...)` |
-| Outer cancellation (`Cancelled`) | Any | Any | Outer cancellation propagates unchanged after shielded bounded release finishes |
+| Outer cancellation (`Cancelled`, during body or during shielded cleanup) | Any | Any | Outer cancellation propagates unchanged via `checkpoint_if_cancelled()` after shielded bounded cleanup finishes |
+
+**At the caller's enclosing `task_group` boundary:** Because `hold_lease` runs inside the caller's `async with anyio.create_task_group() as tg:`, any exception (`LeaseLostError`, `LeaseReleaseError`, or `body_exc`) that the caller allows to **escape `async with tg:`** is wrapped in an `ExceptionGroup` by `anyio`'s task group on both `asyncio` and `trio`. Callers either catch unwrapped exceptions **inside** `async with tg:` around `async with client.hold_lease(...)`, or catch outside `async with tg:` with Python 3.11's `except* LeaseLostError:`.
 
 #### Lost-batch recovery
 
 Weighing the two wire paths in `http-api.md` ("Routes", lost-batch paragraph):
 
-- **`GET /consumers/{consumer_id}/lease` (`get_lease`):** returns `lease_id` and the entire held set with marks, or `None` (204) if no lease is active; never claims a new pocket and does not change under T46.
+- **`GET /consumers/{consumer_id}/lease` (`get_lease`):** returns `lease_id` and the entire held set with marks, or `None` (204) if no lease is active; never claims a new pocket and does not change under T46, but **does not extend the lease**.
 - **`POST /consumers/{consumer_id}/pull` with `{"limit": 0}`:** extends the lease and returns `lease_id`, but returns **no held records**, and at `2df967e` (before T46) **claims a queued pocket under a new lease** if the consumer held none.
 
-**Decision:** Lost-batch recovery is the **caller's responsibility** (not done inside `hold_lease`). **`client.get_lease(consumer_id)`** is the primary recommended recovery mechanism documented on `pull` and `hold_lease` (after recovering `lease`, callers can enter `hold_lease(lease.lease_id, consumer_id, task_group=tg, initial_expires_at=lease.expires_at)`). `client.pull(consumer_id, limit=0)` remains supported as a secondary lease-extension tool with a docstring warning about the pre-T46 pocket-claiming hazard when no lease is held.
+**Decision:** Lost-batch recovery is the **caller's responsibility** (not done inside `hold_lease`). **`client.get_lease(consumer_id)`** is the primary recommended recovery mechanism documented on `pull` and `hold_lease`. Because `get_lease` does not extend the lease and `hold_lease` waits `renew_interval` before its first renew, a caller recovering a lease **must call `client.renew(...)` first** (to refresh the TTL and confirm the lease has not already lapsed) before entering `hold_lease`:
+
+```python
+async with anyio.create_task_group() as tg:
+    lease = await client.get_lease(consumer_id)
+    if lease is not None:
+        renewed = await client.renew(lease.lease_id, consumer_id)
+        try:
+            async with client.hold_lease(
+                lease.lease_id,
+                consumer_id,
+                task_group=tg,
+                initial_expires_at=renewed.expires_at,
+            ) as held:
+                ...
+        except LeaseLostError:
+            ...
+```
+
+`client.pull(consumer_id, limit=0)` remains supported as a secondary lease-extension tool with a docstring warning about the pre-T46 pocket-claiming hazard when no lease is held.
 
 ### 9. CLI conventions
 
@@ -436,26 +511,31 @@ Every route command shares one option set (not placed on the root callback, so `
 | `renew` | `LEASE_ID` `CONSUMER_ID` | `{"expires_at": <int>}` |
 | `release` | `LEASE_ID` `CONSUMER_ID` | `{"pocket": "<queued\|idle>", "lease_id": "<uuid>"}` |
 
-- **`publish` payload rules:** Passing neither `--payload` nor `--payload-file`, or passing both, prints an `invalid_argument` error on stderr and exits `2`. Reading `--payload-file -` uses `sys.stdin.buffer.read()` so arbitrary non-UTF-8 bytes round-trip byte for byte.
-- **`publish-batch` input rules:** Reads **JSON Lines (NDJSON)** (one JSON object per non-blank line) in binary mode, decodes UTF-8 strictly, and **buffers all rows in memory** before sending one `POST /records` request. Each object must have exact keys `pocket_key` (`str`), `record_key` (`str`), `rank` (`int`, not `bool`), and `payload` (standard padded base64 `str`, strictly validated); unknown keys, invalid base64, invalid UTF-8, or zero rows exit `2` without sending. **No client-side row count cap** is enforced (the service enforces its operator-configured `--max-batch-rows` with `413 too_many_rows`).
+- **`publish` payload rules:** Passing neither `--payload` nor `--payload-file`, or passing both, prints `{"error": "invalid_argument", "message": "<detail>"}` on stderr (empty stdout) and exits `2`. Reading `--payload-file -` uses `sys.stdin.buffer.read()` so arbitrary non-UTF-8 bytes round-trip byte for byte. If `--payload-file PATH` is missing, a directory, or unreadable (`OSError`), the CLI prints `{"error": "invalid_argument", "message": "<detail>"}` naming the path and OS reason on stderr (empty stdout) and exits `2`.
+- **`publish-batch` input rules:** Reads **JSON Lines (NDJSON)** (one JSON object per non-blank line) in binary mode, decodes UTF-8 strictly, and **buffers all rows in memory** before sending one `POST /records` request. **No client-side row count cap** is enforced (the service enforces its operator-configured `--max-batch-rows` with `413 too_many_rows`). Any of the following prints `{"error": "invalid_argument", "message": "<detail>"}` on stderr (empty stdout), sends zero requests, and exits **`2`**:
+  - `--input PATH` is missing, a directory, or unreadable (`OSError`);
+  - invalid UTF-8 bytes in the input stream;
+  - any non-blank line is invalid JSON, is not a JSON object, is missing any required key (`pocket_key`, `record_key`, `rank`, `payload`), contains an unknown extra key, has a wrong field type (non-`str` key or payload, `bool` or non-`int` `rank`), fails `PublishRecord` validation, or has invalid/unpadded/non-ASCII base64 `payload` (the message names the 1-based line number);
+  - the input contains zero non-blank lines.
 
 #### Error output and exit codes
 
-Data outcomes (`readyz` not ready, `pull` `no_pocket`, `lease` none, `publish-batch` with `equal_rank` rows) write JSON to **stdout** and nothing to stderr. Client/wire errors write nothing to stdout and write a single JSON object to **stderr**:
+Data outcomes (`readyz` not ready, `pull` `no_pocket`, `lease` none, `publish-batch` with `equal_rank` rows) write JSON to **stdout** and nothing to stderr. Client/wire/CLI-input errors write nothing to stdout and write a single JSON object to **stderr**:
 
 - Service refusal (`RefusalError`): `{"error": "<code>", "status_code": <int>, "message": "<text>"}` (plus `"consumer_id": "<id>"` on `PullTimeoutError`).
 - Transport failure: `{"error": "transport_timeout" | "transport_error", "message": "<detail>"}`.
 - Protocol error: `{"error": "protocol_error", "status_code": <int>, "message": "<detail>"}`.
-- Validation / missing base URL: `{"error": "invalid_argument", "message": "<detail>"}`.
+- Validation, missing base URL, unreadable input file, or malformed batch input: `{"error": "invalid_argument", "message": "<detail>"}`.
+- Unexpected internal error (exit `1` fallback, including any unclassified `PachinkoError` or unhandled exception): `{"error": "internal_error", "message": "<detail>"}`.
 - Typer CLI syntax errors (unknown command, missing positional argument) keep Typer's standard stderr output and exit `2`.
 
-One shared mapping table in `cli.py` assigns every outcome and error class its exit code:
+One shared mapping table (`ERROR_EXIT_CODES`) in `cli.py` assigns every classified error class its exit code alongside each data outcome:
 
 | Exit code | Class / condition | Library outcome or exception | Stream |
 | --- | --- | --- | --- |
 | `0` | Success | `HealthStatus`, `ReadinessStatus(ready=True)`, `PublishOutcome`, `BatchPublishResult` (no `equal_rank` rows), `Batch`, `Lease`, `MarkResult`, `RenewResult`, `ReleaseResult` | stdout |
-| `1` | Unexpected internal error | Unhandled exception fallback (including `ClientClosedError`) | stderr |
-| `2` | Usage / invalid argument / missing base URL | Typer usage error, missing `--base-url`/`PACHINKO_BASE_URL`, `InvalidArgumentError`, malformed CLI batch input | stderr |
+| `1` | Unexpected internal error | Unclassified exception fallback (including `ClientClosedError`, which `cli.py` does not import) | stderr (`internal_error`) |
+| `2` | Usage / invalid argument / input error | Typer usage error, missing `--base-url`/`PACHINKO_BASE_URL`, `InvalidArgumentError`, unreadable `--payload-file`/`--input`, malformed CLI batch input | stderr (`invalid_argument` or Typer usage) |
 | `3` | Data outcome: service not ready | `ReadinessStatus(ready=False, ...)` (`readyz`) | stdout |
 | `4` | Data outcome: no pocket available | `NoPocket` (`pull`) | stdout |
 | `5` | Data outcome: no active lease | `None` (`get_lease` 204) | stdout |
@@ -495,6 +575,7 @@ One shared mapping table in `cli.py` assigns every outcome and error class its e
 ## Consequences
 
 - Tickets 02–10 share one unambiguous contract covering every public symbol, CLI command, exit code, timeout, wire codec, and failure mode, with no ticket dependencies added, dropped, or re-edged and [decision 0012](0012-structured-concurrency.md) preserved unchanged.
-- Callers of `hold_lease` must pass an enclosing `anyio.abc.TaskGroup` and handle `LeaseLostError` / `LeaseReleaseError`, gaining strict structured concurrency and zero `ExceptionGroup` wrapping.
+- Satisfying [decision 0012](0012-structured-concurrency.md) by borrowing the caller's `anyio.abc.TaskGroup` avoids hidden task groups and keeps sibling tasks running, at the cost that callers must pass an enclosing `task_group` and either catch `LeaseLostError`, `LeaseReleaseError`, and body exceptions inside that `task_group` or handle `ExceptionGroup` via `except*` outside it (because `anyio`'s task group wraps any exception escaping it on both backends).
+- Callers recovering a lost batch via `get_lease` must call `renew` before entering `hold_lease`, because `get_lease` does not extend the lease and `hold_lease` waits `renew_interval` before its first renew.
 - Re-pinning to `2df967e` absorbs T51 immediately before any client code is written, avoiding throwaway pre-T51 parsers and Pact interactions for `ack`, `nack`, and `release`; tickets 06, 07, and 10 must read their affected checkboxes against Section 1's change table.
 - Absorbing T46 or T60 requires an explicit future re-pin ticket once those changes land on `BiscuitBin/pachinko`; T60's `pocket_key` on `ack`/`nack` will require a signature update (keyword-only or `0.x` breaking change depending on T60's final ruling).
