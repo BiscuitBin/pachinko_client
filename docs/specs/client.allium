@@ -32,8 +32,8 @@ value ClientTimeout {
     pool: Decimal?
 }
 
--- Shared root CLI options captured by the root `@app.callback()` in
--- `typer.Context.obj` without importing `click`.
+-- Shared root CLI options preceding any route command (`--base-url` /
+-- `PACHINKO_BASE_URL`, `--timeout`, `--trust-env` / `--no-trust-env`).
 value CliRootOptions {
     base_url: String?
     timeout: Decimal?
@@ -52,7 +52,8 @@ enum CliCommand {
 }
 
 -- Every data-result and error exit classification in decision 0018 Section 9
--- (`ERROR_EXIT_CODES` plus data results).
+-- (`ERROR_EXIT_CODES` plus data results). `ClientClosedError` is not imported
+-- by the CLI, so it maps to `internal_error` (exit `1`).
 enum CliExitClass {
     succeeded | internal_error | invalid_argument
     | not_ready_data | no_pocket_data | no_lease_data | batch_equal_rank_data
@@ -91,7 +92,7 @@ entity CliInvocation {
 entity PachinkoClient {
     base_url: String
     timeout: ClientTimeout
-    trust_env: Boolean
+    trust_env: Boolean?
     owns_http_client: Boolean
     supplied_client_closed: Boolean
     state: new | open | closed
@@ -100,6 +101,10 @@ entity PachinkoClient {
         new -> open
         open -> closed
         terminal: closed
+    }
+
+    invariant NoTrustEnvWithSuppliedHttpClient {
+        not owns_http_client implies trust_env = null
     }
 }
 
@@ -247,8 +252,8 @@ surface LibrarySurface {
     @guarantee ExactPublicLibrarySurface
         -- `pachinko_client.__all__` exports strictly the names listed in
         -- decision 0018 Section 7 as each ticket (03-09) lands, and no unlisted
-        -- library operation. `tach.toml` `[[interfaces]] expose` lists strictly
-        -- the public names `pachinko_client.cli` imports at runtime.
+        -- library operation. `tach.toml` `expose` lists strictly the public
+        -- names `pachinko_client.cli` imports at runtime.
 
     @guarantee StructuredConcurrencyOnAnyio
         -- All async library code uses `anyio` under structured concurrency
@@ -270,7 +275,7 @@ surface ClientLifecycleSurface {
 
     provides:
         ConstructClientWithDefaults(caller, base_url)
-        ConstructClient(caller, base_url, timeout, trust_env, owns_http_client)
+        ConstructClient(caller, base_url, timeout, trust_env?, owns_http_client)
         RejectClientConstruction(caller, detail)
         EnterClient(caller, client)
         ExitClient(caller, client, body_raised)
@@ -281,73 +286,51 @@ surface ClientLifecycleSurface {
             when client.state = open and not client.owns_http_client and client.supplied_client_closed
 
     @guarantee BaseUrlValidationAndNormalization
-        -- `PachinkoClient.__init__` rejects `base_url` with
-        -- `InvalidArgumentError` unless it is a non-empty strict-UTF-8 `str`
-        -- with no leading/trailing whitespace or ASCII control characters that
-        -- parses with `httpx2.URL`, uses scheme `http` or `https` (normalized
-        -- to lower-case), has a non-empty host (and port in `1..65535` if
-        -- given), and omits userinfo, query string, and fragment. Any path
-        -- prefix is preserved with trailing `/` characters stripped so
+        -- `PachinkoClient` rejects `base_url` with `InvalidArgumentError`
+        -- unless it is a non-empty strict-UTF-8 string with no leading/trailing
+        -- whitespace or ASCII control characters, uses scheme `http` or `https`
+        -- (normalized to lower-case), has a non-empty host (and port in
+        -- `1..65535` if given), and omits userinfo, query string, and fragment.
+        -- Any path prefix is preserved with trailing `/` characters stripped so
         -- `client.base_url` is canonical without a trailing slash.
 
     @guarantee ClientTimeoutValidation
-        -- `ClientTimeout` validates on construction in `__post_init__`,
-        -- raising `InvalidArgumentError` if any non-`None` phase (`connect`,
-        -- `read`, `write`, `pool`) is `bool`, not `int | float`, non-finite
-        -- (`NaN`/`inf`), or `<= 0`. Passing `None` disables that phase's
-        -- timeout. Passing a positive finite `int | float` as `timeout=` to
-        -- `PachinkoClient` constructs `ClientTimeout` with all four phases set
-        -- to that value (rejecting `bool`, non-finite, or `<= 0` with
-        -- `InvalidArgumentError`).
+        -- `ClientTimeout` validates on construction, raising
+        -- `InvalidArgumentError` if any non-`None` phase (`connect`, `read`,
+        -- `write`, `pool`) is a boolean, not numeric, non-finite (`NaN`/`inf`),
+        -- or `<= 0`. Passing `None` disables that phase's timeout. Passing a
+        -- positive finite number as `timeout` to `PachinkoClient` sets all four
+        -- phases to that value (rejecting booleans, non-finite values, or
+        -- `<= 0` with `InvalidArgumentError`).
 
     @guarantee SuppliedHttpClientRules
         -- `trust_env` defaults to `False` when `http_client` is `None`.
-        -- Passing a non-`None` `trust_env` alongside `http_client` raises
-        -- `InvalidArgumentError`. `timeout` applies per request (defaulting to
-        -- `DEFAULT_TIMEOUT`) and `follow_redirects=False` is passed on every
-        -- request for both owned and caller-supplied `httpx2.AsyncClient`
-        -- instances. Owned clients receive relative route paths against
-        -- `base_url`; supplied clients receive absolute URLs
-        -- `f"{base_url}{route_path}"`. `PachinkoClient` never closes a
-        -- caller-supplied `http_client` on `__aexit__`. A closed supplied
-        -- `http_client` raises `ClientClosedError` (never `httpx2`'s bare
-        -- `RuntimeError`).
+        -- Passing a non-`None` `trust_env` alongside a caller-supplied
+        -- `http_client` raises `InvalidArgumentError`. `timeout` applies per
+        -- request (defaulting to `DEFAULT_TIMEOUT`) and redirects are never
+        -- followed (`follow_redirects=False`) on every request for both owned
+        -- and caller-supplied `httpx2.AsyncClient` instances. Owned clients
+        -- resolve relative route paths against `base_url`; supplied clients
+        -- request absolute URLs combining `base_url` and the route path
+        -- regardless of the supplied client's own base URL. `PachinkoClient`
+        -- never closes a caller-supplied `http_client` on exit. A closed
+        -- supplied `http_client` raises `ClientClosedError`, never a raw
+        -- `RuntimeError`.
 
     @guarantee ShieldedCloseAndCancellationCheckpoint
-        -- `__aexit__` closes an owned `httpx2.AsyncClient` inside
-        -- `anyio.CancelScope(shield=True)`, transitions the client to `closed`,
-        -- and never suppresses exceptions. When the `async with` body returns
-        -- normally (`exc_type is None`), `__aexit__` calls
-        -- `await anyio.lowlevel.checkpoint_if_cancelled()` immediately after
-        -- the shielded close exits so late outer cancellation is delivered on
-        -- both `asyncio` and `trio`. When the body raised an exception
-        -- (`exc_type is not None`), `__aexit__` skips
-        -- `checkpoint_if_cancelled()` and lets the body's exception propagate
-        -- unchanged.
+        -- Leaving the `PachinkoClient` async context closes an owned transport
+        -- inside a shielded cancel scope, transitions the client to `closed`,
+        -- and never suppresses exceptions. When the context body returned
+        -- normally, any outer cancellation arriving during close is delivered
+        -- immediately after the shielded close exits on both `asyncio` and
+        -- `trio`. When the context body raised an exception, that exception
+        -- propagates unchanged without being replaced by a late outer
+        -- cancellation arriving during close.
 
     @guarantee NoAutomaticRouteRetries
         -- No route method retries automatically on `408 request_timeout`,
         -- `503 not_ready`, or any transport failure. The sole MVP exception is
         -- bounded renew retry inside `hold_lease`.
-
-    @guarantee FailClosedProtocolAndHttpx2Mapping
-        -- No raw `httpx2` exception escapes a public `PachinkoClient` method:
-        -- `httpx2.TimeoutException` maps to `TransportTimeoutError` (chained
-        -- `from exc`), every other `httpx2.RequestError` maps to
-        -- `TransportError` (chained `from exc`), `httpx2.InvalidURL` maps to
-        -- `InvalidArgumentError` (chained `from exc`), `httpx2.HTTPStatusError`
-        -- from a caller-supplied hook maps to `ProtocolError` (chained
-        -- `from exc`), and closed-client `RuntimeError` maps to
-        -- `ClientClosedError`. Any other non-`httpx2` exception from a
-        -- caller-supplied transport or hook propagates unchanged from direct
-        -- route calls. Extra unknown JSON fields on 200 or valid refusal JSON
-        -- objects are ignored for forward compatibility; missing required
-        -- fields, wrong JSON types (including `bool` for `int`), unknown enum
-        -- literals, unexpected HTTP statuses (including `3xx`, `414`, `500`,
-        -- `201`), unknown refusal codes, code/status mismatches, and non-JSON
-        -- or malformed refusal bodies fail closed with `ProtocolError` whose
-        -- `body_excerpt` is truncated to 256 UTF-8 characters. Refusal
-        -- `message` text is passed through verbatim without parsing.
 
     @guarantee UnexposedOperatorLimits
         -- Operator-configurable service limits and timers (`--lease-ttl-ms`,
@@ -356,7 +339,8 @@ surface ClientLifecycleSurface {
         -- `--max-pull-batch`) are never hard-coded as client invariants.
 }
 
--- Shared wire refusal, protocol, and transport error mapping surface.
+-- Shared wire refusal, protocol, and transport error mapping surface (defined
+-- once here and shared by every route family).
 surface WireRefusalMappingSurface {
     facing service: wire/Service
     context client: PachinkoClient
@@ -392,6 +376,36 @@ surface WireRefusalMappingSurface {
             when client.state = open
         MapTransportTimeoutError(service, client, detail)
             when client.state = open
+
+    @guarantee UniformRefusalDecoder
+        -- Every route shares the same refusal decoder: any of the 11
+        -- `(code, status_code)` pairs in `wire/RefusalError` maps to its typed
+        -- `RefusalError` subclass on every route, even if that route is not
+        -- documented to answer that code. The only two route-specific
+        -- exceptions are `408 request_timeout` on `pull` (which raises
+        -- `PullTimeoutError` carrying `consumer_id`) and `503 not_ready` on
+        -- `readyz` (which returns `ReadinessStatus(ready=False, message=<text>)`
+        -- as data). Refusal `message` text is passed through verbatim without
+        -- parsing.
+
+    @guarantee FailClosedProtocolAndTransportMapping
+        -- No raw `httpx2` exception escapes a public `PachinkoClient` method:
+        -- `httpx2.TimeoutException` maps to `TransportTimeoutError`, every
+        -- other `httpx2.RequestError` maps to `TransportError`,
+        -- `httpx2.InvalidURL` maps to `InvalidArgumentError`,
+        -- `httpx2.HTTPStatusError` from a caller-supplied hook maps to
+        -- `ProtocolError`, and closed-client `RuntimeError` maps to
+        -- `ClientClosedError` (with the underlying transport exception chained
+        -- as `__cause__`). Any other non-`httpx2` exception from a
+        -- caller-supplied transport or hook propagates unchanged from direct
+        -- route calls. Extra unknown JSON fields on 200 or valid refusal JSON
+        -- objects are ignored for forward compatibility; missing required
+        -- fields, wrong JSON types (including booleans where integers are
+        -- required), unknown enum literals, unexpected HTTP statuses (including
+        -- `3xx`, empty `404`, `414`, `500`, `201`), unknown refusal codes,
+        -- code/status mismatches, and non-JSON or malformed refusal bodies fail
+        -- closed with `ProtocolError` whose `body_excerpt` is truncated to 256
+        -- UTF-8 characters.
 }
 
 surface CliSurface {
@@ -433,8 +447,8 @@ surface CliSurface {
         -- `publish-batch`, `pull`, `lease`, `ack`, `nack`, `renew`, `release`).
 
     @guarantee SingleAnyioRunEntry
-        -- `src/pachinko_client/cli.py` is the sole caller of `anyio.run`,
-        -- routed through one shared entry helper reused by every route command.
+        -- `pachinko_client.cli` is the sole caller of `anyio.run`, through one
+        -- shared entry helper reused by every route command.
 }
 
 -- Shared CLI root options and error exit-code mapping across all ten route
@@ -457,25 +471,25 @@ surface CliRuntimeSurface {
         -- Invocation shape is
         -- `pachinko-client [--base-url URL] [--timeout FLOAT] [--trust-env|--no-trust-env] <command> [ARGS...]`.
         -- `--base-url` overrides `PACHINKO_BASE_URL`; omitting it does not
-        -- break `--version` or `version`. When `--timeout` is omitted, the CLI
-        -- omits `timeout` when constructing `PachinkoClient` so
-        -- `DEFAULT_TIMEOUT` applies. Default is `--no-trust-env`. The root
-        -- `@app.callback()` stores options on `typer.Context.obj` without
-        -- importing `click`.
+        -- prevent `--version` or `version` from succeeding. When `--timeout` is
+        -- omitted, `DEFAULT_TIMEOUT` applies (35.0 s read timeout); when
+        -- provided, all four timeout phases use that value. Default is
+        -- `--no-trust-env`. The CLI never imports `click`.
 
     @guarantee CliJsonStreamsAndErrorShapes
         -- Every route command writes single-line UTF-8 JSON to stdout (with
-        -- empty stderr) for data results (exits 0, 3, 4, 5, 6), and writes a
-        -- single JSON object to stderr (with empty stdout) for errors:
+        -- empty stderr) for data results (exits `0`, `3`, `4`, `5`, `6`), and
+        -- writes a single JSON object to stderr (with empty stdout) for errors:
         -- `RefusalError` writes `{"error": "<code>", "status_code": <int>, "message": "<text>"}`
         -- (plus `"consumer_id": "<id>"` on `PullTimeoutError`);
         -- transport errors write `{"error": "transport_timeout" | "transport_error", "message": "<detail>"}`;
         -- protocol errors write `{"error": "protocol_error", "status_code": <int>, "message": "<detail>"}`;
         -- invalid arguments, missing base URL, unreadable files, and malformed
-        -- batch input write `{"error": "invalid_argument", "message": "<detail>"}` (exit 2);
-        -- unexpected internal errors (including unclassified exceptions) write
-        -- `{"error": "internal_error", "message": "<detail>"}` (exit 1).
-        -- Typer CLI syntax errors keep Typer's standard stderr output and exit 2.
+        -- batch input write `{"error": "invalid_argument", "message": "<detail>"}` (exit `2`);
+        -- unexpected internal errors — including `ClientClosedError`, which
+        -- `pachinko_client.cli` does not import, and any unclassified exception
+        -- — write `{"error": "internal_error", "message": "<detail>"}` (exit `1`).
+        -- Typer CLI syntax errors keep Typer's standard stderr output and exit `2`.
         -- No output-format option exists in the MVP.
 }
 
@@ -543,8 +557,9 @@ rule ConstructClientWithDefaults {
 }
 
 rule ConstructClient {
-    when: ConstructClient(caller, base_url, timeout, trust_env, owns_http_client)
+    when: ConstructClient(caller, base_url, timeout, trust_env?, owns_http_client)
     requires: base_url != ""
+    requires: owns_http_client or trust_env = null
     ensures: PachinkoClient.created(
         base_url: base_url,
         timeout: timeout,
@@ -552,6 +567,15 @@ rule ConstructClient {
         owns_http_client: owns_http_client,
         supplied_client_closed: false,
         state: new
+    )
+}
+
+rule RejectTrustEnvWithSuppliedHttpClient {
+    when: ConstructClient(caller, base_url, timeout, trust_env?, owns_http_client)
+    requires: base_url != ""
+    requires: not owns_http_client and trust_env != null
+    ensures: wire/InvalidArgumentError.created(
+        detail: "trust_env cannot be set when a caller-supplied http_client is provided."
     )
 }
 
@@ -618,115 +642,89 @@ rule UseClientWithClosedSuppliedTransport {
 rule DecodeBadRequestRefusal {
     when: DecodeBadRequestRefusal(service, client, message)
     requires: client.state = open
-    ensures:
-        let refusal = wire/BadRequestError.created(code: bad_request, status_code: 400, message: message)
-        wire/RefusalFailure.created(detail: message, refusal: refusal)
+    ensures: wire/BadRequestError.created(code: bad_request, status_code: 400, message: message)
 }
 
 rule DecodeEqualRankRefusal {
     when: DecodeEqualRankRefusal(service, client, message)
     requires: client.state = open
-    ensures:
-        let refusal = wire/EqualRankError.created(code: equal_rank, status_code: 409, message: message)
-        wire/RefusalFailure.created(detail: message, refusal: refusal)
+    ensures: wire/EqualRankError.created(code: equal_rank, status_code: 409, message: message)
 }
 
 rule DecodeLeaseNotActiveRefusal {
     when: DecodeLeaseNotActiveRefusal(service, client, message)
     requires: client.state = open
-    ensures:
-        let refusal = wire/LeaseNotActiveError.created(code: lease_not_active, status_code: 409, message: message)
-        wire/RefusalFailure.created(detail: message, refusal: refusal)
+    ensures: wire/LeaseNotActiveError.created(code: lease_not_active, status_code: 409, message: message)
 }
 
 rule DecodeLeaseNotYoursRefusal {
     when: DecodeLeaseNotYoursRefusal(service, client, message)
     requires: client.state = open
-    ensures:
-        let refusal = wire/LeaseNotYoursError.created(code: lease_not_yours, status_code: 403, message: message)
-        wire/RefusalFailure.created(detail: message, refusal: refusal)
+    ensures: wire/LeaseNotYoursError.created(code: lease_not_yours, status_code: 403, message: message)
 }
 
 rule DecodeRecordNotHeldRefusal {
     when: DecodeRecordNotHeldRefusal(service, client, message)
     requires: client.state = open
-    ensures:
-        let refusal = wire/RecordNotHeldError.created(code: record_not_held, status_code: 404, message: message)
-        wire/RefusalFailure.created(detail: message, refusal: refusal)
+    ensures: wire/RecordNotHeldError.created(code: record_not_held, status_code: 404, message: message)
 }
 
 rule DecodeMarkConflictRefusal {
     when: DecodeMarkConflictRefusal(service, client, message)
     requires: client.state = open
-    ensures:
-        let refusal = wire/MarkConflictError.created(code: mark_conflict, status_code: 409, message: message)
-        wire/RefusalFailure.created(detail: message, refusal: refusal)
+    ensures: wire/MarkConflictError.created(code: mark_conflict, status_code: 409, message: message)
 }
 
 rule DecodeTooManyRowsRefusal {
     when: DecodeTooManyRowsRefusal(service, client, message)
     requires: client.state = open
-    ensures:
-        let refusal = wire/TooManyRowsError.created(code: too_many_rows, status_code: 413, message: message)
-        wire/RefusalFailure.created(detail: message, refusal: refusal)
+    ensures: wire/TooManyRowsError.created(code: too_many_rows, status_code: 413, message: message)
 }
 
 rule DecodePayloadTooLargeRefusal {
     when: DecodePayloadTooLargeRefusal(service, client, message)
     requires: client.state = open
-    ensures:
-        let refusal = wire/PayloadTooLargeError.created(code: payload_too_large, status_code: 413, message: message)
-        wire/RefusalFailure.created(detail: message, refusal: refusal)
+    ensures: wire/PayloadTooLargeError.created(code: payload_too_large, status_code: 413, message: message)
 }
 
 rule DecodeBodyTooLargeRefusal {
     when: DecodeBodyTooLargeRefusal(service, client, message)
     requires: client.state = open
-    ensures:
-        let refusal = wire/BodyTooLargeError.created(code: body_too_large, status_code: 413, message: message)
-        wire/RefusalFailure.created(detail: message, refusal: refusal)
+    ensures: wire/BodyTooLargeError.created(code: body_too_large, status_code: 413, message: message)
 }
 
 rule DecodeNotReadyRefusal {
     when: DecodeNotReadyRefusal(service, client, message)
     requires: client.state = open
-    ensures:
-        let refusal = wire/NotReadyError.created(code: not_ready, status_code: 503, message: message)
-        wire/RefusalFailure.created(detail: message, refusal: refusal)
+    ensures: wire/NotReadyError.created(code: not_ready, status_code: 503, message: message)
 }
 
 rule DecodeRequestTimeoutRefusal {
     when: DecodeRequestTimeoutRefusal(service, client, message)
     requires: client.state = open
-    ensures:
-        let refusal = wire/RequestTimeoutError.created(code: request_timeout, status_code: 408, message: message)
-        wire/RefusalFailure.created(detail: message, refusal: refusal)
+    ensures: wire/RequestTimeoutError.created(code: request_timeout, status_code: 408, message: message)
 }
 
 rule DecodePullTimeoutRefusal {
     when: DecodePullTimeoutRefusal(service, client, consumer_id, message)
     requires: client.state = open
-    ensures:
-        let refusal = wire/PullTimeoutError.created(
-            code: request_timeout,
-            status_code: 408,
-            message: message,
-            consumer_id: consumer_id
-        )
-        wire/RefusalFailure.created(detail: message, refusal: refusal)
+    ensures: wire/PullTimeoutError.created(
+        code: request_timeout,
+        status_code: 408,
+        message: message,
+        consumer_id: consumer_id
+    )
 }
 
 rule RejectProtocolViolation {
     when: RejectProtocolViolation(service, client, status_code, detail, reason, body_excerpt?)
     requires: client.state = open
-    ensures:
-        let error = wire/ProtocolError.created(
-            status_code: status_code,
-            detail: detail,
-            reason: reason,
-            body_excerpt: body_excerpt
-        )
-        wire/ProtocolFailure.created(detail: detail, error: error)
+    ensures: wire/ProtocolError.created(
+        detail: detail,
+        status_code: status_code,
+        reason: reason,
+        body_excerpt: body_excerpt
+    )
 }
 
 rule MapTransportError {

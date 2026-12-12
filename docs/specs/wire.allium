@@ -20,9 +20,9 @@ value PayloadBytes {
 }
 
 -- A lease's unique identifier on the wire: a 36-character hyphenated lower-case
--- UUID (`8-4-4-4-12`). The client validates exact shape via `re.fullmatch`
--- without checking version or variant bits, so non-v7 UUIDs (such as UUIDv4)
--- reach the service and elicit `409 lease_not_active`.
+-- UUID (`8-4-4-4-12`). The client checks exact shape without inspecting version
+-- or variant bits, so well-formed non-v7 UUIDs (such as UUIDv4) reach the
+-- service and elicit `409 lease_not_active`.
 value LeaseId {
     value: String
 }
@@ -39,18 +39,18 @@ contract PayloadCodec {
 
     @invariant CanonicalBase64
         -- `encode_payload` accepts strictly `bytes` (rejecting non-`bytes` with
-        -- `InvalidArgumentError`) and produces standard RFC 4648 base64 with `=`
-        -- padding; empty bytes round-trip as `""`. `decode_payload` enforces a
-        -- version-independent canonical check across Python 3.11-3.15: ASCII
-        -- `str`, length divisible by 4, valid strict base64 decoding, and
-        -- byte-exact round-trip re-encoding, rejecting non-canonical padding
-        -- bits, excess `=`, whitespace, and URL-safe alphabets with
-        -- `InvalidArgumentError`. Wire response decoders wrap decode errors
-        -- into `ProtocolError`.
+        -- `InvalidArgumentError`) and returns standard RFC 4648 base64 with `=`
+        -- padding; empty bytes round-trip as `""`. `decode_payload` accepts
+        -- only ASCII strings whose length is a multiple of 4 using standard
+        -- RFC 4648 base64 with `=` padding and canonical trailing bits,
+        -- rejecting whitespace, excess padding, non-canonical padding bits, and
+        -- URL-safe alphabets identically across Python 3.11-3.15 with
+        -- `InvalidArgumentError`. Wire response decoders map decode errors to
+        -- `ProtocolError`.
 }
 
--- Internal shared wire codecs owned by ticket 03 and reused across tickets
--- 04-08 and the CLI without duplication.
+-- Shared wire codecs owned by ticket 03 and reused across tickets 04-08 and
+-- the CLI without duplication.
 contract WireCodecs {
     encode_path_segment: (segment: String) -> String
     validate_identifier: (identifier: String, field: String, allow_empty: Boolean) -> String
@@ -59,39 +59,40 @@ contract WireCodecs {
     encode_lease_id_segment: (lease_id: LeaseId) -> String
 
     @invariant PathSegmentEncoding
-        -- `encode_path_segment` rejects empty strings and non-strict-UTF-8
-        -- strings (including lone UTF-16 surrogates `\ud800`-`\udfff`) with
-        -- `InvalidArgumentError`, maps exact `"."` to `"%2E"` and exact `".."`
-        -- to `"%2E%2E"` so URL normalization cannot collapse them, and encodes
-        -- all other values once with `urllib.parse.quote(value, safe="",
-        -- encoding="utf-8", errors="strict")`. Identifiers sent in JSON bodies
-        -- are validated without percent-encoding. Unlanded T60 key rules are
-        -- not enforced at pin `2df967e4149c31a71b515d55093835d84905494e`.
+        -- `encode_path_segment` rejects empty strings and strings that cannot
+        -- be encoded as strict UTF-8 (including lone UTF-16 surrogates) with
+        -- `InvalidArgumentError`. Exact `"."` encodes as `"%2E"` and exact
+        -- `".."` encodes as `"%2E%2E"` so URL normalization cannot collapse
+        -- them; all other values are percent-encoded once as strict UTF-8 with
+        -- no characters left unencoded beyond RFC 3986 unreserved characters
+        -- (`/` travels as `%2F`, `%` as `%25`, space as `%20`, `?` as `%3F`,
+        -- `#` as `%23`, `+` as `%2B`). Identifiers sent in JSON bodies are
+        -- validated without percent-encoding. Unlanded T60 key rules are not
+        -- enforced at pin `2df967e4149c31a71b515d55093835d84905494e`.
 
     @invariant IdentifierEmptyRules
-        -- `validate_identifier` requires a strict-UTF-8 `str`. Empty `""` is
+        -- `validate_identifier` requires a strict-UTF-8 string. Empty `""` is
         -- rejected with `InvalidArgumentError` before sending on publish
         -- `pocket_key` and `record_key`, on `consumer_id` across every consumer
         -- and lease route, and on `lease_id`. Empty `""` is accepted when
         -- decoding `Batch` and `Lease` responses and for `record_key` in `ack`
-        -- and `nack` JSON request bodies (`allow_empty=True`).
+        -- and `nack` JSON request bodies.
 
     @invariant SignedInt64Rank
         -- `validate_rank` accepts integers in
         -- `[config.min_rank, config.max_rank]`
         -- (`-9223372036854775808` to `9223372036854775807`, inclusive) and
-        -- rejects `bool`, non-`int`, and out-of-range values with
+        -- rejects booleans, non-integers, and out-of-range values with
         -- `InvalidArgumentError` on input and `ProtocolError` on response
         -- decoding.
 
     @invariant LeaseIdShapeCheck
-        -- `LeaseId` and `coerce_lease_id` enforce the service parser's exact
-        -- 36-character hyphenated lower-case UUID shape with
-        -- `re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value)`
-        -- (`re.match` with `^...$` is forbidden because `$` allows a trailing
-        -- newline). Version and variant bits are intentionally unchecked.
-        -- Malformed inputs raise `InvalidArgumentError`; malformed service
-        -- response `lease_id` values raise `ProtocolError`.
+        -- `LeaseId` accepts exactly 36-character hyphenated lower-case
+        -- hexadecimal UUID strings (`8-4-4-4-12`), rejecting empty, upper-case,
+        -- mixed-case, unhyphenated, non-hex, and trailing-newline strings with
+        -- `InvalidArgumentError`. Version and variant bits are intentionally
+        -- unchecked so well-formed non-v7 UUIDs reach the service. Malformed
+        -- `lease_id` strings in service responses raise `ProtocolError`.
 }
 
 ------------------------------------------------------------
@@ -105,34 +106,62 @@ enum WireRefusalCode {
     | payload_too_large | body_too_large | not_ready | request_timeout
 }
 
--- Every fail-closed `ProtocolError` trigger from decision 0018 Section 4.
-enum ProtocolFailureReason {
-    unknown_refusal_code | refusal_status_mismatch | non_json_refusal_body
-    | malformed_refusal_body | unexpected_http_status | http_status_error_hook
-    | invalid_2xx_json | missing_required_field | wrong_json_field_type
-    | unknown_enum_literal | non_empty_204_body | invalid_healthz_body
-    | empty_200_lease_body | invalid_response_lease_id
-    | mismatched_release_lease_id | invalid_response_payload
-    | invalid_response_rank | batch_publish_outcome_count_mismatch
-}
-
 ------------------------------------------------------------
 -- Entities and Variants
 ------------------------------------------------------------
 
--- Fail-closed protocol error (`ProtocolError`, subclass of `PachinkoError`).
--- `body_excerpt` is truncated to `config.body_excerpt_max_chars` (256 UTF-8
--- characters).
-entity ProtocolError {
-    status_code: Integer
+-- Root exception hierarchy (`PachinkoError`, single inheritance, Python 3.11+,
+-- decision 0018 Section 3). Because Allium has no nested sum types and no
+-- `invariant` blocks inside a `variant`, the Python inheritance tree is:
+--   - `PachinkoError`
+--     - `ClientClosedError`
+--     - `InvalidArgumentError`
+--     - `TransportError`
+--       - `TransportTimeoutError`
+--     - `ProtocolError`
+--     - `RefusalError` (declared below with all 11 `(code, status_code)` invariants)
+--       - `BadRequestError`, `EqualRankError`, `LeaseNotActiveError`,
+--         `LeaseNotYoursError`, `RecordNotHeldError`, `MarkConflictError`,
+--         `TooManyRowsError`, `PayloadTooLargeError`, `BodyTooLargeError`,
+--         `NotReadyError`, `RequestTimeoutError`
+--         - `PullTimeoutError` (subclass of `RequestTimeoutError`, adds `consumer_id`)
+--     - `LeaseLostError` (declared in `helper.allium`, ticket 09)
+--     - `LeaseReleaseError` (declared in `helper.allium`, ticket 09)
+entity PachinkoError {
     detail: String
-    reason: ProtocolFailureReason
+    kind: ClientClosedError | InvalidArgumentError | TransportError
+        | TransportTimeoutError | ProtocolError
+}
+
+variant ClientClosedError : PachinkoError {}
+
+variant InvalidArgumentError : PachinkoError {}
+
+variant TransportError : PachinkoError {}
+
+-- Subclass of `TransportError` in Python (client transport timeout, or
+-- `renew_attempt_timeout` expiry in `hold_lease`).
+variant TransportTimeoutError : PachinkoError {}
+
+-- Fail-closed protocol error (`ProtocolError`, direct subclass of
+-- `PachinkoError`). `body_excerpt` is truncated to
+-- `config.body_excerpt_max_chars` (256 UTF-8 characters).
+variant ProtocolError : PachinkoError {
+    status_code: Integer
     body_excerpt: String?
+    reason: unknown_refusal_code | refusal_status_mismatch | non_json_refusal_body
+        | malformed_refusal_body | unexpected_http_status | http_status_error_hook
+        | invalid_2xx_json | missing_required_field | wrong_json_field_type
+        | unknown_enum_literal | non_empty_204_body | invalid_healthz_body
+        | empty_200_lease_body | invalid_response_lease_id
+        | mismatched_release_lease_id | invalid_response_payload
+        | invalid_response_rank | batch_publish_outcome_count_mismatch
 }
 
 -- Structured service refusal (`RefusalError`, subclass of `PachinkoError`).
 -- `message` is passed through verbatim without parsing. Every refusal obeys
--- the strict `(code, status_code)` table in upstream `http-api.md` ("Errors").
+-- the strict 11-row `(code, status_code)` map in upstream `http-api.md`
+-- ("Errors"); its variants are raised directly.
 entity RefusalError {
     code: WireRefusalCode
     status_code: Integer
@@ -213,34 +242,6 @@ variant RequestTimeoutError : RefusalError {}
 -- from `pull` and carries `consumer_id` to signal recover-first semantics.
 variant PullTimeoutError : RefusalError {
     consumer_id: String
-}
-
--- Root exception hierarchy (`PachinkoError`, single inheritance, Python 3.11+).
--- Helper-only subclasses (`LeaseLostError`, `LeaseReleaseError`) are modelled
--- in `helper.allium` (ticket 09).
-entity PachinkoError {
-    detail: String
-    kind: ClientClosedError | InvalidArgumentError | TransportError
-        | TransportTimeoutError | ProtocolFailure | RefusalFailure
-}
-
-variant ClientClosedError : PachinkoError {}
-
-variant InvalidArgumentError : PachinkoError {}
-
-variant TransportError : PachinkoError {}
-
--- Subclass of `TransportError` in Python (`httpx2.TimeoutException` chained
--- `from exc`, or `renew_attempt_timeout` expiry in `hold_lease` with
--- `__cause__ = None`).
-variant TransportTimeoutError : PachinkoError {}
-
-variant ProtocolFailure : PachinkoError {
-    error: ProtocolError
-}
-
-variant RefusalFailure : PachinkoError {
-    refusal: RefusalError
 }
 
 ------------------------------------------------------------
