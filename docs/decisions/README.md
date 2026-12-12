@@ -51,4 +51,4 @@ Add each new record to the index below.
 | [0015](0015-allium-specs-and-spec-gate.md) | Allium specifications and the `alliumpy` spec gate |
 | [0016](0016-vulnerability-audit-and-renovate.md) | Vulnerability audit and Renovate dependency update configuration |
 | [0017](0017-module-boundaries-with-tach.md) | Module boundaries with `tach` |
-| [0018](0018-mvp-client-scpoe.md) | MVP client scope and wire contract |
+| [0018](0018-mvp-client-scope.md) | MVP client scope and wire contract |
