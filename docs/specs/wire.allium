@@ -1,0 +1,263 @@
+-- allium: 3
+
+-- Minimal local wire specification for pachinko-client against BiscuitBin/pachinko
+-- branch `quint-spec` at commit `2df967e4149c31a71b515d55093835d84905494e`
+-- (upstream `docs/reference/http-api.md` owns the wire).
+--
+-- AHEAD-OF-IMPLEMENTATION NOTE: All contracts, value types, enumerations, and
+-- error entities in this file are specified ahead of implementation (ticket 03
+-- implements the shared wire codecs, refusal decoder, and error hierarchy;
+-- tickets 03-09 consume them). Ticket 10 removes this note.
+
+------------------------------------------------------------
+-- Value Types
+------------------------------------------------------------
+
+-- Opaque record payload bytes; the library accepts strictly `bytes` on input
+-- and never decodes payloads as text.
+value PayloadBytes {
+    byte_length: Integer
+}
+
+-- A lease's unique identifier on the wire: a 36-character hyphenated lower-case
+-- UUID (`8-4-4-4-12`). The client validates exact shape via `re.fullmatch`
+-- without checking version or variant bits, so non-v7 UUIDs (such as UUIDv4)
+-- reach the service and elicit `409 lease_not_active`.
+value LeaseId {
+    value: String
+}
+
+------------------------------------------------------------
+-- Contracts
+------------------------------------------------------------
+
+-- Public payload base64 codec (`pachinko_client.encode_payload` and
+-- `pachinko_client.decode_payload`, exported from ticket 03).
+contract PayloadCodec {
+    encode_payload: (payload: PayloadBytes) -> String
+    decode_payload: (encoded: String) -> PayloadBytes
+
+    @invariant CanonicalBase64
+        -- `encode_payload` accepts strictly `bytes` (rejecting non-`bytes` with
+        -- `InvalidArgumentError`) and produces standard RFC 4648 base64 with `=`
+        -- padding; empty bytes round-trip as `""`. `decode_payload` enforces a
+        -- version-independent canonical check across Python 3.11-3.15: ASCII
+        -- `str`, length divisible by 4, valid strict base64 decoding, and
+        -- byte-exact round-trip re-encoding, rejecting non-canonical padding
+        -- bits, excess `=`, whitespace, and URL-safe alphabets with
+        -- `InvalidArgumentError`. Wire response decoders wrap decode errors
+        -- into `ProtocolError`.
+}
+
+-- Internal shared wire codecs owned by ticket 03 and reused across tickets
+-- 04-08 and the CLI without duplication.
+contract WireCodecs {
+    encode_path_segment: (segment: String) -> String
+    validate_identifier: (identifier: String, field: String, allow_empty: Boolean) -> String
+    validate_rank: (rank: Integer) -> Integer
+    coerce_lease_id: (raw_lease_id: String) -> LeaseId
+    encode_lease_id_segment: (lease_id: LeaseId) -> String
+
+    @invariant PathSegmentEncoding
+        -- `encode_path_segment` rejects empty strings and non-strict-UTF-8
+        -- strings (including lone UTF-16 surrogates `\ud800`-`\udfff`) with
+        -- `InvalidArgumentError`, maps exact `"."` to `"%2E"` and exact `".."`
+        -- to `"%2E%2E"` so URL normalization cannot collapse them, and encodes
+        -- all other values once with `urllib.parse.quote(value, safe="",
+        -- encoding="utf-8", errors="strict")`. Identifiers sent in JSON bodies
+        -- are validated without percent-encoding. Unlanded T60 key rules are
+        -- not enforced at pin `2df967e4149c31a71b515d55093835d84905494e`.
+
+    @invariant IdentifierEmptyRules
+        -- `validate_identifier` requires a strict-UTF-8 `str`. Empty `""` is
+        -- rejected with `InvalidArgumentError` before sending on publish
+        -- `pocket_key` and `record_key`, on `consumer_id` across every consumer
+        -- and lease route, and on `lease_id`. Empty `""` is accepted when
+        -- decoding `Batch` and `Lease` responses and for `record_key` in `ack`
+        -- and `nack` JSON request bodies (`allow_empty=True`).
+
+    @invariant SignedInt64Rank
+        -- `validate_rank` accepts integers in
+        -- `[config.min_rank, config.max_rank]`
+        -- (`-9223372036854775808` to `9223372036854775807`, inclusive) and
+        -- rejects `bool`, non-`int`, and out-of-range values with
+        -- `InvalidArgumentError` on input and `ProtocolError` on response
+        -- decoding.
+
+    @invariant LeaseIdShapeCheck
+        -- `LeaseId` and `coerce_lease_id` enforce the service parser's exact
+        -- 36-character hyphenated lower-case UUID shape with
+        -- `re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value)`
+        -- (`re.match` with `^...$` is forbidden because `$` allows a trailing
+        -- newline). Version and variant bits are intentionally unchecked.
+        -- Malformed inputs raise `InvalidArgumentError`; malformed service
+        -- response `lease_id` values raise `ProtocolError`.
+}
+
+------------------------------------------------------------
+-- Enumerations
+------------------------------------------------------------
+
+-- Exhaustive 11-code refusal map from upstream `http-api.md` ("Errors").
+enum WireRefusalCode {
+    bad_request | equal_rank | lease_not_active | lease_not_yours
+    | record_not_held | mark_conflict | too_many_rows
+    | payload_too_large | body_too_large | not_ready | request_timeout
+}
+
+-- Every fail-closed `ProtocolError` trigger from decision 0018 Section 4.
+enum ProtocolFailureReason {
+    unknown_refusal_code | refusal_status_mismatch | non_json_refusal_body
+    | malformed_refusal_body | unexpected_http_status | http_status_error_hook
+    | invalid_2xx_json | missing_required_field | wrong_json_field_type
+    | unknown_enum_literal | non_empty_204_body | invalid_healthz_body
+    | empty_200_lease_body | invalid_response_lease_id
+    | mismatched_release_lease_id | invalid_response_payload
+    | invalid_response_rank | batch_publish_outcome_count_mismatch
+}
+
+------------------------------------------------------------
+-- Entities and Variants
+------------------------------------------------------------
+
+-- Fail-closed protocol error (`ProtocolError`, subclass of `PachinkoError`).
+-- `body_excerpt` is truncated to `config.body_excerpt_max_chars` (256 UTF-8
+-- characters).
+entity ProtocolError {
+    status_code: Integer
+    detail: String
+    reason: ProtocolFailureReason
+    body_excerpt: String?
+}
+
+-- Structured service refusal (`RefusalError`, subclass of `PachinkoError`).
+-- `message` is passed through verbatim without parsing. Every refusal obeys
+-- the strict `(code, status_code)` table in upstream `http-api.md` ("Errors").
+entity RefusalError {
+    code: WireRefusalCode
+    status_code: Integer
+    message: String
+    kind: BadRequestError | EqualRankError | LeaseNotActiveError
+        | LeaseNotYoursError | RecordNotHeldError | MarkConflictError
+        | TooManyRowsError | PayloadTooLargeError | BodyTooLargeError
+        | NotReadyError | RequestTimeoutError | PullTimeoutError
+
+    invariant BadRequestStatus {
+        code = bad_request implies status_code = 400
+    }
+
+    invariant LeaseNotYoursStatus {
+        code = lease_not_yours implies status_code = 403
+    }
+
+    invariant RecordNotHeldStatus {
+        code = record_not_held implies status_code = 404
+    }
+
+    invariant RequestTimeoutStatus {
+        code = request_timeout implies status_code = 408
+    }
+
+    invariant EqualRankStatus {
+        code = equal_rank implies status_code = 409
+    }
+
+    invariant LeaseNotActiveStatus {
+        code = lease_not_active implies status_code = 409
+    }
+
+    invariant MarkConflictStatus {
+        code = mark_conflict implies status_code = 409
+    }
+
+    invariant TooManyRowsStatus {
+        code = too_many_rows implies status_code = 413
+    }
+
+    invariant PayloadTooLargeStatus {
+        code = payload_too_large implies status_code = 413
+    }
+
+    invariant BodyTooLargeStatus {
+        code = body_too_large implies status_code = 413
+    }
+
+    invariant NotReadyStatus {
+        code = not_ready implies status_code = 503
+    }
+}
+
+variant BadRequestError : RefusalError {}
+
+variant EqualRankError : RefusalError {}
+
+variant LeaseNotActiveError : RefusalError {}
+
+variant LeaseNotYoursError : RefusalError {}
+
+variant RecordNotHeldError : RefusalError {}
+
+variant MarkConflictError : RefusalError {}
+
+variant TooManyRowsError : RefusalError {}
+
+variant PayloadTooLargeError : RefusalError {}
+
+variant BodyTooLargeError : RefusalError {}
+
+variant NotReadyError : RefusalError {}
+
+variant RequestTimeoutError : RefusalError {}
+
+-- Subclass of `RequestTimeoutError` in Python; raised on `408 request_timeout`
+-- from `pull` and carries `consumer_id` to signal recover-first semantics.
+variant PullTimeoutError : RefusalError {
+    consumer_id: String
+}
+
+-- Root exception hierarchy (`PachinkoError`, single inheritance, Python 3.11+).
+-- Helper-only subclasses (`LeaseLostError`, `LeaseReleaseError`) are modelled
+-- in `helper.allium` (ticket 09).
+entity PachinkoError {
+    detail: String
+    kind: ClientClosedError | InvalidArgumentError | TransportError
+        | TransportTimeoutError | ProtocolFailure | RefusalFailure
+}
+
+variant ClientClosedError : PachinkoError {}
+
+variant InvalidArgumentError : PachinkoError {}
+
+variant TransportError : PachinkoError {}
+
+-- Subclass of `TransportError` in Python (`httpx2.TimeoutException` chained
+-- `from exc`, or `renew_attempt_timeout` expiry in `hold_lease` with
+-- `__cause__ = None`).
+variant TransportTimeoutError : PachinkoError {}
+
+variant ProtocolFailure : PachinkoError {
+    error: ProtocolError
+}
+
+variant RefusalFailure : PachinkoError {
+    refusal: RefusalError
+}
+
+------------------------------------------------------------
+-- Config
+------------------------------------------------------------
+
+config {
+    min_rank: Integer = -9223372036854775808
+    max_rank: Integer = 9223372036854775807
+    body_excerpt_max_chars: Integer = 256
+}
+
+------------------------------------------------------------
+-- Actor Declarations
+------------------------------------------------------------
+
+-- The remote `pachinko` HTTP/JSON work-queue service.
+actor Service {
+    identified_by: true
+}

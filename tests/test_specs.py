@@ -583,9 +583,12 @@ def test_prek_spec_gate_hook_fires_on_allium_commit(tmp_path: Path) -> None:
         "UV_OFFLINE": "1",
     }
 
-    # 1. Changing a `.allium` file to introduce a warning blocks the commit via `spec-gate`.
+    # 1. Injecting a warning into `client.allium` (while keeping cross-file definitions intact
+    # so sibling specs do not fail on broken imports) blocks the commit via `spec-gate`.
     spec_path = repo / "docs" / "specs" / "client.allium"
-    spec_path.write_text(WARNING_SPEC, encoding="utf-8")
+    original_client = spec_path.read_text(encoding="utf-8")
+    warning_body = WARNING_SPEC.removeprefix("-- allium: 3\n").lstrip("\n")
+    spec_path.write_text(f"{original_client}\n{warning_body}", encoding="utf-8")
     run_git(repo, "add", "docs/specs/client.allium")
     bad_commit = run_git(
         repo,
@@ -599,9 +602,15 @@ def test_prek_spec_gate_hook_fires_on_allium_commit(tmp_path: Path) -> None:
     assert bad_commit.returncode != 0
     assert "spec-gate" in bad_out
     assert "Failed" in bad_out
+    assert "Placeholder" in bad_out
+    assert "allium.entity.unused" in bad_out
 
-    # 2. Updating the `.allium` file to a valid spec runs `spec-gate` and lets the commit succeed.
-    spec_path.write_text(VALID_SPEC, encoding="utf-8")
+    # 2. Restoring `client.allium` with a valid edit runs `spec-gate` over the full
+    # multi-file `docs/specs/` tree and lets the commit succeed.
+    spec_path.write_text(
+        f"{original_client}\n-- valid hook verification comment\n",
+        encoding="utf-8",
+    )
     run_git(repo, "add", "docs/specs/client.allium")
     ok_commit = run_git(
         repo,
