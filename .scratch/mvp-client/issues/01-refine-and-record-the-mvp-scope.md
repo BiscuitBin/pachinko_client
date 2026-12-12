@@ -109,11 +109,11 @@ Each item below needs a decision and a reason. Where it gives an example, the ex
 ## Done
 
 - [x] The record follows the format in `docs/decisions/README.md`, and is added to the index there
-- [ ] `just check` passes
+- [x] `just check` passes
 - [x] Commit the draft record and the refreshed `docs/terminology.md`. Then, before asking for sign-off, run the `design` review in `.scratch/mvp-client/README.md`. Fix or rebut each finding.
-- [ ] Before hand-back, rebase onto the current `main` and re-run `just check`. Then run the `handback` review and fix or rebut each finding.
-- [ ] Fail-then-pass evidence in the hand-back: the record is added to the index in `docs/decisions/README.md` last. `just check` (its link check) fails on a draft index row that points at a misspelled record file name, then passes once the name is fixed. No other check applies, because the ticket changes no behaviour.
-- [ ] The hand-back has the review table, the terminology changes and the pin. It asks the maintainer to sign off the record.
+- [x] Before hand-back, rebase onto the current `main` and re-run `just check`. Then run the `handback` review and fix or rebut each finding.
+- [x] Fail-then-pass evidence in the hand-back: the record is added to the index in `docs/decisions/README.md` last. `just check` (its link check) fails on a draft index row that points at a misspelled record file name, then passes once the name is fixed. No other check applies, because the ticket changes no behaviour.
+- [x] The hand-back has the review table, the terminology changes and the pin. It asks the maintainer to sign off the record.
 - [ ] The maintainer has signed off the record. Until then the status is `awaiting sign-off`, and ticket 02 does not start.
 
 ## Hand-back
@@ -136,6 +136,7 @@ diff -u ai_tmp/upstream/http-api-previous.md ai_tmp/upstream/http-api.md
   - **Response validation:** `lease_id` on `release` is now expected/required (a release reply without it fails closed with `ProtocolError`); `ack` and `nack` answering `{"expires_at": <int>}` is now the pinned shape (the pre-T51 `{"outcome": "acked" | "nacked"}` is now malformed and fails closed with `ProtocolError`).
   - **Drift policy:** T51 is already absorbed at `2df967e`.
   - **Wire edges (release retry):** A release retried after the first applied still answers `409 lease_not_active`, losing the pocket's `PocketFate` (the caller already knows `lease_id`).
+- **Branch base:** `main` has not moved since this branch was cut (`39c30b7`), so nothing was merged or rebased.
 
 ### Terminology changes
 
@@ -172,17 +173,17 @@ diff -u ai_tmp/upstream/http-api-previous.md ai_tmp/upstream/http-api.md
 
 | ID | Reviewer | Moment | Severity | Finding | Disposition |
 | --- | --- | --- | --- | --- | --- |
-| A1 | Astra | design | major | Renew retry lacked a guaranteed finite bound (`ClientTimeout(read=None)`, supplied `http_client`, or trickling reads bypass per-read `httpx2` timeouts) | Fixed in `d2a5ca2` (finite `anyio` deadline), then refined in `8054f00` per F1 to per-attempt `renew_attempt_timeout = 10.0 s` with derived cycle bound |
+| A1 | Astra | design | major | Renew retry lacked a guaranteed finite bound (`ClientTimeout(read=None)`, supplied `http_client`, or trickling reads bypass per-read `httpx2` timeouts) | Fixed in `d2a5ca2` (finite `anyio` deadline), refined in `8054f00` (F1) to per-attempt `renew_attempt_timeout = 10.0 s`, and updated in `e1d77e7` (CR2) with growing retry delays |
 | A2 | Astra | design | major | Outer cancellation arriving during shielded release after normal body return is not delivered when the shield exits | Fixed in `d2a5ca2` (`await anyio.lowlevel.checkpoint_if_cancelled()` after shield), then refined in `8054f00` per F2 so `body_exc` is not replaced |
 | A3 | Astra | design | major | Supplied `httpx2.AsyncClient(follow_redirects=True)` could follow `307` and repeat a `PUT` | Fixed in `d2a5ca2` (`follow_redirects=False` passed on every request for both owned and supplied clients) |
-| A4 | Astra | design | major | Fatal-renew enumeration omitted `BodyTooLargeError`, reachable on `renew` | Fixed in `d2a5ca2` (exhaustive rule: every non-retryable `PachinkoError` is fatal immediately) |
+| A4 | Astra | design | major | Fatal-renew enumeration omitted `BodyTooLargeError`, reachable on `renew` | Fixed in `d2a5ca2` (exhaustive rule: every non-retryable `PachinkoError` is fatal immediately), then broadened in `e1d77e7` (HA2/CR4) to every non-retryable `Exception` |
 | N1 | Neon | design | blocker (as filed) | Claimed startup cancellation in `__aenter__` could leak `_renew_loop` and unsupported `asyncio` `start_soon` pre-start deadlock claim | Rebutted as filed; guardrail recorded in `d2a5ca2`. Manager probes across cancellation at 7 points, two loop variants, and both backends (`anyio 4.16.0`, `trio 0.35.0`) did not reproduce the leak (whenever `task_group.start` raised `Cancelled`, the task had already finished; `start_soon` also ran `finally` on both backends). Recorded the exact safety rule (no `await`/checkpoint between `start` returning and entering the `try`/`body_scope`; propagate `start` errors without waiting on `renew_done` or releasing) and replaced the unsupported deadlock rationale |
-| N2 | Neon | design | major | `tach.toml` `expose` listed `ClientClosedError` and inline-read result types that `cli.py` would not use at runtime, conflicting with Ruff `F401` and exact-import controls | Fixed in `d2a5ca2` (narrowed `expose` to the exact 23 runtime-used symbols and added a `Runtime use in cli.py` column) |
+| N2 | Neon | design | major | `tach.toml` `expose` listed `ClientClosedError` and inline-read result types that `cli.py` would not use at runtime, conflicting with Ruff `F401` and exact-import controls | Fixed in `d2a5ca2` (narrowed `expose` to runtime-used symbols and added a `Runtime use in cli.py` column; extended in `e1d77e7` per CR6 with per-ticket `encode_payload`/`decode_payload`) |
 | N3 | Neon | design | major | `PublishRecord` field names, order, types, and validation point were missing | Fixed in `d2a5ca2` (`PublishRecord(pocket_key: str, record_key: str, rank: int, payload: bytes)` validating in `__post_init__`, plus non-empty/type check in `publish_batch`) |
-| N4a | Neon | design | major | `hold_lease` did not define `initial_expires_at` valid values or reject `bool`/`float` on numeric parameters | Fixed in `d2a5ca2` (added Section 8 parameter validation table rejecting `bool` on all numeric parameters and `float` on `initial_expires_at` and `renew_retry_limit`, requiring `>= 0` for `expires_at`) |
+| N4a | Neon | design | major | `hold_lease` did not define `initial_expires_at` valid values or reject `bool`/`float` on numeric parameters | Fixed in `d2a5ca2` (added Section 8 parameter validation table rejecting `bool` on all numeric parameters and `float` on `initial_expires_at` and integer fields, requiring `>= 0` for `expires_at`) |
 | N4b | Neon | design | major | Pinned service accepts empty keys from other publishers, so rejecting `""` on `Batch`/`Lease` decode or `ack`/`nack` `record_key` would discard held batches or make records impossible to settle | Fixed in `d2a5ca2` (`Batch`/`Lease` decode accepts any `str` including `""`, and `ack`/`nack` allow `""` for JSON `record_key` via `validate_identifier(..., allow_empty=True)`, while publish/consumer/lease ids still refuse `""`) |
 | N5 | Neon | design | major | (a) Owned vs. supplied client URL-length limit differed (`route_path` vs. full URL); (b) closed supplied `httpx2.AsyncClient` raises bare `RuntimeError` | Fixed in `d2a5ca2` ((a) documented both limits explicitly in Sections 4 and 6; (b) mapped closed supplied client via `is_closed` at entry and before/during requests to `ClientClosedError`) |
-| N6 | Neon | design | minor | Fatal-renew enumeration omitted `BodyTooLargeError` | Fixed in `d2a5ca2` together with A4 (exhaustive non-retryable `PachinkoError` rule naming `BodyTooLargeError`) |
+| N6 | Neon | design | minor | Fatal-renew enumeration omitted `BodyTooLargeError` | Fixed in `d2a5ca2` together with A4 (exhaustive non-retryable rule naming `BodyTooLargeError`) |
 | N7 | Neon | design | minor | CLI lacked stream, format, and exit code for unreadable files, malformed batch lines, and exit `1` | Fixed in `d2a5ca2` (missing/directory/unreadable files and malformed batch lines print `invalid_argument` JSON on stderr and exit `2`; exit `1` prints `internal_error` JSON on stderr) |
 | N8 | Neon | design | minor | Missing links to `http-api.md` "Request timeout" and "Shutdown", and `ack`/`nack` retry ambiguity on `lease_not_active` | Fixed in `d2a5ca2` (added pinned links to both anchors and stated that `409 lease_not_active` on ack/nack retry does not tell whether the first mark applied before the lease ended) |
 
@@ -194,27 +195,49 @@ diff -u ai_tmp/upstream/http-api-previous.md ai_tmp/upstream/http-api.md
 | M2 | Manager | design | minor | Behaviour when caller is already cancelled on entry to `hold_lease` was unstated | Fixed in `d2a5ca2` (stated explicitly in Section 8 step 3: `task_group.start` raises `Cancelled`, body and `__aexit__` do not run, no release is sent, lease lapses on its own) |
 | M3 | Manager | design | major | First renew runs after `renew_interval` (`30 s`), so a lease recovered via `get_lease` (which does not extend it) could lapse before the first renew | Fixed in `d2a5ca2` (kept first renew after `renew_interval` for fresh pulls and required callers recovering via `get_lease` to call `renew` before entering `hold_lease`, shown in a concrete code example) |
 | M4 | Manager | design | minor | `HealthStatus.ok: bool` could only ever be `True` because every other `healthz` reply raises `ProtocolError` | Fixed in `d2a5ca2` (typed as `HealthStatus(ok: Literal[True] = True)` with rationale in Section 5) |
-| F1 | Manager | design (follow-up on A1) | major | Single `15 s` cycle timeout was shorter than the `35 s` read timeout and `30 s` service `408`, starving retries on a single stall | Fixed in `8054f00` (replaced `renew_cycle_timeout` with per-attempt `renew_attempt_timeout = 10.0 s` that is retryable on expiry; derived cycle bound `(1 + renew_retry_limit) * renew_attempt_timeout + renew_retry_limit * renew_retry_delay = 32.0 s`; showed `300 s` TTL arithmetic and short-TTL guidance across Sections 3, 7, and 8) |
+| F1 | Manager | design (follow-up on A1) | major | Single `15 s` cycle timeout was shorter than the `35 s` read timeout and `30 s` service `408`, starving retries on a single stall | Fixed in `8054f00` (replaced `renew_cycle_timeout` with per-attempt `renew_attempt_timeout = 10.0 s` that is retryable on expiry; derived cycle bound and `300 s` TTL arithmetic across Sections 3, 7, and 8) |
 | F2 | Manager | design (follow-up on A2) | major | Running `checkpoint_if_cancelled()` before re-raising `body_exc` allowed late outer cancellation during cleanup to discard a real exception from the body | Fixed in `8054f00` (skip `checkpoint_if_cancelled()` when the body raised a non-cancellation exception so `body_exc` reaches the caller unchanged; run `checkpoint_if_cancelled()` after shielded cleanup only on normal return or `body_scope` cancellation; aligned Section 8 step 8 and the precedence table) |
 
-#### Hand-back review (`handback` moment)
+#### Hand-back review (`handback` moment, reviewed at `ee1082a`)
 
-MANAGER TO RUN
+Neon's first `handback` run exited `0` with an empty review because it attempted a command outside the read-only allowlist; its one permitted re-run, with an added line instructing it not to run scripts, completed cleanly.
+
+| ID | Reviewer | Moment | Severity | Finding | Disposition |
+| --- | --- | --- | --- | --- | --- |
+| HA1 | Astra | handback | major | `PachinkoClient.__aexit__` closed the owned client under a shield with no `checkpoint_if_cancelled()` afterwards, losing late outer cancellation or `fail_after` deadlines | Fixed in `e1d77e7` (same rule as `hold_lease` in Section 6: call `await anyio.lowlevel.checkpoint_if_cancelled()` after shielded close when `exc_type is None`, skip when the body raised) |
+| HA2 | Astra | handback | major | A response hook on a supplied `http_client` can raise `httpx2.HTTPStatusError` (not a `RequestError`) or any `Exception`, bypassing mapping and escaping `_renew_loop` into `task_group` | Fixed in `e1d77e7` (mapped `httpx2.HTTPStatusError` to `ProtocolError`, corrected Section 4's `HTTPStatusError` claim, changed `LeaseLostError.cause` to `Exception`, and made `_renew_loop` catch any non-retryable `Exception` as fatal `LeaseLostError` so it never raises into `task_group`) |
+| HA3 | Astra | handback | minor | `base64.b64decode("YWJj=", validate=True)` succeeds on Python 3.11.15 and raises on Python 3.14.8 / 3.15.0 | Fixed in `e1d77e7` (specified version-independent canonical check in Section 4: ASCII `str`, `len % 4 == 0`, `b64decode(..., validate=True)`, and re-encode comparison) |
+| HN1 | Neon | handback | major | `hold_lease` (10 args), `ack`/`nack` (6 args), and `publish` (8 args) violated `ruff.toml` `PLR0913` / `PLR0917` (limit 5) | Fixed in `e1d77e7` (grouped helper settings into 5-field frozen `LeaseHoldPolicy` so `hold_lease` takes 5 args; moved shared CLI options onto root `@app.callback()` stored in `typer.Context.obj` without importing `click`; narrowed `publish` to one `--payload-file` option; added parameter-count tables for every library method and CLI command proving all are `<= 5`) |
+| HN2 | Neon | handback | minor | `re.match` with `^...$` matches a valid `LeaseId` followed by a trailing newline | Fixed in `e1d77e7` (required `re.fullmatch` and explicitly forbade `re.match` with `^...$` in Section 4) |
+| HN3 | Neon | handback | minor | Did not state whether `ClientTimeout` and the new policy dataclass validate on construction | Fixed in `e1d77e7` (both `ClientTimeout` and `LeaseHoldPolicy` validate every field in `__post_init__`, raising `InvalidArgumentError`, recorded in Sections 6 and 8) |
+| HN4 | Neon | handback | major | Same as HA1 (`PachinkoClient.__aexit__` shielded close missing `checkpoint_if_cancelled()`) | Fixed in `e1d77e7` together with HA1 |
+| HN5 | Neon | handback | minor | Hand-back should state that `main` has not moved (nothing merged or rebased) and remove the README's standing rebase policy from the stale-text list | Fixed in this hand-back update (stated `main` has not moved since `39c30b7` and removed `.scratch/mvp-client/README.md` line 78 from the stale-text list) |
+| CR1 | code-review skill | handback | major | Lost-batch recovery example put `client.renew(...)` outside `try:`, so an already-lapsed lease raised `LeaseNotActiveError` out of `task_group` and cancelled siblings; `LeaseReleaseError` was also unhandled | Fixed in `e1d77e7` (moved `client.renew(...)` inside `try:` in Section 8's example, catching `LeaseNotActiveError`, `LeaseLostError`, and `LeaseReleaseError` inside `tg`) |
+| CR2 | code-review skill | handback | major | Three attempts 1 s apart exhaust in ~2 s on fast `ConnectError`, abandoning a lease during a brief blip with ~268 s left | Fixed in `e1d77e7` (replaced fixed retries with `LeaseHoldPolicy.renew_retry_delays = (1.0, 2.0, 4.0, 8.0, 16.0)` — 5 retries / 6 attempts, 31 s total backoff, 91 s worst-case cycle bound, 121 s total after 30 s interval against the 300 s default TTL) |
+| CR3 | code-review skill | handback | major | Pull transport failures (client read timeout, disconnect) lose the batch identically to `408`, and the retry table omitted transport failures across routes | Fixed in `e1d77e7` (stated the recover-first rule for both `PullTimeoutError` (`408`, exit `31`) and `TransportError`/`TransportTimeoutError` (exits `10`/`11`) on `pull` in Sections 3, 4, 8, and 9, and expanded Section 4's retry table to cover both `408` and transport failures for all 10 routes) |
+| CR4 | code-review skill | handback | major | Same as HA2 (`httpx2.HTTPStatusError` and arbitrary hook exceptions in supplied `http_client` and `_renew_loop`) | Fixed in `e1d77e7` together with HA2 |
+| CR5 | code-review skill | handback | minor | Same as HN2 (`re.match` trailing newline on `LeaseId`) | Fixed in `e1d77e7` together with HN2 |
+| CR6 | code-review skill | handback | major | CLI `publish-batch`, `pull`, and `lease` needed the shared base64 codec without a second copy, and `decode_payload` raised `ProtocolError` where CLI needs `invalid_argument` | Fixed in `e1d77e7` (made `encode_payload` and `decode_payload` public in `__all__` from ticket 03, raising `InvalidArgumentError` on bad input so wire decoders wrap it into `ProtocolError` and CLI uses it directly; exposed in `tach.toml` in ticket 05 for `encode_payload` and ticket 08 for `decode_payload`) |
+| CR7 | code-review skill | handback | major | Supplied `http_client` silently kept `httpx2`'s 5 s read timeout, masking service `408`s | Fixed in `e1d77e7` (allowed combining `timeout` with `http_client` and required passing `ClientTimeout` per request on supplied clients too; only `trust_env` stays incompatible with `http_client`) |
+| CR8 | code-review skill | handback | major | Cancelling the caller's `task_group` stopped `_renew_loop` silently while a body inside a shielded scope kept draining work | Fixed in `e1d77e7` (set `renew_scope.shield = True` synchronously immediately after `task_group.start` returns with no checkpoint in between — noting that setting `shield=True` before `start` hangs on startup cancellation — so renewals continue through shielded drains and end only via `__aexit__`) |
+| CR9 | code-review skill | handback | major | Calling `client.release` inside the body triggered `LeaseReleaseError` on exit while `hold_lease` discarded its own `ReleaseResult`, hiding `PocketFate` | Fixed in `e1d77e7` (added read-only `HeldLease.release_result: ReleaseResult \| None` populated after successful exit release, documented that the body must not call `client.release` on a held lease and exact failure behaviour if it does, without adding any method to `HeldLease`) |
 
 ### Fail-then-pass evidence
 
-- **Fail — commit `cf7e4a3` (deliberately misspelled index target `0018-mvp-client-scpoe.md` in `docs/decisions/README.md`), `just check` exit `1`:**
+- **Fail — commit `cf7e4a3` (deliberately misspelled index target `0018-mvp-client-scpoe.md` in `docs/decisions/README.md`), `just check` exit `1` (worktree path prefix shortened to `...`):**
 
 ```text
-lychee (offline links)...Failed
-[docs/decisions/README.md]: [ERROR] .../docs/decisions/0018-mvp-client-scpoe.md (at 54:3) | File not found. Check if file exists and path is correct
-143 Total 60 Unique 126 OK 1 Error 16 Excluded
+lychee (offline links)...................................................Failed
+[ERROR] file:///.../docs/decisions/0018-mvp-client-scpoe.md (at 54:3) | File not found. Check if file exists and path is correct
 check: step 'lint' failed with exit code 1
 ```
 
-- **Pass — commit `74d881d` (fixed index target `0018-mvp-client-scope.md` in `docs/decisions/README.md`):**
+- **Pass — commit `ee1082a` (which contains `74d881d`'s fix to `docs/decisions/README.md`), `just check` exit `0`:**
 
-MANAGER TO RUN
+```text
+lychee (offline links)...................................................Passed
+258 passed in 179.44s (0:02:59)
+```
 
 ### Wire facts, risks, and local measurements
 
@@ -251,9 +274,15 @@ Because only `docs/reference/http-api.md` owns the wire, these five relied-on up
   - `httpx2.InvalidURL` inherits directly from `Exception`, not `httpx2.HTTPError`; lone surrogates raise `UnicodeEncodeError` in `urllib.parse.quote`.
   - Default `httpx2` timeout is `5.0 s` per phase; `httpx2` accepts empty, `ftp:`, schemeless, hostless, query-bearing, and userinfo-bearing base URLs.
   - Calling a closed `httpx2.AsyncClient` raises bare `RuntimeError("Cannot send a request, as the client has been closed.")`.
+  - A response hook calling `raise_for_status()` on a supplied `httpx2.AsyncClient` raises `httpx2.HTTPStatusError`, which inherits from `httpx2.HTTPError` rather than `httpx2.RequestError`.
 - **Measured locally by the manager on `anyio 4.16.0` and `trio 0.35.0` (both `asyncio` and `trio`):**
   - Startup cancellation across 7 points and two loop variants showed no live task when `task_group.start` raised `Cancelled`, and `start_soon` followed by immediate cancellation still executed `finally` on both backends.
   - Code after `CancelScope(shield=True)` continues executing when outer cancellation arrived during the shield; placing `await anyio.lowlevel.checkpoint_if_cancelled()` right after the shield delivers pending cancellation on both backends.
+  - Setting `renew_scope.shield = True` from the start hangs when startup is cancelled; setting `renew_scope.shield = True` immediately after `task_group.start` returns (with no checkpoint in between) keeps renewing through a shielded drain and cleans up at every startup cancellation point tried.
+- **Measured locally by the manager on Python `3.11.15`, `3.14.8`, `3.15.0`, and `ruff.toml`:**
+  - `base64.b64decode("YWJj=", validate=True)` returns `b"abc"` on Python `3.11.15` and raises on Python `3.14.8` and `3.15.0`.
+  - `re.match` with `^...$` accepts a valid 36-character UUID plus a trailing newline (`\n`); `re.fullmatch` rejects it.
+  - Under the repository's `ruff.toml` (`PLR0913` / `PLR0917`, limit `5`), the previous `hold_lease` (10 args), `ack`/`nack` commands (6 args), and `publish` command (8 args) failed, while `hold_lease` taking 5 args with one `LeaseHoldPolicy` object and CLI commands using root-callback options (`<= 5` args each) pass.
 
 ### Spec divergence
 
@@ -266,7 +295,6 @@ Ticket 01 may not edit `.scratch/mvp-client/README.md` or other tickets. Stale p
 - **[`.scratch/mvp-client/README.md`](../README.md):**
   - "Upstream pin" (lines 14–19) and "Review protocol" (lines 110, 178–180) still cite older pin `6778e9b` and say T51's answers have not landed.
   - "Ruled, not landed" table (line 43) still lists T51 as unlanded (it landed in PR #93 at `2df967e`).
-  - "Tickets" (line 78) says each ticket rebases onto `main`; on this ticket `main` is merged instead because a remote builder is live and force-push is not allowed.
 - **This ticket (`01-refine-and-record-the-mvp-scope.md`):**
   - Line 53 ("Wire edges", URL length) states `httpx2` raises `InvalidURL` for a *full URL* over 65,536 characters, whereas `httpx2 2.18.1` applies the limit per URL string parsed (relative path on an owned client with `base_url`, full URL on a supplied client).
   - Lines 64–65 ("Response validation") still describe `lease_id` on release as an extra field and `expires_at` on ack/nack as an unlanded T51 shape; both are now required pinned shapes at `2df967e`.
@@ -288,10 +316,12 @@ Ticket 01 may not edit `.scratch/mvp-client/README.md` or other tickets. Stale p
 
 Please review and sign off [docs/decisions/0018-mvp-client-scope.md](../../../docs/decisions/0018-mvp-client-scope.md). Key choices worth a close look:
 
-1. **Task-group ownership in `hold_lease`:** `hold_lease` borrows the caller's `task_group` so [decision 0012](../../../docs/decisions/0012-structured-concurrency.md) stands unchanged without superseding it, at the cost that any exception allowed to escape that `task_group` (`LeaseLostError`, `LeaseReleaseError`, or a body exception) arrives wrapped in an `ExceptionGroup` on both `asyncio` and `trio` (callers catch inside `task_group` or use `except*`).
-2. **Proxy default:** `trust_env` defaults to `False` (opt-in via `trust_env=True` / `--trust-env`), preventing ambient proxy environment variables from intercepting loopback Pact tests or internal calls.
-3. **Batch publish exit code with `equal_rank` rows:** CLI `publish-batch` writes `{"outcomes": [...]}` on stdout and exits **`6`** when one or more rows answer `equal_rank`, distinct from plain success (`0`) and whole-batch refusals (`20`–`31`).
-4. **Helper scope and ticket graph:** `hold_lease` yields a read-only `HeldLease` and offers no `ack` or `nack` methods, so ticket 09 remains blocked only by ticket 07 and does not need ticket 06.
-5. **Merge rather than rebase:** `main` is brought into this branch by merge, not rebase, because a remote builder is live on the branch and force-push is not allowed.
+1. **Task-group ownership, `LeaseHoldPolicy`, growing retries, and delayed shield in `hold_lease`:** `hold_lease` borrows the caller's `task_group` so [decision 0012](../../../docs/decisions/0012-structured-concurrency.md) stands unchanged (at the cost that exceptions escaping that `task_group` arrive wrapped in an `ExceptionGroup` on both `asyncio` and `trio`), groups its timing and `sleep` settings into a frozen `LeaseHoldPolicy` (default growing delays `(1.0, 2.0, 4.0, 8.0, 16.0)` s with a 10 s per-attempt deadline -> 91 s worst-case cycle bound / 121 s total against the 300 s default TTL), and sets `renew_scope.shield = True` immediately after `task_group.start` returns so shielded body drains keep renewing without hanging on startup cancellation.
+2. **Helper scope and `HeldLease.release_result`:** `hold_lease` yields a read-only `HeldLease` exposing `release_result: ReleaseResult | None` after successful exit release, and offers no `ack`, `nack`, or `release` methods, so ticket 09 remains blocked only by ticket 07 and does not need ticket 06.
+3. **CLI root-callback options and single payload option:** Shared CLI options (`--base-url`, `--timeout`, `--trust-env`) sit on the root `@app.callback()` (`pachinko-client [OPTIONS] COMMAND [ARGS...]`) passed via `typer.Context.obj` without importing `click`, and `publish` takes its payload through one option (`--payload-file PATH`, default `-` for binary stdin, with no inline text flag) so every command has at most 5 parameters under `ruff.toml` (`PLR0913` / `PLR0917`) with zero suppressions.
+4. **Proxy default and per-request timeout on supplied `http_client`:** `trust_env` defaults to `False`, and `PachinkoClient` applies its `ClientTimeout` (35 s read default) and `follow_redirects=False` on every request for caller-supplied `http_client` instances too.
+5. **Shared public payload base64 codec:** `encode_payload` and `decode_payload` (version-independent canonical base64 check raising `InvalidArgumentError`) are exported in `__all__` (and added to `tach.toml` `expose` in tickets 05 and 08) so the CLI and library share one copy without duplication.
+6. **Pull recover-first rule and batch exit code:** CLI `publish-batch` writes `{"outcomes": [...]}` on stdout and exits **`6`** when any row answers `equal_rank`; on `pull`, both `PullTimeoutError` (`408`, exit `31`) and `TransportError`/`TransportTimeoutError` (exits `10`/`11`) require recovering via `get_lease` before pulling again.
+7. **Branch sync:** `main` has not moved since this branch was cut (`39c30b7`), so nothing was merged or rebased (if `main` had moved, merge rather than rebase would have been used because a remote builder is live and force-push is not allowed).
 
 Execution note: the manager accepted the Antigravity trust prompt at first launch; the builder model was `gemini-4-neon-xhigh`.
