@@ -10,11 +10,11 @@
 -- `HelpContent`, `UnknownCommandErrorContent`, `ColourOptOut`) describe
 -- existing behaviour. `LibrarySurface`'s `PayloadCodec` and MVP public-surface
 -- guarantees, `CliSurface`'s route-help and `anyio.run` guarantees,
--- `ClientLifecycleSurface`, `WireRefusalMappingSurface`, and
--- `CliRuntimeSurface` are specified ahead of implementation (ticket 03
--- implements the client lifecycle, shared codecs, refusal/error mapping, and
--- CLI runner; tickets 04-09 add the remaining route and helper slices).
--- Ticket 10 removes this note.
+-- `ClientLifecycleSurface`, `InternalWireCodecSurface`,
+-- `WireRefusalMappingSurface`, and `CliRuntimeSurface` are specified ahead of
+-- implementation (ticket 03 implements the client lifecycle, shared codecs,
+-- refusal/error mapping, and CLI runner; tickets 04-09 add the remaining route
+-- and helper slices). Ticket 10 removes this note.
 
 use "./wire.allium" as wire
 
@@ -108,8 +108,12 @@ entity PachinkoClient {
         terminal: closed
     }
 
+    -- `is_valid_base_url` and `normalize_base_url` are black box functions
+    -- defined in `BaseUrlValidationAndNormalization`.
     invariant CanonicalBaseUrl {
-        base_url != "" and base_url = normalize_base_url(base_url)
+        base_url != ""
+            and is_valid_base_url(base_url) -- black box
+            and base_url = normalize_base_url(base_url) -- black box
     }
 
     invariant NoTrustEnvWithSuppliedHttpClient {
@@ -281,6 +285,12 @@ actor Operator {
     identified_by: true
 }
 
+-- Internal library actor (route codecs, input validators, `PublishRecord`
+-- construction, and `hold_lease` entry); not a public actor.
+actor InternalLibrary {
+    identified_by: true
+}
+
 ------------------------------------------------------------
 -- Surfaces
 ------------------------------------------------------------
@@ -340,11 +350,11 @@ surface ClientLifecycleSurface {
         -- ASCII control characters, uses scheme `http` or `https`, has a
         -- non-empty host (and port in `1..65535` if given), and omits
         -- userinfo, query string, and fragment; any other input raises
-        -- `InvalidArgumentError`. `normalize_base_url(raw_base_url)` is
-        -- idempotent: it normalizes the scheme to lower-case (`http` or
-        -- `https`) and preserves any path prefix with all trailing `/`
-        -- characters stripped so `client.base_url` is canonical without a
-        -- trailing slash.
+        -- `InvalidArgumentError`. `normalize_base_url(raw_base_url)` preserves
+        -- `is_valid_base_url` and is idempotent: it normalizes the scheme to
+        -- lower-case (`http` or `https`) and preserves any path prefix with all
+        -- trailing `/` characters stripped so `client.base_url` is canonical
+        -- without a trailing slash.
 
     @guarantee ClientTimeoutValidation
         -- `ClientTimeout` validates on construction, raising
@@ -392,15 +402,23 @@ surface ClientLifecycleSurface {
         -- `--max-pull-batch`) are never hard-coded as client invariants.
 }
 
--- Shared internal wire-codec, refusal, protocol, transport, invalid-URL, and
--- foreign-exception mapping surface (defined once here and shared by every
--- route family; not a caller-facing public surface).
-surface WireRefusalMappingSurface {
-    facing service: wire/Service
-    context client: PachinkoClient
+-- Internal shared wire-codec boundary: internal to `pachinko_client`, not
+-- exported in `pachinko_client.__all__` and not imported by the CLI. Reused
+-- across library route and helper slices (tickets 03-09), including before any
+-- HTTP request is sent (such as `PublishRecord` construction and `hold_lease`
+-- entry validation).
+surface InternalWireCodecSurface {
+    facing library: InternalLibrary
 
     contracts:
         fulfils wire/WireCodecs
+}
+
+-- Shared wire refusal, protocol, transport, invalid-URL, and foreign-exception
+-- mapping surface (defined once here and shared by every route family).
+surface WireRefusalMappingSurface {
+    facing service: wire/Service
+    context client: PachinkoClient
 
     provides:
         DecodeBadRequestRefusal(service, client, message)
@@ -606,9 +624,9 @@ rule InvokeUnknownCommand {
 
 rule ConstructClientWithDefaults {
     when: ConstructClientWithDefaults(caller, raw_base_url)
-    requires: is_valid_base_url(raw_base_url)
+    requires: is_valid_base_url(raw_base_url) -- black box
     ensures: PachinkoClient.created(
-        base_url: normalize_base_url(raw_base_url),
+        base_url: normalize_base_url(raw_base_url), -- black box
         timeout: default_timeout,
         trust_env: false,
         owns_http_client: true,
@@ -619,14 +637,14 @@ rule ConstructClientWithDefaults {
 
 rule ConstructOwnedClient {
     when: ConstructClient(caller, raw_base_url, timeout, trust_env?, owns_http_client, supplied_client_closed)
-    requires: is_valid_base_url(raw_base_url)
+    requires: is_valid_base_url(raw_base_url) -- black box
     requires: owns_http_client and not supplied_client_closed
     requires: (timeout.connect = null or timeout.connect > 0)
         and (timeout.read = null or timeout.read > 0)
         and (timeout.write = null or timeout.write > 0)
         and (timeout.pool = null or timeout.pool > 0)
     ensures: PachinkoClient.created(
-        base_url: normalize_base_url(raw_base_url),
+        base_url: normalize_base_url(raw_base_url), -- black box
         timeout: timeout,
         trust_env: trust_env ?? false,
         owns_http_client: true,
@@ -637,14 +655,14 @@ rule ConstructOwnedClient {
 
 rule ConstructSuppliedClient {
     when: ConstructClient(caller, raw_base_url, timeout, trust_env?, owns_http_client, supplied_client_closed)
-    requires: is_valid_base_url(raw_base_url)
+    requires: is_valid_base_url(raw_base_url) -- black box
     requires: not owns_http_client and trust_env = null
     requires: (timeout.connect = null or timeout.connect > 0)
         and (timeout.read = null or timeout.read > 0)
         and (timeout.write = null or timeout.write > 0)
         and (timeout.pool = null or timeout.pool > 0)
     ensures: PachinkoClient.created(
-        base_url: normalize_base_url(raw_base_url),
+        base_url: normalize_base_url(raw_base_url), -- black box
         timeout: timeout,
         trust_env: null,
         owns_http_client: false,

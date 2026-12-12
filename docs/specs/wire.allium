@@ -78,9 +78,9 @@ contract PayloadCodec {
 }
 
 -- Internal shared wire codecs owned by ticket 03 and reused across library
--- route slices (tickets 04-08) without duplication. These codecs are internal
--- to the library (not exported in `pachinko_client.__all__` and not imported
--- by the CLI; only `PayloadCodec` is public).
+-- route and helper slices (tickets 04-09) without duplication. These codecs
+-- are internal to the library (not exported in `pachinko_client.__all__` and
+-- not imported by the CLI; only `PayloadCodec` is public).
 contract WireCodecs {
     encode_path_segment: (segment: String) -> String
     validate_identifier: (identifier: String, field: String, allow_empty: Boolean) -> String

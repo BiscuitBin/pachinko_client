@@ -477,7 +477,7 @@ rule DeliverBackgroundRenewRetryableFailure {
         (failure_cause.cause_kind = from_pachinko_error
             and failure_cause.pachinko_error.kind in {TransportError, TransportTimeoutError})
         or (failure_cause.cause_kind = from_refusal_error
-            and failure_cause.refusal_error.kind = RequestTimeoutError)
+            and failure_cause.refusal_error.kind in {RequestTimeoutError, PullTimeoutError})
     ensures: held.renew_retries_used = held.renew_retries_used + 1
 }
 
@@ -489,7 +489,7 @@ rule DeliverBackgroundRenewExhausted {
         (failure_cause.cause_kind = from_pachinko_error
             and failure_cause.pachinko_error.kind in {TransportError, TransportTimeoutError})
         or (failure_cause.cause_kind = from_refusal_error
-            and failure_cause.refusal_error.kind = RequestTimeoutError)
+            and failure_cause.refusal_error.kind in {RequestTimeoutError, PullTimeoutError})
     ensures:
         let lost_error = LeaseLostError.created(
             lease_id: held.lease_id,
@@ -587,8 +587,6 @@ rule DeliverExitReleaseFailure {
     requires: held.hold_state = releasing
     requires: not held.skip_exit_release
     requires: held.release_result = null and held.release_error = null
-    requires: failure_cause.cause_kind != from_refusal_error
-        or failure_cause.refusal_error.kind != PullTimeoutError
     ensures:
         let release_err = LeaseReleaseError.created(
             lease_id: held.lease_id,
