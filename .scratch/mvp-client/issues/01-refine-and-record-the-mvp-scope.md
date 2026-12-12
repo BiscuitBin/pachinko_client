@@ -35,10 +35,10 @@ The wire facts are in `.scratch/mvp-client/README.md` and in upstream `docs/refe
 
 Each item below needs a decision and a reason. Where it gives an example, the example is a prompt, not the answer.
 
-- [ ] **Error model.** Decide how a refusal reaches the caller: typed exceptions per refusal code, returned outcome values, or a split.
+- [x] **Error model.** Decide how a refusal reaches the caller: typed exceptions per refusal code, returned outcome values, or a split.
   - The split must say where `equal_rank` goes, because it is a 409 refusal on `PUT` but a per-row outcome on batch publish.
   - Pull's `no_pocket` and the lease read's 204 are data, not refusals (`http-api.md`, "Routes"); say what type each becomes.
-- [ ] **Wire edges.** Decide how each of these is handled:
+- [x] **Wire edges.** Decide how each of these is handled:
   - an unknown refusal code, a known code at a status the "Errors" table does not give it, an unknown outcome or pocket value, a body that is not the expected JSON, and an unexpected status. Say whether the client fails closed with a typed error.
   - 408 `request_timeout` and 503 `not_ready`. The MVP does not retry automatically. The record says, per route, what a retry after a 408 does and whether it is safe. It links `http-api.md` "Request timeout" and "Shutdown".
     - Upstream promises safe retry only for publish.
@@ -57,7 +57,7 @@ Each item below needs a decision and a reason. Where it gives an example, the ex
   - the lease id: decide whether the client treats it as an opaque string or checks its shape. At the pin its shape is known: a 36-character hyphenated lower-case UUIDv7 (`8-4-4-4-12`). Any other shape answers 400 `bad_request`, checked before anything else. An id of that shape that is not a valid UUIDv7, such as a lower-case hyphenated UUIDv4, passes the service's shape check and answers 409 `lease_not_active`. If the client checks the shape, say whether it checks the version too. A client that refuses a non-v7 UUID turns the service's 409 into a client-side error.
   - pull `limit`: whether the client refuses a negative limit. `limit: 0` must stay sendable: it is one of the two lost-batch recovery paths below, and it is what a pull under a lease uses to extend the lease without taking records.
   - the shared wire codecs that ticket 03 builds for every later slice: the path-segment encoder, payload base64, the rank range, and the lease-id type.
-- [ ] **Response validation and result types.** For each route, give the result type's fields, and decide how each of these is handled. Later tickets test them against this record.
+- [x] **Response validation and result types.** For each route, give the result type's fields, and decide how each of these is handled. Later tickets test them against this record.
   - `healthz`: a 200 whose body is not `ok`. `readyz`: whether 503 `not_ready` is a result value or the shared `not_ready` error, and a 204 that carries a body;
   - an unknown `outcome` value on publish or pull, an unknown `mark` on the lease read, and an unknown `pocket` value on release;
   - a 204 that carries a body, and a 200 with an empty body, on the lease read;
@@ -65,14 +65,14 @@ Each item below needs a decision and a reason. Where it gives an example, the ex
   - ack and nack answering `expires_at` in place of `outcome`, the T51 shape;
   - batch publish: an empty row list, and a response whose outcome count differs from the row count;
   - refusal messages: whether the client ever parses `message`, for example the row a batch refusal names, or only passes it through. At the pin a batch refusal names its row two ways: `records[n]`, counted from 0, for a deserialization error, and `row N`, counted from 1, for the base64 and size checks.
-- [ ] **Client lifecycle.** Decide the async context manager that owns one `httpx2.AsyncClient`, and record:
+- [x] **Client lifecycle.** Decide the async context manager that owns one `httpx2.AsyncClient`, and record:
   - the base URL, and how it is validated and normalized (scheme, trailing slash, any path prefix);
   - the default timeouts and how to override them;
   - `trust_env` and proxy behaviour. The Pact proxy test in `tests/test_pact.py` must keep passing through the real client, so the client must not route loopback requests through an environment proxy;
   - whether a caller can pass in its own `httpx2.AsyncClient`;
   - what using the client after it is closed does.
-- [ ] **Public API names.** List each public name: the client class, one method per route, the input types (such as a batch publish row), the result types, the error types, and the held-lease helper with whatever it yields. Use the terminology page, and do not use the words it says to avoid.
-- [ ] **CLI conventions.** Decide each of these:
+- [x] **Public API names.** List each public name: the client class, one method per route, the input types (such as a batch publish row), the result types, the error types, and the held-lease helper with whatever it yields. Use the terminology page, and do not use the words it says to avoid.
+- [x] **CLI conventions.** Decide each of these:
   - **Base URL:** from an option, an environment variable, or both, and which wins. Say what happens when it is missing.
   - **Payload input:** `-` for stdin is required and must be binary-safe. Decide whether an argument or a file path is also accepted.
   - **Output:** JSON on stdout for every route command, and how a payload is printed. The existing `--version`, `version` and `--help` output does not change.
@@ -81,7 +81,7 @@ Each item below needs a decision and a reason. Where it gives an example, the ex
   - **Shared options:** which options every route command shares, such as the base URL, and whether there is an output-format option.
   - **Batch publish rows:** the input format. The route takes one JSON request, so one command sends one request. Say whether rows are read incrementally or all at once, and whether a row cap is checked on the client.
   - **Commands:** the name of each command. This includes how readiness is reached: a `health` command with a flag, or a separate command.
-- [ ] **Held-lease helper.** Decide each of these:
+- [x] **Held-lease helper.** Decide each of these:
   - **Task group:** decision 0012 requires every task to live in a task group the caller owns. Decide whether the helper takes the caller's task group or opens its own inside the `async with`. Explain why the choice satisfies 0012. If it does not, this record supersedes 0012 as `docs/decisions/README.md` says, and the same change updates the structured-concurrency line in `AGENTS.md`. Either way, every task the helper starts must have finished when the `async with` exits, and the helper never cancels a task it did not start. Cancelling the body through a cancel scope around it is allowed, because the body is what the helper wraps.
   - **Renew cadence:** the client sees only `expires_at` on the server's clock and does not know the lease TTL or the clock offset. Decide how the interval is chosen and how it is injected (an interval or a clock), so that tests can drive it.
   - **Failed renew:** what happens when a renew fails, distinguishing a refusal (`lease_not_active`, `lease_not_yours`) from a transport error or a 408. The plan proposes that a refusal cancels the body with a typed error; adopt it or give the reason for another choice. Decide:
@@ -97,9 +97,9 @@ Each item below needs a decision and a reason. Where it gives an example, the ex
 
     Weigh the two, and say which one the client uses or documents.
   - **Pulls and acks:** whether the helper pulls, or only holds a lease that the caller's pull created. Also decide what the `async with` yields, and whether it offers ack and nack on what it yields. Ticket 09 is blocked only by ticket 07. If the helper offers ack or nack, say in the hand-back that ticket 09 also needs ticket 06, so the maintainer can add that edge before ticket 09 starts.
-- [ ] **Drift policy.** Decide how the client absorbs the changes in the README's "Ruled, not landed" table: T51's answers, T46's `nothing_claimed` and T60's route, key rules, `InvalidRecordName` and `pocket_key` on ack and nack. At minimum, the client builds against one pinned SHA, a re-pin happens only through a ticket, and that ticket updates the record, the spec and the Pact interactions together.
+- [x] **Drift policy.** Decide how the client absorbs the changes in the README's "Ruled, not landed" table: T51's answers, T46's `nothing_claimed` and T60's route, key rules, `InvalidRecordName` and `pocket_key` on ack and nack. At minimum, the client builds against one pinned SHA, a re-pin happens only through a ticket, and that ticket updates the record, the spec and the Pact interactions together.
   - Decide whether the ack and nack methods take a pocket key in their signature now, ahead of the wire, or only when T60 lands. Either way, the MVP does not send `pocket_key` until the wire takes it (T54), and T60 has not settled whether it will be required.
-- [ ] **Out of scope.** The record lists, with a reason for each:
+- [x] **Out of scope.** The record lists, with a reason for each:
   - authentication and TLS settings beyond what `httpx2` does by default;
   - a sync API;
   - automatic retry, apart from any renew retry inside the helper that the decision above allows;
