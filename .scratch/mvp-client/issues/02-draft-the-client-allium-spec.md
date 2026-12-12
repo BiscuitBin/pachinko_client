@@ -274,16 +274,16 @@ Neon's first design-review run wrote nothing because headless mode denied a comm
 | R2N2 | Neon | handback (round 2) | `CanonicalBaseUrl` did not also require `is_valid_base_url(base_url)`, and questioned free-standing black-box functions `is_valid_base_url` / `normalize_base_url` (K3) | Partially fixed in `155ca0d` (added `is_valid_base_url(base_url)` to `CanonicalBaseUrl`, added `-- black box` comments at every call site, noted `normalize_base_url` preserves validity in `BaseUrlValidationAndNormalization`, and recorded in decision 0019 that `alliumpy` does not check black-box function names or argument counts); black-box function form rebutted (free-standing black-box functions are a documented Allium form whose semantics are stated in `BaseUrlValidationAndNormalization`, and Astra agreed) |
 | R2N3 | Neon | handback (round 2) | `WireCodecs` comment in `wire.allium` named only tickets 04–08, omitting ticket 09 (K5) | Fixed in `155ca0d` (updated `WireCodecs` comment in `docs/specs/wire.allium` to tickets 04–09) |
 | R2N4 | Neon | handback (round 2) | Decision 0019 conflated HTTP wire concepts from `http-api.md` with local Python modelling types (`ForeignException`, `ExceptionCause`) from decision 0018 in `wire.allium` (K4) | Fixed in `155ca0d` together with R2A3 |
-| R2N5 | Neon | handback (round 2) | Re-run full `just check` and fail-then-pass evidence against the post-fix commit (K6) | MANAGER TO RUN |
+| R2N5 | Neon | handback (round 2) | Re-run full `just check` and fail-then-pass evidence against the post-fix commit (K6) | Fixed by the manager: fail-then-pass and `just check` re-run on `20563af`, as recorded below |
 
 ### Fail-then-pass evidence
 
-Run by the ticket 02 manager on `72d7b03` against a copy of `docs/specs/` in `ai_tmp/ftp` using `just spec-gate ai_tmp/ftp`:
+Run by the ticket 02 manager on `20563af` (the final spec files) against a copy of `docs/specs/` in `ai_tmp/ftp` using `just spec-gate ai_tmp/ftp`:
 
 - **Fail (with `entity UnreferencedExample { name: String }` appended to `ai_tmp/ftp/settle.allium`, exit `1`):**
 
 ```text
-ai_tmp/ftp/settle.allium:333:8: warning: Entity 'UnreferencedExample' is declared but not referenced elsewhere in this specification. [allium.entity.unused]
+ai_tmp/ftp/settle.allium:336:8: warning: Entity 'UnreferencedExample' is declared but not referenced elsewhere in this specification. [allium.entity.unused]
 alliumpy gate: 8 files, 0 errors, 1 warnings, 5 info, 0 findings, 0 unreadable: failed
 ```
 
@@ -296,10 +296,10 @@ alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: 
 ### Gate verification
 
 - **Manager full gate on `72d7b03`** (the commit the `handback` review read): `just check` exited `0`, 258 tests passed, worktree unchanged.
-- **Manager full gate on `6e06206`** (every review fix applied): `just check` exited `0`, 258 tests passed, worktree unchanged, `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`. The commit after it changes only this ticket file.
+- **Manager full gate on `20563af`** (every review fix applied): `just check` exited `0`, 258 tests passed, worktree unchanged, `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`. The commit after it changes only this ticket file, and the manager re-ran `just check` on that commit before pushing it.
 - **Builder sandbox checks on `ece85dc`:** `UV_OFFLINE=1 uv run --frozen python scripts/spec_gate.py` passed (`alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`); `scripts/check_boundaries.py`, `scripts/check_lockfile.py`, `scripts/check_toml.py`, `scripts/check_py_lint.py`, `scripts/check_py_typecheck.py`, and `uv run --frozen pytest` (`239 passed` across the suite, including all `9` non-`just`/`prek` tests in `tests/test_specs.py` plus simulated `Placeholder`/`allium.entity.unused` fail-then-pass on `ece85dc`; only tests invoking `just` or `lychee`, which are absent from the builder sandbox, cannot run locally) all passed.
 
-The spec gate checks names, not fields or enum literals (see the import proof). The manager checked those by reading the spec against decision 0018, as did both reviewers. The fixes in `ece85dc` came after the last external review; only the manager's read and the gate cover them.
+The spec gate checks names, not fields or enum literals (see the import proof). The manager checked those by reading the spec against decision 0018, as did both reviewers. The fixes in `ece85dc` got their own review, round 2 above. The small fixes from that round, in `155ca0d`, were read by the manager only.
 
 ### Spec divergence
 
