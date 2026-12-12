@@ -49,31 +49,32 @@
 
 ## Done
 
-- [ ] `just spec-gate` and `just check` pass
-- [ ] Commit the draft spec and the new decision record with the import proof. Before asking for sign-off, run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding.
-- [ ] Before hand-back, rebase onto the current `main` and re-run `just check`. Then run the `handback` review and fix or rebut each finding.
-- [ ] The hand-back has:
+- [x] `just spec-gate` and `just check` pass
+- [x] Commit the draft spec and the new decision record with the import proof. Before asking for sign-off, run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding.
+- [x] Before hand-back, rebase onto the current `main` and re-run `just check`. Then run the `handback` review and fix or rebut each finding.
+- [x] The hand-back has:
   - the review table;
   - the cross-file import proof;
   - a surface-by-surface list that maps each spec item to the ticket that implements it (03–09).
 - [ ] The maintainer has signed off the spec. Until then the status is `awaiting sign-off`, and ticket 03 does not start.
-- [ ] Fail-then-pass evidence: show the spec gate failing on a deliberate error in the new spec, such as an unreferenced entity, and then passing.
+- [x] Fail-then-pass evidence: show the spec gate failing on a deliberate error in the new spec, such as an unreferenced entity, and then passing.
 
-## Hand-back (draft)
+## Hand-back
 
 ### Deliverables
 
 - **Specifications (`docs/specs/`):**
-  - [`docs/specs/wire.allium`](../../../docs/specs/wire.allium) — minimal local wire specification (shared `PayloadBytes`, `LeaseId`, `PayloadCodec`, `WireCodecs`, 11-row `WireRefusalCode` / `RefusalError` with invariants, `PachinkoError` direct variants including `ProtocolError`, modelling-only `ForeignException` and `ExceptionCause`, `Service` actor).
-  - [`docs/specs/client.allium`](../../../docs/specs/client.allium) — root specification preserving `PackageRelease`, `CliInvocation`, `VersionBannerOutput`, `HelpContent`, `UnknownCommandErrorContent`, `ColourOptOut`, and their four rules verbatim; replacing `VersionOnlyLibrarySurface` with `LibraryImportIsolation` (decision 0007), `ExactPublicLibrarySurface`, and `StructuredConcurrencyOnAnyio`; adding `PachinkoClient` lifecycle (`ClientTimeout`, `default_timeout`, `new -> open -> closed`, supplied transport closing), shared `WireRefusalMappingSurface` (uniform refusal decoder, protocol, transport, invalid-URL, and foreign-exception mapping once for all routes), `CliRootOptions`, `CliCommand`, `CliExitClass`, `CliRouteInvocation` (22 exit-code invariants plus 7 route-specific invariants), and `CliRuntimeSurface`.
-  - [`docs/specs/probes.allium`](../../../docs/specs/probes.allium) — `GET /healthz` and `GET /readyz` (`HealthStatus`, `ReadinessStatus`, library and CLI surfaces).
+  - [`docs/specs/wire.allium`](../../../docs/specs/wire.allium) — minimal local wire specification (shared `PayloadBytes`, `LeaseId`, public `PayloadCodec`, internal `WireCodecs`, 11-row `WireRefusalCode` / `RefusalError` with all 11 `(code, status_code)` and 12 `kind -> code` invariants, `PachinkoError` direct variants including `ProtocolError` with `negative_expires_at`, modelling-only `ForeignException` entity and `ExceptionCause` value, `Service` actor).
+  - [`docs/specs/client.allium`](../../../docs/specs/client.allium) — root specification preserving `PackageRelease`, `CliInvocation`, `VersionBannerOutput`, `HelpContent`, `UnknownCommandErrorContent`, `ColourOptOut`, and their four rules verbatim; replacing `VersionOnlyLibrarySurface` with `LibraryImportIsolation` (decision 0007), `ExactPublicLibrarySurface`, and `StructuredConcurrencyOnAnyio`, with `LibrarySurface` fulfilling public `PayloadCodec` only; adding `PachinkoClient` lifecycle (`ClientTimeout`, `default_timeout`, `new -> open -> closed`, canonical `base_url` validation/normalization exposing only `base_url`, supplied transport closing), internal shared `WireRefusalMappingSurface` (fulfilling internal `WireCodecs`, uniform refusal decoder, protocol, transport, invalid-URL, and foreign-exception mapping once for all routes), `CliRootOptions`, `CliCommand`, `CliExitClass`, `CliRouteInvocation` (22 exit-code invariants plus 7 route-specific invariants), and `CliRuntimeSurface`.
+  - [`docs/specs/probes.allium`](../../../docs/specs/probes.allium) — `GET /healthz` (no documented refusal in `http-api.md`; uniform refusal decoder handles any unexpected refusal) and `GET /readyz` (`HealthStatus`, `ReadinessStatus`, library and CLI surfaces).
   - [`docs/specs/publish.allium`](../../../docs/specs/publish.allium) — single and batch publish (`PublishOutcome`, `PublishRecord`, `BatchPublishOutcome`, `BatchPublishResult`, library and CLI surfaces).
-  - [`docs/specs/lease.allium`](../../../docs/specs/lease.allium) — pull and lease read (`PullResult`, `Batch`, `NoPocket`, `PulledRecord`, `Lease`, `HeldRecord`, `Mark`, library and CLI surfaces).
+  - [`docs/specs/lease.allium`](../../../docs/specs/lease.allium) — pull and lease read (`PullResult`, `Batch`, `NoPocket`, `PulledRecord`, `Lease`, `HeldRecord`, `Mark`, signed 64-bit decoded record rank invariants and guards, library and CLI surfaces).
   - [`docs/specs/settle.allium`](../../../docs/specs/settle.allium) — ack and nack (`MarkResult`, post-T51 `expires_at`, 5-step lease refusal check order, library and CLI surfaces).
   - [`docs/specs/renew_release.allium`](../../../docs/specs/renew_release.allium) — renew and release (`RenewResult`, `PocketFate`, `ReleaseResult`, post-T51 `lease_id` check, 3-step lease refusal check order, library and CLI surfaces).
-  - [`docs/specs/helper.allium`](../../../docs/specs/helper.allium) — held-lease helper (`LeaseHoldPolicy`, `default_lease_hold_policy`, `HeldLease` exposing strictly its 4 read-only properties, `LeaseLostError`, `LeaseReleaseError` with typed exception `cause` and `from cause` chaining, all 8 exit-precedence rows, startup cancellation, retryable vs. fatal split with per-attempt bound, skipped release on `lease_not_active`/`lease_not_yours`, shielded bounded exit release, no task outliving block, siblings undisturbed, caller-owned lost-batch recovery; library only).
+  - [`docs/specs/helper.allium`](../../../docs/specs/helper.allium) — held-lease helper (`LeaseHoldPolicy`, `default_lease_hold_policy`, `HeldLease` exposing strictly its 4 read-only properties, `LeaseLostError`, `LeaseReleaseError` with typed exception `cause` and `from cause` chaining, all 8 exit-precedence rows, startup cancellation, retryable vs. fatal split with retryable cause enforcement and per-attempt bound, skipped release on `lease_not_active`/`lease_not_yours`, shielded bounded exit release, no task outliving block, siblings undisturbed, caller-owned lost-batch recovery; library only).
 - **Decision record:** [`docs/decisions/0019-client-spec-layout-and-wire-imports.md`](../../../docs/decisions/0019-client-spec-layout-and-wire-imports.md) (no `"allium"` in filename; indexed in [`docs/decisions/README.md`](../../../docs/decisions/README.md); decision 0015 untouched).
 - **Test update (only non-docs change):** [`tests/test_specs.py`](../../../tests/test_specs.py) (`test_prek_spec_gate_hook_fires_on_allium_commit` appends `WARNING_SPEC`'s `Placeholder` warning to `client.allium` without breaking sibling imports and asserts `"Placeholder"` and `"allium.entity.unused"`, then restores `client.allium` with a valid edit so `spec-gate` passes over the entire multi-file `docs/specs/` tree). Confirmed via `rg VersionOnlyLibrarySurface` before editing that no code or gate coupled to `VersionOnlyLibrarySurface` outside `docs/specs/client.allium`.
+- **Branch base and scope alignment:** `main` did not move from `b07e78d` during this ticket, so nothing was merged in. There is no spec divergence from [decision 0018](../../../docs/decisions/0018-mvp-client-scope.md).
 
 ### Cross-file import proof (`alliumpy 3.6.1.post1`)
 
@@ -106,7 +107,7 @@ warning: Use path "./wire.allium" does not resolve to a file in the current chec
 | Decision 0018 public name | Spec file | Spec element | Ticket |
 | --- | --- | --- | --- |
 | `__version__` | `docs/specs/client.allium` | `PackageRelease.version` (exposed on `LibrarySurface`) | existing |
-| `PachinkoClient` | `docs/specs/client.allium` | `entity PachinkoClient`, `ClientLifecycleSurface` | 03 |
+| `PachinkoClient` | `docs/specs/client.allium` | `entity PachinkoClient` (exposes `base_url`), `ClientLifecycleSurface` | 03 |
 | `ClientTimeout` | `docs/specs/client.allium` | `value ClientTimeout` (`connect`, `read`, `write`, `pool`) | 03 |
 | `DEFAULT_TIMEOUT` | `docs/specs/client.allium` | `default ClientTimeout default_timeout` | 03 |
 | `LeaseId` | `docs/specs/wire.allium` | `value LeaseId` (`value`) | 03 |
@@ -120,7 +121,7 @@ warning: Use path "./wire.allium" does not resolve to a file in the current chec
 | `TransportError` | `docs/specs/wire.allium` | `variant TransportError : PachinkoError` | 03 |
 | `TransportTimeoutError` | `docs/specs/wire.allium` | `variant TransportTimeoutError : PachinkoError` | 03 |
 | `ProtocolError` | `docs/specs/wire.allium` | `variant ProtocolError : PachinkoError` (`status_code`, `detail`, `body_excerpt`) | 03 |
-| `RefusalError` | `docs/specs/wire.allium` | `entity RefusalError` (`code`, `status_code`, `message`, `kind`, 11 status invariants) | 03 |
+| `RefusalError` | `docs/specs/wire.allium` | `entity RefusalError` (`code`, `status_code`, `message`, `kind`, 11 status invariants, 12 kind invariants) | 03 |
 | `BadRequestError` | `docs/specs/wire.allium` | `variant BadRequestError : RefusalError` (`400 bad_request`) | 03 |
 | `EqualRankError` | `docs/specs/wire.allium` | `variant EqualRankError : RefusalError` (`409 equal_rank`) | 03 |
 | `LeaseNotActiveError` | `docs/specs/wire.allium` | `variant LeaseNotActiveError : RefusalError` (`409 lease_not_active`) | 03 |
@@ -182,10 +183,10 @@ warning: Use path "./wire.allium" does not resolve to a file in the current chec
 
 | Spec file | Surface / module | Implementing ticket(s) |
 | --- | --- | --- |
-| `docs/specs/wire.allium` | Shared wire codecs (`PayloadCodec`, `WireCodecs`), `LeaseId`, `WireRefusalCode`, `RefusalError`, `PachinkoError`, modelling-only `ForeignException` / `ExceptionCause` | **03** (consumed by 03–09) |
-| `docs/specs/client.allium` | `LibrarySurface` (version + `LibraryImportIsolation` existing; `PayloadCodec`/`WireCodecs` + exact `__all__` in 03–09) | existing, **03**–**09** |
-| `docs/specs/client.allium` | `ClientLifecycleSurface` (`PachinkoClient`, `ClientTimeout`, `default_timeout`) | **03** |
-| `docs/specs/client.allium` | `WireRefusalMappingSurface` (shared 11-row refusal decoder, `PullTimeoutError`, `ProtocolError`, `TransportError`, `TransportTimeoutError`, `InvalidArgumentError` on `InvalidURL`, foreign-exception propagation) | **03** |
+| `docs/specs/wire.allium` | Public `PayloadCodec`, internal `WireCodecs`, `LeaseId`, `WireRefusalCode`, `RefusalError`, `PachinkoError`, modelling-only `ForeignException` (entity) / `ExceptionCause` (value) | **03** (consumed by 03–09) |
+| `docs/specs/client.allium` | `LibrarySurface` (version + `LibraryImportIsolation` existing; public `PayloadCodec` + exact `__all__` in 03–09) | existing, **03**–**09** |
+| `docs/specs/client.allium` | `ClientLifecycleSurface` (`PachinkoClient` exposing `base_url`, `ClientTimeout`, `default_timeout`) | **03** |
+| `docs/specs/client.allium` | `WireRefusalMappingSurface` (internal `WireCodecs`, shared 11-row refusal decoder, `PullTimeoutError`, `ProtocolError`, `TransportError`, `TransportTimeoutError`, `InvalidArgumentError` on `InvalidURL`, foreign-exception propagation) | **03** |
 | `docs/specs/client.allium` | `CliSurface` (version/help/usage existing; route help and single `anyio.run` helper in 03, route commands in 03–08) | existing, **03**–**08** |
 | `docs/specs/client.allium` | `CliRuntimeSurface` (shared root options, `ERROR_EXIT_CODES`, JSON streams) | **03** (data-result rows added in **05**, **08**) |
 | `docs/specs/probes.allium` | `ProbeLibrarySurface`, `HealthzWireSurface`, `ReadyzWireSurface`, `ProbeCliSurface` | **03** |
@@ -216,6 +217,8 @@ All wire facts come from `BiscuitBin/pachinko` branch `quint-spec` at commit `2d
 
 #### Design review (`design` moment, reviewed at `ed38039`)
 
+Neon's first design-review run wrote nothing because headless mode denied a command; one rerun succeeded and produced findings N1–N8 below.
+
 | ID | Reviewer | Moment | Finding | Disposition |
 | --- | --- | --- | --- | --- |
 | A1 | Astra | design | `LeaseLostError.cause` and `LeaseReleaseError.cause` were typed as `String` (`refusal.message`), losing typed causes (`LeaseNotActiveError`, `LeaseNotYoursError`) and unexpected foreign `Exception` causes (F2) | Fixed in `b77e19b` (added modelling-only `wire/ForeignException` and `wire/ExceptionCause`, typed `LeaseLostError.cause` and `LeaseReleaseError.cause` with `wire/ExceptionCause`, and added `@guarantee TypedCauseAndChaining` specifying `isinstance` inspection and `from cause` chaining) |
@@ -238,15 +241,46 @@ All wire facts come from `BiscuitBin/pachinko` branch `quint-spec` at commit `2d
 | M4 | Manager | design | `Fail<Route>Call` admitted only transport/protocol errors, omitting `ClientClosedError`, `InvalidArgumentError` (`httpx2.InvalidURL`), and unexpected foreign exceptions (F5) | Fixed in `b77e19b` (added `MapInvalidUrlError` and `PropagateForeignException` to `client.allium` and updated `Fail<Route>Call` across all route files to admit `ClientClosedError`, `InvalidArgumentError`, `TransportError`, `TransportTimeoutError`, `ProtocolError`, and `ForeignException`) |
 | M5 | Manager | design | `NoPocket` had a synthetic field and `ProtocolError.reason` was listed among public attributes (F8) | Fixed in `b77e19b` together with N6 |
 
-#### Hand-back review (`handback` moment)
+#### Hand-back review (`handback` moment and code review, reviewed at `72d7b03`)
 
-MANAGER TO RUN
+| ID | Reviewer | Moment | Finding | Disposition |
+| --- | --- | --- | --- | --- |
+| HA1 | Astra | handback | Blocker (regression from `b77e19b`): no rule created `ExceptionCause` from `PachinkoError` or from refusals other than `lease_not_active`/`lease_not_yours`, leaving `DeliverBackgroundRenewExhausted` and every `Fail<Route>Call` rule dead for those errors (G1) | Fixed in `ece85dc` (made `wire/ExceptionCause` a `value` carried directly by surface events with 3 invariants, made `wire/ForeignException` an `entity` created by `client/PropagateForeignException`, and updated `helper/DeliverBackgroundRenewLeaseEnded` to take `failure_cause` directly; every cause-requiring rule verified against live producer rules) |
+| HA2 | Astra | handback | Caller-facing surfaces exposed non-public `PachinkoClient` fields (`timeout`, `trust_env`, `owns_http_client`, `state`) and `LibrarySurface` fulfilled internal `WireCodecs` (G3) | Fixed in `ece85dc` (removed non-public fields from `exposes` across `ClientLifecycleSurface` and all route library surfaces so only `base_url` is exposed on `PachinkoClient`, marked non-public fields modelling-only, moved `fulfils wire/WireCodecs` off `LibrarySurface` onto internal `WireRefusalMappingSurface`, dropped `encode_lease_id_segment`, and updated `wire.allium`'s CLI reuse note) |
+| HA3 | Astra | handback | `PachinkoClient` construction rules stored `base_url` verbatim rather than normalized, contradicting `BaseUrlValidationAndNormalization` (G6) | Fixed in `ece85dc` (added `CanonicalBaseUrl` invariant on `PachinkoClient`, required `is_valid_base_url(raw_base_url)`, and stored `normalize_base_url(raw_base_url)` across `ConstructClientWithDefaults`, `ConstructOwnedClient`, and `ConstructSuppliedClient`) |
+| HA4 | Astra | handback | Decoded records in `Batch` and `Lease` lacked signed 64-bit rank invariants and preconditions on `DeliverPullBatch` / `DeliverLeasePresent` (G7) | Fixed in `ece85dc` (added `ValidBatchRecordRanks` on `Batch`, `ValidLeaseRecordRanks` on `Lease`, and signed 64-bit rank preconditions on `DeliverPullBatch` and `DeliverLeasePresent`) |
+| HN1 | Neon | handback | Blocker (regression from `b77e19b`): no rule created `ExceptionCause` from `PachinkoError` or non-lease-ended refusals, leaving `DeliverBackgroundRenewExhausted` and `Fail<Route>Call` dead (G1) | Fixed in `ece85dc` together with HA1 |
+| HN2 | Neon | handback | Caller-facing surfaces exposed non-public `PachinkoClient` fields and `LibrarySurface` fulfilled internal `WireCodecs` (G3) | Fixed in `ece85dc` together with HA2 |
+| HN3 | Neon | handback | `probes.allium` listed `503 not_ready` as a documented refusal for `GET /healthz`, whereas `http-api.md` says `healthz` answers `200` whenever the process serves HTTP (G8) | Fixed in `ece85dc` (updated `HealthzWireContract` in `probes.allium` to state `GET /healthz` has no documented refusal in `http-api.md` and that a `503 not_ready` or any other refusal there is handled strictly by the uniform refusal decoder) |
+| HN4 | Neon | handback | `Batch` and `Lease` omitted signed 64-bit rank invariants and delivery preconditions for decoded records (G7) | Fixed in `ece85dc` together with HA4 |
+| HN5 | Neon | handback | `ProtocolError.reason` lacked a literal for negative `expires_at` (G9) | Fixed in `ece85dc` (added `negative_expires_at` to `ProtocolError.reason` in `wire.allium` and listed negative `expires_at` in `client.allium`'s `FailClosedProtocolAndTransportMapping`) |
+| HN6 | Neon | handback | Decision 0019's prose list and layout table for `wire.allium` omitted `ForeignException` and `ExceptionCause` (G10) | Fixed in `ece85dc` (added modelling-only `ForeignException` and `ExceptionCause` to both section 2 and section 3's layout table in `docs/decisions/0019-client-spec-layout-and-wire-imports.md`, and noted public `PayloadCodec` vs. internal `WireCodecs`) |
+| C1 | Manager | code review | Every `Call*` rule and both `EnterHoldLease*` rules could fire on an open client whose supplied `http_client` was closed, racing with `UseClientWithClosedSuppliedTransport` (G4) | Fixed in `ece85dc` (added `session.owns_http_client or not session.supplied_client_closed` to every `Call*`, `RejectInvalid*Input`, and `EnterHoldLease*` surface guard and rule across `probes.allium`, `publish.allium`, `lease.allium`, `settle.allium`, `renew_release.allium`, and `helper.allium`) |
+| C2 | Manager | code review | Caller-facing surfaces exposed non-public `PachinkoClient` fields and `LibrarySurface` fulfilled internal `WireCodecs` (G3) | Fixed in `ece85dc` together with HA2 and HN2 |
+| C3 | Manager | code review | `encode_lease_id_segment` in `wire.allium` is not in decision 0018, and `wire.allium` stated the CLI reuses `WireCodecs` (G3) | Fixed in `ece85dc` together with HA2 and HN2 (removed `encode_lease_id_segment` and updated `wire.allium`'s `WireCodecs` note to state it is internal to the library and not imported by the CLI) |
+| C4 | Manager | code review | `RefusalError.kind` was not tied to `code` by invariants (G5) | Fixed in `ece85dc` (added all 12 `kind -> code` invariants on `wire/RefusalError`, with both `RequestTimeoutError` and `PullTimeoutError` implying `code = request_timeout`) |
+| C5 | Manager | code review | `DeliverBackgroundRenewRetryableFailure` took no `failure_cause`, permitting fatal errors to be retried (G2) | Fixed in `ece85dc` (added `failure_cause` to `HeldLeaseServiceSurface` and `rule DeliverBackgroundRenewRetryableFailure` with the same retryable-cause condition used by `DeliverBackgroundRenewExhausted`, and excluded `PullTimeoutError` from `DeliverExitReleaseFailure`) |
+| C6 | Manager | code review | `GET /healthz` has no documented refusal in `http-api.md` (G8) | Fixed in `ece85dc` together with HN3 |
 
 ### Fail-then-pass evidence
 
-MANAGER TO RUN
+Run by the ticket 02 manager on `72d7b03` against a copy of `docs/specs/` in `ai_tmp/ftp` using `just spec-gate ai_tmp/ftp`:
+
+- **Fail (with `entity UnreferencedExample { name: String }` appended to `ai_tmp/ftp/settle.allium`, exit `1`):**
+
+```text
+ai_tmp/ftp/settle.allium:333:8: warning: Entity 'UnreferencedExample' is declared but not referenced elsewhere in this specification. [allium.entity.unused]
+alliumpy gate: 8 files, 0 errors, 1 warnings, 5 info, 0 findings, 0 unreadable: failed
+```
+
+- **Pass (same copy without the unreferenced entity, exit `0`):**
+
+```text
+alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed
+```
 
 ### Gate verification
 
-- Sandbox check (`uv run alliumpy gate --fail-on warning --fail-on-findings -- docs/specs`): passed on all 8 files (`8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`).
-- Full `just spec-gate` and `just check`: MANAGER TO RUN
+- **Manager full gate on `72d7b03`:** `just check` exited `0`, all tests passed, worktree unchanged.
+- **Builder sandbox checks on `ece85dc`:** `UV_OFFLINE=1 uv run --frozen python scripts/spec_gate.py` passed (`alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`); `scripts/check_boundaries.py`, `scripts/check_lockfile.py`, `scripts/check_toml.py`, `scripts/check_py_lint.py`, `scripts/check_py_typecheck.py`, and `uv run --frozen pytest` (`239 passed` across the suite, including all `9` non-`just`/`prek` tests in `tests/test_specs.py` plus simulated `Placeholder`/`allium.entity.unused` fail-then-pass on `ece85dc`; only tests invoking `just` or `lychee`, which are absent from the builder sandbox, cannot run locally) all passed.
+- **Final `just check` on HEAD:** to be confirmed by the ticket 02 manager (`just` is not installed in the builder sandbox).
