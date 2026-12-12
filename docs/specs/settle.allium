@@ -80,17 +80,16 @@ surface SettleLibrarySurface {
 
     exposes:
         session.base_url
-        session.state
 
     provides:
         CallAck(caller, session, lease_id, consumer_id, record_key)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         RejectInvalidAckInput(caller, session, detail)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         CallNack(caller, session, lease_id, consumer_id, record_key)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         RejectInvalidNackInput(caller, session, detail)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
 
     @guarantee AckAndNackWireContract
         -- `PachinkoClient.ack(lease_id, consumer_id, record_key) -> MarkResult`
@@ -203,6 +202,7 @@ surface SettleCliSurface {
 rule CallAck {
     when: CallAck(caller, session, lease_id, consumer_id, record_key)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     requires: consumer_id != ""
     ensures: AckCall.created(
         session: session,
@@ -217,6 +217,7 @@ rule CallAck {
 rule RejectInvalidAckInput {
     when: RejectInvalidAckInput(caller, session, detail)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     ensures: wire/InvalidArgumentError.created(detail: detail)
 }
 
@@ -256,6 +257,7 @@ rule FailAckCall {
 rule CallNack {
     when: CallNack(caller, session, lease_id, consumer_id, record_key)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     requires: consumer_id != ""
     ensures: NackCall.created(
         session: session,
@@ -270,6 +272,7 @@ rule CallNack {
 rule RejectInvalidNackInput {
     when: RejectInvalidNackInput(caller, session, detail)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     ensures: wire/InvalidArgumentError.created(detail: detail)
 }
 

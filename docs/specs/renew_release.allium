@@ -97,17 +97,16 @@ surface RenewReleaseLibrarySurface {
 
     exposes:
         session.base_url
-        session.state
 
     provides:
         CallRenew(caller, session, lease_id, consumer_id)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         RejectInvalidRenewInput(caller, session, detail)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         CallRelease(caller, session, lease_id, consumer_id)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         RejectInvalidReleaseInput(caller, session, detail)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
 
     @guarantee RenewWireContract
         -- `PachinkoClient.renew(lease_id, consumer_id) -> RenewResult` sends
@@ -226,6 +225,7 @@ surface RenewReleaseCliSurface {
 rule CallRenew {
     when: CallRenew(caller, session, lease_id, consumer_id)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     requires: consumer_id != ""
     ensures: RenewCall.created(
         session: session,
@@ -239,6 +239,7 @@ rule CallRenew {
 rule RejectInvalidRenewInput {
     when: RejectInvalidRenewInput(caller, session, detail)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     ensures: wire/InvalidArgumentError.created(detail: detail)
 }
 
@@ -278,6 +279,7 @@ rule FailRenewCall {
 rule CallRelease {
     when: CallRelease(caller, session, lease_id, consumer_id)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     requires: consumer_id != ""
     ensures: ReleaseCall.created(
         session: session,
@@ -291,6 +293,7 @@ rule CallRelease {
 rule RejectInvalidReleaseInput {
     when: RejectInvalidReleaseInput(caller, session, detail)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     ensures: wire/InvalidArgumentError.created(detail: detail)
 }
 

@@ -159,11 +159,11 @@ surface HeldLeaseLibrarySurface {
 
     provides:
         EnterHoldLeaseWithDefaults(caller, session, lease_id, consumer_id, initial_expires_at?)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         EnterHoldLease(caller, session, lease_id, consumer_id, initial_expires_at?, policy)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         RejectInvalidHoldLeaseInput(caller, session, detail)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         AbortHoldLeaseStartup(caller, held)
             when held.hold_state = starting
         FinishHeldBodyNormally(caller, held)
@@ -368,11 +368,11 @@ surface HeldLeaseServiceSurface {
             when held.hold_state = starting
         DeliverBackgroundRenewSuccess(service, held, new_expires_at)
             when held.hold_state = active
-        DeliverBackgroundRenewRetryableFailure(service, held)
+        DeliverBackgroundRenewRetryableFailure(service, held, failure_cause)
             when held.hold_state = active
         DeliverBackgroundRenewExhausted(service, held, failure_cause)
             when held.hold_state = active
-        DeliverBackgroundRenewLeaseEnded(service, held, refusal)
+        DeliverBackgroundRenewLeaseEnded(service, held, failure_cause)
             when held.hold_state = active
         DeliverBackgroundRenewOtherFatalFailure(service, held, failure_cause)
             when held.hold_state = active
@@ -393,6 +393,7 @@ surface HeldLeaseServiceSurface {
 rule EnterHoldLeaseWithDefaults {
     when: EnterHoldLeaseWithDefaults(caller, session, lease_id, consumer_id, initial_expires_at?)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     requires: consumer_id != ""
     requires: initial_expires_at = null or initial_expires_at >= 0
     ensures: HeldLease.created(
@@ -414,6 +415,7 @@ rule EnterHoldLeaseWithDefaults {
 rule EnterHoldLease {
     when: EnterHoldLease(caller, session, lease_id, consumer_id, initial_expires_at?, policy)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     requires: consumer_id != ""
     requires: initial_expires_at = null or initial_expires_at >= 0
     requires: policy.renew_interval > 0
@@ -439,6 +441,7 @@ rule EnterHoldLease {
 rule RejectInvalidHoldLeaseInput {
     when: RejectInvalidHoldLeaseInput(caller, session, detail)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     ensures: wire/InvalidArgumentError.created(detail: detail)
 }
 
@@ -467,9 +470,14 @@ rule DeliverBackgroundRenewSuccess {
 -- (including per-attempt `policy.renew_attempt_timeout` expiry), and
 -- `RequestTimeoutError` (`408`).
 rule DeliverBackgroundRenewRetryableFailure {
-    when: DeliverBackgroundRenewRetryableFailure(service, held)
+    when: DeliverBackgroundRenewRetryableFailure(service, held, failure_cause)
     requires: held.hold_state = active
     requires: held.renew_retries_used < held.policy.renew_retry_delays.count
+    requires:
+        (failure_cause.cause_kind = from_pachinko_error
+            and failure_cause.pachinko_error.kind in {TransportError, TransportTimeoutError})
+        or (failure_cause.cause_kind = from_refusal_error
+            and failure_cause.refusal_error.kind = RequestTimeoutError)
     ensures: held.renew_retries_used = held.renew_retries_used + 1
 }
 
@@ -494,20 +502,15 @@ rule DeliverBackgroundRenewExhausted {
 }
 
 rule DeliverBackgroundRenewLeaseEnded {
-    when: DeliverBackgroundRenewLeaseEnded(service, held, refusal)
+    when: DeliverBackgroundRenewLeaseEnded(service, held, failure_cause)
     requires: held.hold_state = active
-    requires: refusal.code in {lease_not_active, lease_not_yours}
+    requires: failure_cause.cause_kind = from_refusal_error
+        and failure_cause.refusal_error.code in {lease_not_active, lease_not_yours}
     ensures:
-        let lost_cause = wire/ExceptionCause.created(
-            cause_kind: from_refusal_error,
-            pachinko_error: null,
-            refusal_error: refusal,
-            foreign_exception: null
-        )
         let lost_error = LeaseLostError.created(
             lease_id: held.lease_id,
             consumer_id: held.consumer_id,
-            cause: lost_cause
+            cause: failure_cause
         )
         held.renew_error = lost_error
     ensures: held.skip_exit_release = true
@@ -584,6 +587,8 @@ rule DeliverExitReleaseFailure {
     requires: held.hold_state = releasing
     requires: not held.skip_exit_release
     requires: held.release_result = null and held.release_error = null
+    requires: failure_cause.cause_kind != from_refusal_error
+        or failure_cause.refusal_error.kind != PullTimeoutError
     ensures:
         let release_err = LeaseReleaseError.created(
             lease_id: held.lease_id,

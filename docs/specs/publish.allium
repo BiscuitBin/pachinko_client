@@ -118,17 +118,16 @@ surface PublishLibrarySurface {
 
     exposes:
         session.base_url
-        session.state
 
     provides:
         CallPublish(caller, session, pocket_key, record_key, rank, payload)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         RejectInvalidPublishInput(caller, session, detail)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         CallPublishBatch(caller, session, records)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         RejectInvalidPublishBatchInput(caller, session, detail)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
 
     @guarantee PublishWireContract
         -- `PachinkoClient.publish(pocket_key, record_key, rank, payload) -> PublishOutcome`
@@ -277,6 +276,7 @@ surface PublishCliSurface {
 rule CallPublish {
     when: CallPublish(caller, session, pocket_key, record_key, rank, payload)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     requires: pocket_key != "" and record_key != ""
     requires: rank >= wire/config.min_rank and rank <= wire/config.max_rank
     ensures: PublishCall.created(
@@ -293,6 +293,7 @@ rule CallPublish {
 rule RejectInvalidPublishInput {
     when: RejectInvalidPublishInput(caller, session, detail)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     ensures: wire/InvalidArgumentError.created(detail: detail)
 }
 
@@ -329,6 +330,7 @@ rule FailPublishCall {
 rule CallPublishBatch {
     when: CallPublishBatch(caller, session, records)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     requires: records.count >= 1
     requires: records.all(r =>
         r.pocket_key != ""
@@ -347,6 +349,7 @@ rule CallPublishBatch {
 rule RejectInvalidPublishBatchInput {
     when: RejectInvalidPublishBatchInput(caller, session, detail)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     ensures: wire/InvalidArgumentError.created(detail: detail)
 }
 

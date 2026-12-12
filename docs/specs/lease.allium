@@ -63,6 +63,10 @@ entity Batch {
     invariant NonNegativeBatchExpiry {
         expires_at >= 0
     }
+
+    invariant ValidBatchRecordRanks {
+        records.all(r => r.rank >= wire/config.min_rank and r.rank <= wire/config.max_rank)
+    }
 }
 
 -- Discriminated return type of `PachinkoClient.pull` (`PullResult = Batch | NoPocket`,
@@ -92,6 +96,10 @@ entity Lease {
 
     invariant NonNegativeLeaseExpiry {
         expires_at >= 0
+    }
+
+    invariant ValidLeaseRecordRanks {
+        records.all(r => r.rank >= wire/config.min_rank and r.rank <= wire/config.max_rank)
     }
 }
 
@@ -152,17 +160,16 @@ surface LeaseLibrarySurface {
 
     exposes:
         session.base_url
-        session.state
 
     provides:
         CallPull(caller, session, consumer_id, limit)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         RejectInvalidPullInput(caller, session, detail)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         CallGetLease(caller, session, consumer_id)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         RejectInvalidGetLeaseInput(caller, session, detail)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
 
     @guarantee PullWireContract
         -- `PachinkoClient.pull(consumer_id, limit) -> PullResult` sends
@@ -308,6 +315,7 @@ surface LeaseCliSurface {
 rule CallPull {
     when: CallPull(caller, session, consumer_id, limit)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     requires: consumer_id != ""
     requires: limit >= 0
     ensures: PullCall.created(
@@ -322,6 +330,7 @@ rule CallPull {
 rule RejectInvalidPullInput {
     when: RejectInvalidPullInput(caller, session, detail)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     ensures: wire/InvalidArgumentError.created(detail: detail)
 }
 
@@ -329,6 +338,7 @@ rule DeliverPullBatch {
     when: DeliverPullBatch(service, call, lease_id, pocket_key, expires_at, records)
     requires: call.pull_state = pending
     requires: expires_at >= 0
+    requires: records.all(r => r.rank >= wire/config.min_rank and r.rank <= wire/config.max_rank)
     ensures:
         let pulled_batch = Batch.created(
             lease_id: lease_id,
@@ -384,6 +394,7 @@ rule FailPullCall {
 rule CallGetLease {
     when: CallGetLease(caller, session, consumer_id)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     requires: consumer_id != ""
     ensures: LeaseReadCall.created(
         session: session,
@@ -396,6 +407,7 @@ rule CallGetLease {
 rule RejectInvalidGetLeaseInput {
     when: RejectInvalidGetLeaseInput(caller, session, detail)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     ensures: wire/InvalidArgumentError.created(detail: detail)
 }
 
@@ -403,6 +415,7 @@ rule DeliverLeasePresent {
     when: DeliverLeasePresent(service, call, lease_id, pocket_key, expires_at, records)
     requires: call.lease_read_state = pending
     requires: expires_at >= 0
+    requires: records.all(r => r.rank >= wire/config.min_rank and r.rank <= wire/config.max_rank)
     ensures:
         let active_lease = Lease.created(
             lease_id: lease_id,

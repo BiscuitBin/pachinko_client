@@ -27,12 +27,31 @@ value LeaseId {
     value: String
 }
 
--- Modelling-only representation of an arbitrary non-`httpx2` Python `Exception`
--- raised by a caller-supplied transport, response hook, or custom
--- `policy.sleep` (not a `pachinko_client` public export).
-value ForeignException {
-    type_name: String
-    detail: String
+-- Modelling-only union value representing Python's `Exception` type (not a
+-- `pachinko_client` public export). Surface events carry `ExceptionCause`
+-- directly as a value (no rule needs to create it first), wrapping an existing
+-- `PachinkoError`, `RefusalError`, or `ForeignException` for route failures
+-- and `LeaseLostError.cause` / `LeaseReleaseError.cause`.
+value ExceptionCause {
+    cause_kind: from_pachinko_error | from_refusal_error | from_foreign_exception
+    pachinko_error: PachinkoError?
+    refusal_error: RefusalError?
+    foreign_exception: ForeignException?
+
+    invariant PachinkoCausePresent {
+        cause_kind = from_pachinko_error
+            implies pachinko_error != null and refusal_error = null and foreign_exception = null
+    }
+
+    invariant RefusalCausePresent {
+        cause_kind = from_refusal_error
+            implies refusal_error != null and pachinko_error = null and foreign_exception = null
+    }
+
+    invariant ForeignCausePresent {
+        cause_kind = from_foreign_exception
+            implies foreign_exception != null and pachinko_error = null and refusal_error = null
+    }
 }
 
 ------------------------------------------------------------
@@ -40,7 +59,8 @@ value ForeignException {
 ------------------------------------------------------------
 
 -- Public payload base64 codec (`pachinko_client.encode_payload` and
--- `pachinko_client.decode_payload`, exported from ticket 03).
+-- `pachinko_client.decode_payload`, exported from ticket 03 and imported by
+-- `pachinko_client.cli` in tickets 05 and 08).
 contract PayloadCodec {
     encode_payload: (payload: PayloadBytes) -> String
     decode_payload: (encoded: String) -> PayloadBytes
@@ -57,14 +77,15 @@ contract PayloadCodec {
         -- `ProtocolError`.
 }
 
--- Shared wire codecs owned by ticket 03 and reused across tickets 04-08 and
--- the CLI without duplication.
+-- Internal shared wire codecs owned by ticket 03 and reused across library
+-- route slices (tickets 04-08) without duplication. These codecs are internal
+-- to the library (not exported in `pachinko_client.__all__` and not imported
+-- by the CLI; only `PayloadCodec` is public).
 contract WireCodecs {
     encode_path_segment: (segment: String) -> String
     validate_identifier: (identifier: String, field: String, allow_empty: Boolean) -> String
     validate_rank: (rank: Integer) -> Integer
     coerce_lease_id: (raw_lease_id: String) -> LeaseId
-    encode_lease_id_segment: (lease_id: LeaseId) -> String
 
     @invariant PathSegmentEncoding
         -- `encode_path_segment` rejects empty strings and strings that cannot
@@ -118,6 +139,14 @@ enum WireRefusalCode {
 -- Entities and Variants
 ------------------------------------------------------------
 
+-- Modelling-only representation of an arbitrary non-`httpx2` Python `Exception`
+-- raised by a caller-supplied transport, response hook, or custom
+-- `policy.sleep` (not a `pachinko_client` public export).
+entity ForeignException {
+    type_name: String
+    detail: String
+}
+
 -- Root exception hierarchy (`PachinkoError`, single inheritance, Python 3.11+,
 -- decision 0018 Section 3). Because Allium has no nested sum types and no
 -- `invariant` blocks inside a `variant`, the Python inheritance tree is:
@@ -127,7 +156,7 @@ enum WireRefusalCode {
 --     - `TransportError`
 --       - `TransportTimeoutError`
 --     - `ProtocolError`
---     - `RefusalError` (declared below with all 11 `(code, status_code)` invariants)
+--     - `RefusalError` (declared below with all 11 `(code, status_code)` and 12 `kind -> code` invariants)
 --       - `BadRequestError`, `EqualRankError`, `LeaseNotActiveError`,
 --         `LeaseNotYoursError`, `RecordNotHeldError`, `MarkConflictError`,
 --         `TooManyRowsError`, `PayloadTooLargeError`, `BodyTooLargeError`,
@@ -166,13 +195,14 @@ variant ProtocolError : PachinkoError {
         | unknown_enum_literal | non_empty_204_body | invalid_healthz_body
         | empty_200_lease_body | invalid_response_lease_id
         | mismatched_release_lease_id | invalid_response_payload
-        | invalid_response_rank | batch_publish_outcome_count_mismatch
+        | invalid_response_rank | negative_expires_at
+        | batch_publish_outcome_count_mismatch
 }
 
 -- Structured service refusal (`RefusalError`, subclass of `PachinkoError`).
 -- `message` is passed through verbatim without parsing. Every refusal obeys
 -- the strict 11-row `(code, status_code)` map in upstream `http-api.md`
--- ("Errors"); its variants are raised directly.
+-- ("Errors") and ties every refusal variant to its wire code.
 entity RefusalError {
     code: WireRefusalCode
     status_code: Integer
@@ -225,6 +255,54 @@ entity RefusalError {
     invariant NotReadyStatus {
         code = not_ready implies status_code = 503
     }
+
+    invariant BadRequestKind {
+        kind = BadRequestError implies code = bad_request
+    }
+
+    invariant EqualRankKind {
+        kind = EqualRankError implies code = equal_rank
+    }
+
+    invariant LeaseNotActiveKind {
+        kind = LeaseNotActiveError implies code = lease_not_active
+    }
+
+    invariant LeaseNotYoursKind {
+        kind = LeaseNotYoursError implies code = lease_not_yours
+    }
+
+    invariant RecordNotHeldKind {
+        kind = RecordNotHeldError implies code = record_not_held
+    }
+
+    invariant MarkConflictKind {
+        kind = MarkConflictError implies code = mark_conflict
+    }
+
+    invariant TooManyRowsKind {
+        kind = TooManyRowsError implies code = too_many_rows
+    }
+
+    invariant PayloadTooLargeKind {
+        kind = PayloadTooLargeError implies code = payload_too_large
+    }
+
+    invariant BodyTooLargeKind {
+        kind = BodyTooLargeError implies code = body_too_large
+    }
+
+    invariant NotReadyKind {
+        kind = NotReadyError implies code = not_ready
+    }
+
+    invariant RequestTimeoutKind {
+        kind = RequestTimeoutError implies code = request_timeout
+    }
+
+    invariant PullTimeoutKind {
+        kind = PullTimeoutError implies code = request_timeout
+    }
 }
 
 variant BadRequestError : RefusalError {}
@@ -253,32 +331,6 @@ variant RequestTimeoutError : RefusalError {}
 -- from `pull` and carries `consumer_id` to signal recover-first semantics.
 variant PullTimeoutError : RefusalError {
     consumer_id: String
-}
-
--- Modelling-only union representing Python's `Exception` type (not a
--- `pachinko_client` public export): preserves the original typed exception
--- (`PachinkoError`, `RefusalError`, or unexpected `ForeignException`) for
--- route failures and `LeaseLostError.cause` / `LeaseReleaseError.cause`.
-entity ExceptionCause {
-    cause_kind: from_pachinko_error | from_refusal_error | from_foreign_exception
-    pachinko_error: PachinkoError?
-    refusal_error: RefusalError?
-    foreign_exception: ForeignException?
-
-    invariant PachinkoCausePresent {
-        cause_kind = from_pachinko_error
-            implies pachinko_error != null and refusal_error = null and foreign_exception = null
-    }
-
-    invariant RefusalCausePresent {
-        cause_kind = from_refusal_error
-            implies refusal_error != null and pachinko_error = null and foreign_exception = null
-    }
-
-    invariant ForeignCausePresent {
-        cause_kind = from_foreign_exception
-            implies foreign_exception != null and pachinko_error = null and refusal_error = null
-    }
 }
 
 ------------------------------------------------------------

@@ -76,25 +76,26 @@ surface ProbeLibrarySurface {
 
     exposes:
         session.base_url
-        session.state
 
     provides:
         CallHealthz(caller, session)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         CallReadyz(caller, session)
-            when session.state = open
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
 
     @guarantee HealthzWireContract
         -- `PachinkoClient.healthz()` sends `GET /healthz` with no request body
         -- and no redirect following. Neither probe is bounded by the service's
         -- `--request-timeout-ms`. Exact HTTP `200` with text body `"ok"`
-        -- returns `HealthStatus(ok=True)`. The documented service refusal is
-        -- `503 not_ready` (once the queue owner has stopped), which raises
-        -- `NotReadyError`; any other refusal from the 11-row map also maps to
-        -- its typed `RefusalError` (never `PullTimeoutError`) through
-        -- `client/WireRefusalMappingSurface`'s uniform refusal decoder. Any
-        -- other `200` body, unexpected status, or malformed refusal fails
-        -- closed with `ProtocolError`. Never retried automatically.
+        -- returns `HealthStatus(ok=True)`. `GET /healthz` has no documented
+        -- refusal in `http-api.md` (it answers `200` whenever the process
+        -- serves HTTP); if a `503 not_ready` or any other refusal from the
+        -- 11-row map is returned on `/healthz`, it is handled strictly by
+        -- `client/WireRefusalMappingSurface`'s uniform refusal decoder (raising
+        -- `NotReadyError` for `503 not_ready`, or the matching `RefusalError`
+        -- subclass, never `PullTimeoutError`). Any other `200` body, unexpected
+        -- status, or malformed refusal fails closed with `ProtocolError`. Never
+        -- retried automatically.
 
     @guarantee ReadyzWireContract
         -- `PachinkoClient.readyz()` sends `GET /readyz` with no request body
@@ -191,6 +192,7 @@ surface ProbeCliSurface {
 rule CallHealthz {
     when: CallHealthz(caller, session)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     ensures: HealthzCall.created(session: session, healthz_state: pending, result: null)
 }
 
@@ -229,6 +231,7 @@ rule FailHealthzCall {
 rule CallReadyz {
     when: CallReadyz(caller, session)
     requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
     ensures: ReadyzCall.created(session: session, readyz_state: pending, result: null)
 }
 
