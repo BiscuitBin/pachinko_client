@@ -71,8 +71,8 @@ Service refusals reach library callers as **typed exceptions** rooted at `Pachin
 PachinkoError (Exception)
 ├── ClientClosedError                    # unentered/closed PachinkoClient, or closed supplied httpx2.AsyncClient
 ├── InvalidArgumentError
-├── TransportError                       # detail: str; __cause__ is httpx2.RequestError (or cycle timeout)
-│   └── TransportTimeoutError            # httpx2.TimeoutException, or renew_cycle_timeout expiry in hold_lease
+├── TransportError                       # detail: str; __cause__ is httpx2.RequestError (or None on attempt timeout)
+│   └── TransportTimeoutError            # httpx2.TimeoutException, or renew_attempt_timeout expiry in hold_lease
 ├── ProtocolError                        # status_code: int, detail: str, body_excerpt: str | None
 ├── RefusalError                         # status_code: int, code: str, message: str
 │   ├── BadRequestError                  # 400 bad_request
@@ -377,7 +377,7 @@ def hold_lease(
     task_group: TaskGroup,
     initial_expires_at: int | None = None,
     renew_interval: float = 30.0,
-    renew_cycle_timeout: float = 15.0,
+    renew_attempt_timeout: float = 10.0,
     release_timeout: float = 5.0,
     renew_retry_limit: int = 2,
     renew_retry_delay: float = 1.0,
@@ -399,7 +399,7 @@ Parameter validation in `__aenter__` (any invalid value raises `InvalidArgumentE
 | `consumer_id` | Non-empty strict-UTF-8 `str` |
 | `initial_expires_at` | `None`, or `int` (reject `bool` and `float`) `>= 0` |
 | `renew_interval` | `int \| float` (reject `bool`), finite and `> 0` (default `30.0`) |
-| `renew_cycle_timeout` | `int \| float` (reject `bool`), finite and `> 0` (default `15.0`) |
+| `renew_attempt_timeout` | `int \| float` (reject `bool`), finite and `> 0` (default `10.0`) |
 | `release_timeout` | `int \| float` (reject `bool`), finite and `> 0` (default `5.0`) |
 | `renew_retry_limit` | `int` strictly (reject `bool` and `float`), `>= 0` (default `2`) |
 | `renew_retry_delay` | `int \| float` (reject `bool`), finite and `>= 0` (default `1.0`) |
@@ -414,7 +414,7 @@ Mechanical guarantees across both `asyncio` and `trio`:
 5. `_renew_loop` runs inside its own `renew_scope = anyio.CancelScope()` and catches `PachinkoError` internally, never raising into `task_group` and never calling `task_group.cancel_scope.cancel()`. Sibling tasks in the caller's `task_group` keep running undisturbed.
 6. The body runs inside `body_scope = anyio.CancelScope()`.
 7. On `__aexit__` (return, exception, or cancellation), `hold_lease` runs cleanup inside `with anyio.CancelScope(shield=True):`: first cancel `renew_scope` and await `renew_done.wait()` (guaranteeing no helper task outlives the `async with`), then run the bounded `release` (unless skipped below).
-8. **Pending outer cancellation delivery:** Immediately **after** the shielded cleanup block exits — and **before** returning normally or raising `LeaseLostError`, `LeaseReleaseError`, or `body_exc` — `__aexit__` calls **`await anyio.lowlevel.checkpoint_if_cancelled()`**. On both `asyncio` and `trio`, outer cancellation that arrived during the shielded release is not delivered automatically when the shield ends; this checkpoint ensures outer cancellation always wins and propagates.
+8. **Pending outer cancellation delivery:** When the body returned normally or was cancelled by `body_scope`, `__aexit__` calls **`await anyio.lowlevel.checkpoint_if_cancelled()`** immediately **after** the shielded cleanup block exits and **before** returning normally or raising `LeaseLostError` or `LeaseReleaseError`. On both `asyncio` and `trio`, outer cancellation that arrived during shielded cleanup is not delivered automatically when the shield ends, so this checkpoint ensures outer cancellation still wins over normal return, `LeaseLostError`, and `LeaseReleaseError`. When the body raised a non-cancellation exception (`body_exc`), `__aexit__` **skips** `checkpoint_if_cancelled()` and re-raises `body_exc` unchanged (with `add_note(...)` for any `renew_error` or `release_error`), so a late outer cancellation arriving during cleanup never replaces the caller's real exception.
 
 #### What `hold_lease` yields and what it does not do
 
@@ -423,16 +423,20 @@ Mechanical guarantees across both `asyncio` and `trio`:
 #### Renew cadence and test injection
 
 - Renew cadence is an explicit **`renew_interval: float = 30.0`** seconds (never derived by comparing `expires_at` against the local wall clock, because the service's clock is anchored monotonic and `--lease-ttl-ms` is unexposed). **`_renew_loop` sleeps `renew_interval` before its first `renew` call**, avoiding a redundant immediate HTTP round trip after a fresh `pull`.
-- Against the service's 300 s default `--lease-ttl-ms`, `renew_interval = 30.0` with `renew_cycle_timeout = 15.0` yields a worst-case 45 s cycle (>255 s headroom). Callers running against shorter operator-configured `--lease-ttl-ms` values must lower both `renew_interval` and `renew_cycle_timeout` so `renew_interval + renew_cycle_timeout` fits well below the lease TTL.
+- Each renewal cycle is bounded by the overall finite duration `(1 + renew_retry_limit) * renew_attempt_timeout + renew_retry_limit * renew_retry_delay`. At the defaults (`renew_interval = 30.0`, `renew_attempt_timeout = 10.0`, `renew_retry_limit = 2`, `renew_retry_delay = 1.0`):
+  - Worst-case renewal cycle bound: `3 * 10.0 + 2 * 1.0 = 32.0 s`.
+  - Wait plus worst-case failing cycle: `30.0 + 32.0 = 62.0 s` against the service's default `--lease-ttl-ms` of `300,000 ms` (`300 s`), leaving `238 s` of headroom — and a single stalled connection is aborted at `10.0 s`, retried after `1.0 s`, and recovers at ~`41 s` with ~`259 s` left on the lease instead of abandoning it on one stall.
+  - Callers running against a shorter operator-configured `--lease-ttl-ms` must lower `renew_interval` and `renew_attempt_timeout` (and, if needed, `renew_retry_limit` and `renew_retry_delay`) so `renew_interval + (1 + renew_retry_limit) * renew_attempt_timeout + renew_retry_limit * renew_retry_delay` stays well below `--lease-ttl-ms / 1000`.
 - Timing is injected via **`sleep: Callable[[float], Awaitable[None]] = anyio.sleep`**, used for both `renew_interval` waits and `renew_retry_delay` backoff, so ticket 09's tests drive renewal deterministically with a hand-written fake async sleep (no mocks per [decision 0011](0011-banned-imports-and-no-mocks.md)) and zero wall-clock sleeps.
 
 #### Failed renew, bounded renew retry, and release on exit
 
-- **Renew retry and finite cycle deadline (the single MVP exception to no-automatic-retry):** Because `renew` is fenced by `lease_id` and idempotent, `_renew_loop` retries **only `TransportError`** (including `TransportTimeoutError`) and **`RequestTimeoutError`** (408), up to **`renew_retry_limit = 2`** additional attempts (3 total attempts per cycle), waiting **`renew_retry_delay = 1.0`** second between attempts via `sleep`.
-  - Because `ClientTimeout(read=None)`, a supplied `http_client`, or a trickling HTTP response can defeat per-read `httpx2` timeouts, the **entire renewal cycle** (all attempts plus retry delays) runs inside a single finite `anyio` deadline: `with anyio.move_on_after(renew_cycle_timeout) as cycle_scope:` (**`renew_cycle_timeout: float = 15.0`** seconds).
-  - If `cycle_scope.cancelled_caught` is `True` (while `renew_scope` was not cancelled), the cycle failed its deadline: `_renew_loop` constructs `cause = TransportTimeoutError(f"Lease renew cycle exceeded {renew_cycle_timeout}s deadline")` (chained from the last retryable attempt error if one occurred) and treats it as a fatal renew failure.
-  - If an attempt succeeds before the deadline, `held.expires_at` updates and normal `renew_interval` pacing resumes.
-- **Fatal renew failures (exhaustive rule):** **Every `PachinkoError` that is not retryable is fatal immediately** (for example `LeaseNotActiveError`, `LeaseNotYoursError`, `BadRequestError`, `BodyTooLargeError`, `NotReadyError`, `ProtocolError`, `ClientClosedError`), and any retryable error becomes fatal once `renew_retry_limit` is exhausted or `renew_cycle_timeout` expires.
+- **Renew retry and per-attempt finite deadline (the single MVP exception to no-automatic-retry):** Because `renew` is fenced by `lease_id` and idempotent, `_renew_loop` retries **only `TransportError`** (including `TransportTimeoutError`) and **`RequestTimeoutError`** (408), up to **`renew_retry_limit = 2`** additional attempts (3 total attempts per cycle), waiting **`renew_retry_delay = 1.0`** second between attempts via `sleep`.
+  - Because `ClientTimeout(read=None)`, a supplied `http_client` with no timeouts, a 35 s read timeout, a 30 s service 408, or a trickling HTTP response would otherwise leave an attempt unbounded or starve retries, **each individual renew attempt** runs inside its own finite `anyio` deadline: `with anyio.move_on_after(renew_attempt_timeout) as attempt_scope:` (**`renew_attempt_timeout: float = 10.0`** seconds).
+  - If `attempt_scope.cancelled_caught` is `True` (while `renew_scope` was not cancelled), that attempt timed out: `_renew_loop` turns it into a **retryable** `TransportTimeoutError(f"Lease renew attempt exceeded {renew_attempt_timeout}s deadline")` (with `__cause__ = None`) and retries after `renew_retry_delay` if retries remain.
+  - The overall finite bound for one renewal cycle follows directly from the parameters: `(1 + renew_retry_limit) * renew_attempt_timeout + renew_retry_limit * renew_retry_delay` (`32.0 s` at defaults).
+  - If any attempt succeeds, `held.expires_at` updates and normal `renew_interval` pacing resumes.
+- **Fatal renew failures (exhaustive rule):** **Every `PachinkoError` that is not retryable is fatal immediately** (for example `LeaseNotActiveError`, `LeaseNotYoursError`, `BadRequestError`, `BodyTooLargeError`, `NotReadyError`, `ProtocolError`, `ClientClosedError`), and any retryable error (`TransportError`, `TransportTimeoutError` including `attempt_scope` expiry, or `RequestTimeoutError`) becomes fatal once all `1 + renew_retry_limit` attempts fail, with the last attempt's exception as `cause`.
 - **Action on fatal renew failure:** `_renew_loop` records `renew_error = LeaseLostError(lease_id=..., consumer_id=..., cause=last_exc)`, calls `body_scope.cancel()`, and returns cleanly without raising into `task_group`.
 - **Release on exit:** After `_renew_loop` finishes, exit `release` is skipped **only** when `renew_error.cause` is `LeaseNotActiveError` or `LeaseNotYoursError` (the two refusals proving the lease already ended or is not owned). In every other case, `hold_lease` sends `self.release(lease_id, consumer_id)` inside `with anyio.CancelScope(shield=True):` and `with anyio.move_on_after(release_timeout):` (**`release_timeout: float = 5.0`** seconds, matching the service's 5 s default `--shutdown-grace-ms`). Timeout produces `LeaseReleaseError(lease_id=..., consumer_id=..., cause=None, timed_out=True)`; any `PachinkoError` from `release` (including `LeaseNotActiveError` if the lease silently lapsed before exit) produces `LeaseReleaseError(lease_id=..., consumer_id=..., cause=exc, timed_out=False)`.
 
@@ -443,13 +447,13 @@ At the **`async with client.hold_lease(...)` boundary**, `hold_lease` never wrap
 | Body exit | Background renew (`renew_error`) | Exit release (`release_error`) | Outcome at `async with hold_lease` |
 | --- | --- | --- | --- |
 | Returned normally | None | None | Normal return (after `checkpoint_if_cancelled()`) |
-| Returned normally | None | `LeaseReleaseError` | Raises `LeaseReleaseError` (`from cause` when `cause` is set) |
-| Returned or cancelled by `body_scope` | `LeaseLostError` | None or skipped | Raises `LeaseLostError` (`from cause`) |
-| Returned or cancelled by `body_scope` | `LeaseLostError` | `LeaseReleaseError` | Raises `LeaseLostError` (`from cause`), adding `release_error` via `add_note(...)` |
-| Raised `body_exc` (non-cancellation) | None | None | Re-raises `body_exc` unchanged |
-| Raised `body_exc` (non-cancellation) | None | `LeaseReleaseError` | Re-raises `body_exc` unchanged, adding `release_error` via `add_note(...)` |
-| Raised `body_exc` (non-cancellation) | `LeaseLostError` | None or `LeaseReleaseError` | Re-raises `body_exc` unchanged, adding `renew_error` (and `release_error` if any) via `add_note(...)` |
-| Outer cancellation (`Cancelled`, during body or during shielded cleanup) | Any | Any | Outer cancellation propagates unchanged via `checkpoint_if_cancelled()` after shielded bounded cleanup finishes |
+| Returned normally | None | `LeaseReleaseError` | Raises `LeaseReleaseError` (`from cause` when `cause` is set), unless `checkpoint_if_cancelled()` raises pending outer `Cancelled` |
+| Returned or cancelled by `body_scope` | `LeaseLostError` | None or skipped | Raises `LeaseLostError` (`from cause`), unless `checkpoint_if_cancelled()` raises pending outer `Cancelled` |
+| Returned or cancelled by `body_scope` | `LeaseLostError` | `LeaseReleaseError` | Raises `LeaseLostError` (`from cause`), adding `release_error` via `add_note(...)`, unless `checkpoint_if_cancelled()` raises pending outer `Cancelled` |
+| Raised `body_exc` (non-cancellation) | None | None | Re-raises `body_exc` unchanged (skips `checkpoint_if_cancelled()` so late outer cancellation during cleanup does not replace `body_exc`) |
+| Raised `body_exc` (non-cancellation) | None | `LeaseReleaseError` | Re-raises `body_exc` unchanged, adding `release_error` via `add_note(...)` (skips `checkpoint_if_cancelled()`) |
+| Raised `body_exc` (non-cancellation) | `LeaseLostError` | None or `LeaseReleaseError` | Re-raises `body_exc` unchanged, adding `renew_error` (and `release_error` if any) via `add_note(...)` (skips `checkpoint_if_cancelled()`) |
+| Outer cancellation (`Cancelled` during body, or arriving during shielded cleanup after normal return or `body_scope` cancellation) | Any | Any | Outer cancellation propagates unchanged (directly if body was cancelled, or via `checkpoint_if_cancelled()` after shielded bounded cleanup finishes) |
 
 **At the caller's enclosing `task_group` boundary:** Because `hold_lease` runs inside the caller's `async with anyio.create_task_group() as tg:`, any exception (`LeaseLostError`, `LeaseReleaseError`, or `body_exc`) that the caller allows to **escape `async with tg:`** is wrapped in an `ExceptionGroup` by `anyio`'s task group on both `asyncio` and `trio`. Callers either catch unwrapped exceptions **inside** `async with tg:` around `async with client.hold_lease(...)`, or catch outside `async with tg:` with Python 3.11's `except* LeaseLostError:`.
 
