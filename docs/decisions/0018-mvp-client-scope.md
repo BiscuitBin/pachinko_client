@@ -88,7 +88,7 @@ PachinkoError (Exception)
 │   └── RequestTimeoutError              # 408 request_timeout
 │       └── PullTimeoutError             # 408 request_timeout on pull; adds consumer_id: str
 ├── LeaseLostError                       # hold_lease only: lease_id, consumer_id, cause: Exception
-└── LeaseReleaseError                    # hold_lease only: lease_id, consumer_id, cause: PachinkoError | None, *, timed_out: bool
+└── LeaseReleaseError                    # hold_lease only: lease_id, consumer_id, cause: Exception | None, *, timed_out: bool
 ```
 
 Data-vs-refusal split and pull recovery signal:
@@ -155,7 +155,7 @@ No raw `httpx2` exception (nor `httpx2`'s closed-client `RuntimeError`) escapes 
 - `httpx2.InvalidURL` (which inherits directly from `Exception`, not `httpx2.HTTPError`) maps to `InvalidArgumentError` (chained `from exc`).
 - `httpx2.HTTPStatusError` (which inherits from `httpx2.HTTPError`, not `RequestError`): `PachinkoClient` itself never calls `response.raise_for_status()`, but a caller-supplied `httpx2.AsyncClient` can register a response hook that does. Catch `httpx2.HTTPStatusError` and map it to `ProtocolError` (`status_code=exc.response.status_code`, diagnostic `detail`, `body_excerpt`, chained `from exc`).
 - A closed caller-supplied `httpx2.AsyncClient` (which raises bare `RuntimeError("Cannot send a request, as the client has been closed.")` in `httpx2 2.18.1`) maps to `ClientClosedError` (checked via `is_closed` at entry and before sending, and caught when `RuntimeError` occurs while `is_closed` is `True`).
-- Any other arbitrary non-`httpx2` `Exception` raised by a caller-supplied custom transport or hook propagates unchanged from direct route calls, and is caught as a fatal `LeaseLostError(cause=exc)` inside `hold_lease`'s `_renew_loop` so it never escapes into `task_group` (Section 8).
+- Any other arbitrary non-`httpx2` `Exception` raised by a caller-supplied custom transport or hook propagates unchanged from direct route calls, is caught as a fatal `LeaseLostError(cause=exc)` inside `hold_lease`'s `_renew_loop` so it never escapes into `task_group`, and is caught as `LeaseReleaseError(cause=exc, timed_out=False)` during `hold_lease`'s exit release so it follows the precedence table and never replaces `body_exc` or escapes raw (Section 8).
 
 #### Identifiers, path-segment encoding, T60 rules, and URL length
 
@@ -498,7 +498,7 @@ Mechanical guarantees across both `asyncio` and `trio`:
   - If any attempt succeeds, `held.expires_at` updates and normal `renew_interval` pacing resumes.
 - **Fatal renew failures (exhaustive rule):** **Every `Exception` that is not retryable is fatal immediately** — including every non-retryable `PachinkoError` (such as `LeaseNotActiveError`, `LeaseNotYoursError`, `BadRequestError`, `BodyTooLargeError`, `NotReadyError`, `ProtocolError`, `ClientClosedError`) **and any unexpected `Exception`** raised by a caller-supplied `http_client` hook or custom `sleep`. Any retryable error (`TransportError`, `TransportTimeoutError` including `attempt_scope` expiry, or `RequestTimeoutError`) becomes fatal once all `1 + len(policy.renew_retry_delays)` attempts fail, with the last attempt's exception as `cause`.
 - **Action on fatal renew failure:** `_renew_loop` records `renew_error = LeaseLostError(lease_id=..., consumer_id=..., cause=last_exc)`, calls `body_scope.cancel()`, and returns cleanly without raising into `task_group`.
-- **Release on exit:** After `_renew_loop` finishes, exit `release` is skipped **only** when `isinstance(renew_error.cause, (LeaseNotActiveError, LeaseNotYoursError))` (the two refusals proving the lease already ended or is not owned). In every other case, `hold_lease` sends `self.release(lease_id, consumer_id)` inside `with anyio.CancelScope(shield=True):` and `with anyio.move_on_after(policy.release_timeout):` (default **`5.0`** s, matching the service's 5 s default `--shutdown-grace-ms`). On success, `held.release_result` is set to the returned `ReleaseResult`. Timeout produces `LeaseReleaseError(lease_id=..., consumer_id=..., cause=None, timed_out=True)`; any `PachinkoError` from `release` (including `LeaseNotActiveError` if the lease silently lapsed or the body released it) produces `LeaseReleaseError(lease_id=..., consumer_id=..., cause=exc, timed_out=False)`.
+- **Release on exit:** After `_renew_loop` finishes, exit `release` is skipped **only** when `isinstance(renew_error.cause, (LeaseNotActiveError, LeaseNotYoursError))` (the two refusals proving the lease already ended or is not owned). In every other case, `hold_lease` sends `self.release(lease_id, consumer_id)` inside `with anyio.CancelScope(shield=True):` and `with anyio.move_on_after(policy.release_timeout):` (default **`5.0`** s, matching the service's 5 s default `--shutdown-grace-ms`). On success, `held.release_result` is set to the returned `ReleaseResult`. Timeout produces `LeaseReleaseError(lease_id=..., consumer_id=..., cause=None, timed_out=True)`; any `Exception` from `release` (never catching `BaseException` / `Cancelled` — covering any `PachinkoError`, such as `LeaseNotActiveError` if the lease silently lapsed or the body released it, as well as any unexpected `Exception` from a caller-supplied `http_client` hook or transport) produces `LeaseReleaseError(lease_id=..., consumer_id=..., cause=exc, timed_out=False)`.
 
 #### Exception precedence and `ExceptionGroup`
 
@@ -557,7 +557,7 @@ async with anyio.create_task_group() as tg:
 
 ### 9. CLI conventions
 
-The CLI (`pachinko-client`, implemented in `src/pachinko_client/cli.py`, the sole `anyio.run` caller per [decision 0012](0012-structured-concurrency.md) and isolated from `import pachinko_client` per [decision 0007](0007-typer-out-of-library-import.md)) preserves `--version`, `version`, and `--help` unchanged and adds one command per route.
+The CLI (`pachinko-client`, implemented in `src/pachinko_client/cli.py`, the sole `anyio.run` caller per [decision 0012](0012-structured-concurrency.md) and isolated from `import pachinko_client` per [decision 0007](0007-typer-out-of-library-import.md)) preserves `--version` and `version` output unchanged and adds one command per route. The existing help and usage guarantees in [`docs/specs/client.allium`](../specs/client.allium) (`HelpContent`, `UnknownCommandErrorContent`, and `ColourOptOut`) still hold, while `--help` and bare no-argument output also list the new shared root options and route commands.
 
 #### Shared options, root callback, and `click`-free context passing
 
