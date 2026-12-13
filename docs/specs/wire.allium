@@ -27,6 +27,24 @@ value LeaseId {
     value: String
 }
 
+-- Modelling-only union value representing `LeaseId | str` input to
+-- `WireCodecs.coerce_lease_id` (not a `pachinko_client` public export).
+value LeaseIdInput {
+    input_kind: from_lease_id | from_string
+    lease_id: LeaseId?
+    raw_string: String?
+
+    invariant LeaseIdInputPresent {
+        input_kind = from_lease_id
+            implies lease_id != null and raw_string = null
+    }
+
+    invariant StringInputPresent {
+        input_kind = from_string
+            implies raw_string != null and lease_id = null
+    }
+}
+
 -- Modelling-only union value representing Python's `Exception` type (not a
 -- `pachinko_client` public export). Surface events carry `ExceptionCause`
 -- directly as a value (no rule needs to create it first), wrapping an existing
@@ -85,7 +103,7 @@ contract WireCodecs {
     encode_path_segment: (segment: String) -> String
     validate_identifier: (identifier: String, field: String, allow_empty: Boolean) -> String
     validate_rank: (rank: Integer) -> Integer
-    coerce_lease_id: (raw_lease_id: String) -> LeaseId
+    coerce_lease_id: (lease_id: LeaseIdInput) -> LeaseId
 
     @invariant PathSegmentEncoding
         -- `encode_path_segment` rejects empty strings and strings that cannot
@@ -120,8 +138,11 @@ contract WireCodecs {
         -- hexadecimal UUID strings (`8-4-4-4-12`), rejecting empty, upper-case,
         -- mixed-case, unhyphenated, non-hex, and trailing-newline strings with
         -- `InvalidArgumentError`. Version and variant bits are intentionally
-        -- unchecked so well-formed non-v7 UUIDs reach the service. Malformed
-        -- `lease_id` strings in service responses raise `ProtocolError`.
+        -- unchecked so well-formed non-v7 UUIDs reach the service.
+        -- `coerce_lease_id` accepts either an existing `LeaseId` (returning it
+        -- unchanged) or a `String` (validating and wrapping it in `LeaseId`).
+        -- Malformed `lease_id` strings in service responses raise
+        -- `ProtocolError`.
 }
 
 ------------------------------------------------------------
