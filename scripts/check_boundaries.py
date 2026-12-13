@@ -18,8 +18,41 @@ PYTHON_SUFFIXES: frozenset[str] = frozenset({".py", ".pyi"})
 _INTERFACE_EXPOSE_RE = re.compile(r"(?ms)(^\[\[interfaces\]\]\n.*?^expose\s*=\s*)\[.*?\]")
 
 
-def replace_interface_expose(cfg_text: str, new_expose: list[str]) -> str:
-    """Replace the `[[interfaces]]` `expose = [...]` array in `tach.toml` text."""
+def _interface_expose_list(cfg_text: str) -> list[str]:
+    """Parse `tach.toml` via `tomllib` and return the `pachinko_client` interface `expose` list."""
+    parsed = tomllib.loads(cfg_text)
+    raw_interfaces = parsed.get("interfaces")
+    if not isinstance(raw_interfaces, list) or not raw_interfaces:
+        msg = "boundaries: could not locate [[interfaces]] section in tach.toml"
+        raise ValueError(msg)
+    for entry in raw_interfaces:
+        if not isinstance(entry, dict):
+            continue
+        from_modules = entry.get("from")
+        if isinstance(from_modules, list) and "pachinko_client" in from_modules:
+            expose = entry.get("expose")
+            if isinstance(expose, list) and all(isinstance(item, str) for item in expose):
+                return list(expose)
+            msg = "boundaries: [[interfaces]] expose must be a list of strings in tach.toml"
+            raise ValueError(msg)
+    msg = "boundaries: could not locate [[interfaces]] entry for pachinko_client in tach.toml"
+    raise ValueError(msg)
+
+
+def replace_interface_expose(
+    cfg_text: str,
+    new_expose: list[str],
+    *,
+    require_version: bool = False,
+) -> str:
+    """Parse `tach.toml` `[[interfaces]]` and rewrite its `expose = [...]` array."""
+    current_expose = _interface_expose_list(cfg_text)
+    if require_version and (not current_expose or "__version__" not in current_expose):
+        msg = (
+            "boundaries: positive control expected non-empty [[interfaces]] expose list "
+            "containing '__version__'"
+        )
+        raise ValueError(msg)
     if not new_expose:
         rendered = "[]"
     else:
@@ -307,22 +340,17 @@ def _control_interface_enforcement(tach_bin: str, repo_root: Path, base_tmp: Pat
     expose_copy = _prepare_throwaway(repo_root, base_tmp / "interface-expose-required")
     cfg_text = (expose_copy / "tach.toml").read_text(encoding="utf-8")
     try:
-        emptied_cfg = replace_interface_expose(cfg_text, [])
+        emptied_cfg = replace_interface_expose(cfg_text, [], require_version=True)
     except ValueError as exc:
         errors.append(str(exc))
     else:
-        if emptied_cfg == cfg_text:
+        (expose_copy / "tach.toml").write_text(emptied_cfg, encoding="utf-8")
+        rc_exp, out_exp = _run_tach(tach_bin, expose_copy, "check")
+        if rc_exp != EXPECTED_FAILURE_EXIT or "pachinko_client.__version__" not in out_exp:
             errors.append(
-                "boundaries: positive control expected non-empty [[interfaces]] expose list"
+                "boundaries: positive control (unexposed __version__ in CLI) did not fail "
+                f"(exit={rc_exp}):\n{out_exp.strip()}"
             )
-        else:
-            (expose_copy / "tach.toml").write_text(emptied_cfg, encoding="utf-8")
-            rc_exp, out_exp = _run_tach(tach_bin, expose_copy, "check")
-            if rc_exp != EXPECTED_FAILURE_EXIT or "pachinko_client.__version__" not in out_exp:
-                errors.append(
-                    "boundaries: positive control (unexposed __version__ in CLI) did not fail "
-                    f"(exit={rc_exp}):\n{out_exp.strip()}"
-                )
 
     return errors
 

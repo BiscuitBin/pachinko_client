@@ -300,6 +300,76 @@ def test_suite_fails_when_equal_repr_parametrized_row_skips_one_backend(tmp_path
     assert "trio" in proc.stdout + proc.stderr
 
 
+def test_suite_fails_on_ambiguous_hyphen_and_asyncio_prefixed_param_ids(tmp_path: Path) -> None:
+    """Hyphen collisions (`('a-b','c')` vs `('a','b-c')`) and `asyncio-` IDs cannot mask skips."""
+    _write_proxy_conftest(tmp_path)
+
+    hyphen_dir = tmp_path / "hyphen"
+    hyphen_dir.mkdir()
+    _write_proxy_conftest(hyphen_dir)
+    (hyphen_dir / "test_hyphen.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize(('left', 'right'), [('a-b', 'c'), ('a', 'b-c')])\n"
+        "async def test_hyphen(left: str, right: str, anyio_backend_name: str) -> None:\n"
+        "    if left == 'a' and right == 'b-c' and anyio_backend_name == 'trio':\n"
+        "        pytest.skip('skipping colliding hyphen row on trio')\n",
+        encoding="utf-8",
+    )
+    proc_hyphen = _run_pytest_on(hyphen_dir)
+    assert proc_hyphen.returncode != 0
+    assert "trio" in proc_hyphen.stdout + proc_hyphen.stderr
+
+    prefix_dir = tmp_path / "prefix"
+    prefix_dir.mkdir()
+    _write_proxy_conftest(prefix_dir)
+    (prefix_dir / "test_prefix.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('label', ['asyncio-x', 'x'])\n"
+        "async def test_prefix(label: str, anyio_backend_name: str) -> None:\n"
+        "    if label == 'asyncio-x' and anyio_backend_name == 'asyncio':\n"
+        "        pytest.skip('skipping asyncio-prefixed row on asyncio')\n",
+        encoding="utf-8",
+    )
+    proc_prefix = _run_pytest_on(prefix_dir)
+    assert proc_prefix.returncode != 0
+    assert "asyncio" in proc_prefix.stdout + proc_prefix.stderr
+
+    good_dir = tmp_path / "both_good"
+    good_dir.mkdir()
+    _write_proxy_conftest(good_dir)
+    (good_dir / "test_both_good.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize(('left', 'right'), [('a-b', 'c'), ('a', 'b-c')])\n"
+        "async def test_hyphen_ok(left: str, right: str) -> None:\n"
+        "    assert left and right\n\n"
+        "@pytest.mark.parametrize('label', ['asyncio-x', 'x'])\n"
+        "async def test_prefix_ok(label: str) -> None:\n"
+        "    assert label\n",
+        encoding="utf-8",
+    )
+    proc_good = _run_pytest_on(good_dir)
+    assert proc_good.returncode == 0, f"{proc_good.stdout}\n{proc_good.stderr}"
+
+    unbalanced_dir = tmp_path / "unbalanced"
+    unbalanced_dir.mkdir()
+    _write_proxy_conftest(unbalanced_dir)
+    conftest_path = unbalanced_dir / "conftest.py"
+    conftest_path.write_text(
+        conftest_path.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    items[:] = [it for it in items if '[trio' not in it.nodeid]\n",
+        encoding="utf-8",
+    )
+    (unbalanced_dir / "test_unbalanced.py").write_text(
+        "async def test_only_asyncio_collected() -> None:\n    assert True\n",
+        encoding="utf-8",
+    )
+    proc_unbalanced = _run_pytest_on(unbalanced_dir)
+    assert proc_unbalanced.returncode != 0
+    assert "unbalanced backend counts" in proc_unbalanced.stdout + proc_unbalanced.stderr
+
+
 @pytest.mark.parametrize(
     "backends",
     [

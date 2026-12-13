@@ -33,15 +33,16 @@ _BACKEND_CLASS_NAMES: dict[str, str] = {
     "TrioBackend": "trio",
 }
 
-LogicalTestKey = tuple[str, str, str]
+AsyncFuncKey = tuple[str, str]
 
 
 @dataclass
 class _BackendAuditState:
-    """Per-session record of expected async tests, ran backends, and policy violations."""
+    """Per-session record of expected async items, executed backends, and policy violations."""
 
-    expected: dict[LogicalTestKey, str] = field(default_factory=dict)
-    executed: dict[LogicalTestKey, set[str]] = field(default_factory=dict)
+    items_expected: dict[int, tuple[str, str]] = field(default_factory=dict)
+    items_executed: dict[int, str] = field(default_factory=dict)
+    func_backend_counts: dict[AsyncFuncKey, dict[str, int]] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
 
 
@@ -72,38 +73,6 @@ def _is_async_test_item(item: pytest.Item) -> bool:
         return False
     target = inspect.unwrap(item.obj)
     return inspect.iscoroutinefunction(target)
-
-
-def _strip_backend_from_callspec_id(callspec_id: str, backend_param: object) -> str:
-    """Remove the single `anyio_backend` segment from pytest's unique `callspec.id`."""
-    backend_id = (
-        str(backend_param[0])
-        if isinstance(backend_param, tuple) and backend_param
-        else str(backend_param)
-    )
-    if callspec_id == backend_id:
-        return ""
-    if callspec_id.startswith(f"{backend_id}-"):
-        return callspec_id.removeprefix(f"{backend_id}-")
-    if callspec_id.endswith(f"-{backend_id}"):
-        return callspec_id.removesuffix(f"-{backend_id}")
-    if f"-{backend_id}-" in callspec_id:
-        return callspec_id.replace(f"-{backend_id}-", "-", 1)
-    return callspec_id
-
-
-def _logical_key(item: pytest.Function) -> LogicalTestKey | None:
-    callspec = getattr(item, "callspec", None)
-    if callspec is None:
-        return None
-    backend_param = callspec.params.get("anyio_backend")
-    param_id = (
-        _strip_backend_from_callspec_id(callspec.id, backend_param)
-        if backend_param is not None
-        else callspec.id
-    )
-    parent_id = item.parent.nodeid if item.parent is not None else ""
-    return (parent_id, item.originalname, param_id)
 
 
 def _check_namespace_for_overrides(obj: object, label: str, errors: list[str]) -> None:
@@ -143,15 +112,19 @@ def _inspect_item(item: pytest.Item, state: _BackendAuditState) -> None:
         return
 
     assert isinstance(item, pytest.Function)
-    key = _logical_key(item)
     callspec = getattr(item, "callspec", None)
     backend = callspec.params.get("anyio_backend") if callspec is not None else None
-    if key is None or not isinstance(backend, str) or backend not in EXPECTED_BACKENDS:
+    if not isinstance(backend, str) or backend not in EXPECTED_BACKENDS:
         state.errors.append(
             f"{item.nodeid}: async test did not bind shared anyio_backend ({backend!r})"
         )
         return
-    state.expected.setdefault(key, f"{key[0]}::{key[1]}")
+    item_id = id(item)
+    if item_id not in state.items_expected:
+        state.items_expected[item_id] = (item.nodeid, backend)
+        parent_id = item.parent.nodeid if item.parent is not None else ""
+        counts = state.func_backend_counts.setdefault((parent_id, item.originalname), {})
+        counts[backend] = counts.get(backend, 0) + 1
 
 
 def _collect_leaked_coroutines(errors: list[str]) -> None:
@@ -255,11 +228,9 @@ def pytest_runtest_makereport(
     if call.when == "call":
         item.stash[_CALL_PASSED_KEY] = report.passed and not hasattr(report, "wasxfail")
         if _is_async_test_item(item) and not report.skipped:
-            assert isinstance(item, pytest.Function)
-            key = _logical_key(item)
             actual_backend = item.stash.get(_ACTUAL_BACKEND_KEY, None)
-            if key is not None and actual_backend is not None:
-                _state(item.session).executed.setdefault(key, set()).add(actual_backend)
+            if actual_backend is not None:
+                _state(item.session).items_executed[id(item)] = actual_backend
     return report
 
 
@@ -270,13 +241,20 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     errors = list(dict.fromkeys(state.errors))
 
     if not session.shouldstop and not session.config.option.collectonly:
-        for key, label in state.expected.items():
-            ran = state.executed.get(key, set())
-            missing = sorted(EXPECTED_BACKENDS - ran)
-            if missing:
+        for item_id, (nodeid, expected_backend) in state.items_expected.items():
+            actual_backend = state.items_executed.get(item_id)
+            if actual_backend != expected_backend:
                 errors.append(
-                    f"async test {label} did not execute on all backends "
-                    f"(ran={sorted(ran)}, missing={missing})"
+                    f"async test {nodeid} did not execute on expected backend "
+                    f"{expected_backend!r} (ran={actual_backend!r})"
+                )
+        for (parent_id, orig_name), counts in state.func_backend_counts.items():
+            asyncio_count = counts.get("asyncio", 0)
+            trio_count = counts.get("trio", 0)
+            if asyncio_count == 0 or trio_count == 0 or asyncio_count != trio_count:
+                errors.append(
+                    f"async test {parent_id}::{orig_name} has unbalanced backend counts "
+                    f"(asyncio={asyncio_count}, trio={trio_count})"
                 )
         _collect_leaked_coroutines(errors)
 

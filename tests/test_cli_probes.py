@@ -371,129 +371,147 @@ class _ExitCodeCase:
     key: type[PachinkoError] | _DataOutcome | None
     expected_code: int
     stream: str
-    expected_error: str | None
+    expected_json: dict[str, object]
     trigger: Callable[[respx2.MockRouter], _CliResult]
-    status_code: int | None = None
 
 
 UNIFIED_EXIT_CODE_CASES: list[_ExitCodeCase] = [
-    _ExitCodeCase(_DataOutcome.OK, 0, "stdout", None, _trigger_readyz_204),
+    _ExitCodeCase(_DataOutcome.OK, 0, "stdout", {"ready": True}, _trigger_readyz_204),
     _ExitCodeCase(
         InvalidArgumentError,
         2,
         "stderr",
-        "invalid_argument",
+        {
+            "error": "invalid_argument",
+            "message": "Missing required --base-url option or PACHINKO_BASE_URL.",
+        },
         _trigger_missing_base_url,
     ),
-    _ExitCodeCase(_DataOutcome.NOT_READY, 3, "stdout", None, _trigger_readyz_503),
+    _ExitCodeCase(
+        _DataOutcome.NOT_READY,
+        3,
+        "stdout",
+        {"ready": False, "message": "starting"},
+        _trigger_readyz_503,
+    ),
     _ExitCodeCase(
         TransportError,
         10,
         "stderr",
-        "transport_error",
+        {
+            "error": "transport_error",
+            "message": "HTTP transport error during GET /healthz: down",
+        },
         _trigger_healthz_side_effect(httpx2.ConnectError("down")),
     ),
     _ExitCodeCase(
         TransportTimeoutError,
         11,
         "stderr",
-        "transport_timeout",
+        {
+            "error": "transport_timeout",
+            "message": "HTTP transport timeout during GET /healthz: slow",
+        },
         _trigger_healthz_side_effect(httpx2.ReadTimeout("slow")),
     ),
-    _ExitCodeCase(ProtocolError, 12, "stderr", "protocol_error", _trigger_bad_healthz, 200),
+    _ExitCodeCase(
+        ProtocolError,
+        12,
+        "stderr",
+        {
+            "error": "protocol_error",
+            "status_code": 200,
+            "message": "Expected exact raw bytes b'ok' from GET /healthz.",
+        },
+        _trigger_bad_healthz,
+    ),
     _ExitCodeCase(
         BadRequestError,
         20,
         "stderr",
-        "bad_request",
+        {"error": "bad_request", "status_code": 400, "message": "wire detail"},
         _trigger_refusal(400, "bad_request"),
-        400,
     ),
     _ExitCodeCase(
         EqualRankError,
         21,
         "stderr",
-        "equal_rank",
+        {"error": "equal_rank", "status_code": 409, "message": "wire detail"},
         _trigger_refusal(409, "equal_rank"),
-        409,
     ),
     _ExitCodeCase(
         LeaseNotActiveError,
         22,
         "stderr",
-        "lease_not_active",
+        {"error": "lease_not_active", "status_code": 409, "message": "wire detail"},
         _trigger_refusal(409, "lease_not_active"),
-        409,
     ),
     _ExitCodeCase(
         LeaseNotYoursError,
         23,
         "stderr",
-        "lease_not_yours",
+        {"error": "lease_not_yours", "status_code": 403, "message": "wire detail"},
         _trigger_refusal(403, "lease_not_yours"),
-        403,
     ),
     _ExitCodeCase(
         RecordNotHeldError,
         24,
         "stderr",
-        "record_not_held",
+        {"error": "record_not_held", "status_code": 404, "message": "wire detail"},
         _trigger_refusal(404, "record_not_held"),
-        404,
     ),
     _ExitCodeCase(
         MarkConflictError,
         25,
         "stderr",
-        "mark_conflict",
+        {"error": "mark_conflict", "status_code": 409, "message": "wire detail"},
         _trigger_refusal(409, "mark_conflict"),
-        409,
     ),
     _ExitCodeCase(
         TooManyRowsError,
         26,
         "stderr",
-        "too_many_rows",
+        {"error": "too_many_rows", "status_code": 413, "message": "wire detail"},
         _trigger_refusal(413, "too_many_rows"),
-        413,
     ),
     _ExitCodeCase(
         PayloadTooLargeError,
         27,
         "stderr",
-        "payload_too_large",
+        {"error": "payload_too_large", "status_code": 413, "message": "wire detail"},
         _trigger_refusal(413, "payload_too_large"),
-        413,
     ),
     _ExitCodeCase(
         BodyTooLargeError,
         28,
         "stderr",
-        "body_too_large",
+        {"error": "body_too_large", "status_code": 413, "message": "wire detail"},
         _trigger_refusal(413, "body_too_large"),
-        413,
     ),
     _ExitCodeCase(
         NotReadyError,
         29,
         "stderr",
-        "not_ready",
+        {"error": "not_ready", "status_code": 503, "message": "wire detail"},
         _trigger_refusal(503, "not_ready"),
-        503,
     ),
     _ExitCodeCase(
         RequestTimeoutError,
         30,
         "stderr",
-        "request_timeout",
+        {"error": "request_timeout", "status_code": 408, "message": "wire detail"},
         _trigger_refusal(408, "request_timeout"),
-        408,
     ),
     _ExitCodeCase(
         PullTimeoutError,
         31,
         "stderr",
-        "request_timeout",
+        {
+            "error": "request_timeout",
+            "status_code": 408,
+            "message": "busy",
+            "consumer_id": "worker-7",
+        },
         _trigger_direct_exception(
             PullTimeoutError(
                 status_code=HTTPStatus.REQUEST_TIMEOUT,
@@ -502,20 +520,19 @@ UNIFIED_EXIT_CODE_CASES: list[_ExitCodeCase] = [
                 consumer_id="worker-7",
             )
         ),
-        408,
     ),
     _ExitCodeCase(
         None,
         EXIT_INTERNAL_ERROR,
         "stderr",
-        "internal_error",
+        {"error": "internal_error", "message": "closed"},
         _trigger_direct_exception(ClientClosedError("closed")),
     ),
     _ExitCodeCase(
         None,
         EXIT_INTERNAL_ERROR,
         "stderr",
-        "internal_error",
+        {"error": "internal_error", "message": "unexpected"},
         _trigger_healthz_side_effect(RuntimeError("unexpected")),
     ),
 ]
@@ -525,21 +542,10 @@ def _assert_case_output(case: _ExitCodeCase, result: _CliResult) -> None:
     assert result.exit_code == case.expected_code, (case, result.output)
     if case.stream == "stdout":
         assert result.stderr == ""
-        payload = _parse_single_utf8_json_line(result.stdout)
-        expected = (
-            {"ready": True}
-            if case.key is _DataOutcome.OK
-            else {"ready": False, "message": "starting"}
-        )
-        assert payload == expected
+        assert _parse_single_utf8_json_line(result.stdout) == case.expected_json
         return
     assert result.stdout == ""
-    payload = _parse_single_utf8_json_line(result.stderr)
-    assert payload["error"] == case.expected_error
-    if case.status_code is not None:
-        assert payload["status_code"] == case.status_code
-    if case.key is PullTimeoutError:
-        assert payload["consumer_id"] == "worker-7"
+    assert _parse_single_utf8_json_line(result.stderr) == case.expected_json
 
 
 def test_unified_error_exit_codes_table_and_all_outcomes(

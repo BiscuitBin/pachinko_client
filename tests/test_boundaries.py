@@ -730,6 +730,23 @@ def test_positive_controls_fail_when_tach_config_is_weakened(
     assert errors, f"weakening {label!r} went undetected"
 
 
+def test_positive_controls_catch_multiline_empty_interface_expose(tmp_path: Path) -> None:
+    """Multi-line empty `expose` array is caught by tomllib parsing in positive controls."""
+    mod = _load_check_boundaries()
+    mini_repo = _copy_package_shape(tmp_path / "mini-multiline-empty-expose")
+    tach_bin = _tach_bin()
+
+    cfg_path = mini_repo / "tach.toml"
+    original_cfg = cfg_path.read_text(encoding="utf-8")
+    emptied_one_line = mod.replace_interface_expose(original_cfg, [])
+    multiline_empty = emptied_one_line.replace("expose = []", "expose = [\n]", 1)
+    assert multiline_empty != emptied_one_line
+    cfg_path.write_text(multiline_empty, encoding="utf-8")
+
+    errors = mod.check_positive_controls(tach_bin, mini_repo)
+    assert any("non-empty [[interfaces]] expose" in err for err in errors), errors
+
+
 def _extract_hook_block(config_text: str, hook_id: str) -> dict[str, str]:
     """Extract key-value fields from one hook entry in `.pre-commit-config.yaml`."""
     lines = config_text.splitlines()
