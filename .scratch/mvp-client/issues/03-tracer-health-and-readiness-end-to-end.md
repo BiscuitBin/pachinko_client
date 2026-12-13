@@ -239,3 +239,20 @@ Every async test uses the shared `anyio_backend` fixture with no local parametri
           8. `tests/test_boundaries.py` CLI exact-imports control (`test_cli_imports_exposed_symbols_explicitly_and_expose_enforces_them`) — add an unapproved import or submodule import in `cli.py`, or clear `expose`, fail, restore, pass.
           9. `tests/test_boundaries.py` verbatim `tach.toml` control (`test_tach_toml_matches_documented_configuration`) — alter `tach.toml` or `docs/boundaries.md` by one byte, fail, restore, pass.
           10. `scripts/check_boundaries.py` & `tests/test_boundaries.py` throwaway controls (`_control_library_imports_cli`, `_control_undeclared_external`, `_control_ignore_directives`, and corresponding tests) — weaken `exclude`, `depends_on`, `ignore_type_checking_imports`, `root_module`, `unused_ignore_directives`, or `require_ignore_directive_reasons` in `tach.toml`, fail, restore, pass.
+
+## Hand-back
+
+### Review table
+
+| ID | Reviewer | Moment | Finding | Disposition |
+| --- | --- | --- | --- | --- |
+| DA1 | Astra | design | `coerce_lease_id` must accept `LeaseId` or `str` (decision 0018 Section 4), but `docs/specs/wire.allium` gave its parameter as `String` and the plan had no `LeaseId` success case. | fixed in `06e3871` (`docs/specs/wire.allium` adds modelling-only `LeaseIdInput`, updates `WireCodecs.coerce_lease_id` and `@invariant LeaseIdShapeCheck`) and `1667cc8` (`test_codecs.py` `LeaseId` success cases and updated spec confirmation) |
+| DA2 | Astra | design | `tests/test_wheel_smoke.py` version-mismatch stub kept `__all__ = ["__version__"]`, masking a removed version check via the `__all__` error text (and eager-import stub risked the same trap). | fixed in `1667cc8` (keep real `__init__.py` from built wheel in both tests, mutate only `__version__` or prepend only `import {cli_dep}`, and assert exact metadata-mismatch / eager-import messages) |
+| DA3 | Astra | design | Custom `httpx2` transport fakes violate the Pact/`respx2`-only HTTP double rule, and a caller-supplied transport cannot test owned-client close. | fixed in `1667cc8` (all transport, `InvalidURL`, hook, and foreign-exception cases go through `respx2` side effects or `event_hooks`; added internal `_shielded_aclose` helper tested with a non-HTTP `_FakeCloseable` plus separate real owned-client `is_closed` tests) |
+| DN1 | Neon | design | Same blocker as DA3: no custom `httpx2` transport fakes; test shielded close + `checkpoint_if_cancelled` via an internal closeable helper and prove owned-client `__aexit__` close separately on normal, raised, and cancelled bodies. | fixed in `1667cc8` (same fix as DA3) |
+| DA4 | Astra | design | Step 7 omitted the real finish (`just check`, merging `main`, handback and code reviews, and the three fail-then-pass proofs with each moved control listed). | fixed in `1667cc8` (step 7 now names builder local checks and manager-owned finish with `MANAGER TO RUN` and enumerates all 10 moved control groups to weaken and restore) |
+| DN2 | Neon | design | Same finding as DA4: step 7 must name `just check`, `main` brought in by merge, handback review, code review, and the three fail-then-pass proofs (run by manager) listing each moved control. | fixed in `1667cc8` (same fix as DA4) |
+
+### Spec divergence
+
+- **`docs/specs/wire.allium` (amended first in `06e3871`):** `WireCodecs.coerce_lease_id` previously declared `(raw_lease_id: String) -> LeaseId`, diverging from decision 0018 Section 4 (`coerce_lease_id(lease_id: LeaseId | str) -> LeaseId`). Added modelling-only `value LeaseIdInput` (`from_lease_id | from_string`), changed the signature to `coerce_lease_id: (lease_id: LeaseIdInput) -> LeaseId`, and updated `@invariant LeaseIdShapeCheck`. `just spec-gate`: `MANAGER TO RUN`.
