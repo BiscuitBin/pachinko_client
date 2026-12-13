@@ -35,7 +35,7 @@ _BACKEND_CLASS_NAMES: dict[str, str] = {
 }
 
 AsyncFuncKey = tuple[str, str]
-ParamRowKey = tuple[tuple[str, int], ...]
+ParamRowKey = tuple[str, ...]
 
 
 @dataclass
@@ -104,6 +104,19 @@ def _check_namespace_for_overrides(obj: object, label: str, errors: list[str]) -
                 )
 
 
+def _extract_param_row_key(callspec: object, backend: str) -> ParamRowKey | None:
+    """Return the ordered non-backend pytest id tuple from `callspec._idlist`, or `None`."""
+    raw_idlist = getattr(callspec, "_idlist", None)
+    if not isinstance(raw_idlist, list) or not all(isinstance(part, str) for part in raw_idlist):
+        return None
+    parts = list(raw_idlist)
+    try:
+        parts.remove(backend)
+    except ValueError:
+        return None
+    return tuple(parts)
+
+
 def _inspect_item(item: pytest.Item, state: _BackendAuditState) -> None:
     for marker in item.iter_markers(name="parametrize"):
         raw = marker.args[0] if marker.args else marker.kwargs.get("argnames")
@@ -124,18 +137,17 @@ def _inspect_item(item: pytest.Item, state: _BackendAuditState) -> None:
             f"{item.nodeid}: async test did not bind shared anyio_backend ({backend!r})"
         )
         return
+    row = _extract_param_row_key(callspec, backend)
+    if row is None:
+        state.errors.append(
+            f"{item.nodeid}: async test callspec._idlist is missing or lacks backend {backend!r}"
+        )
+        return
     item_id = id(item)
     if item_id not in state.items_expected:
         state.retained_items.append(item)
         state.items_expected[item_id] = (item.nodeid, backend)
         parent_id = item.parent.nodeid if item.parent is not None else ""
-        row: ParamRowKey = tuple(
-            sorted(
-                (name, id(val))
-                for name, val in callspec.params.items()
-                if name not in PROTECTED_FIXTURE_NAMES
-            )
-        )
         by_backend = state.func_backend_rows.setdefault((parent_id, item.originalname), {})
         by_backend.setdefault(backend, Counter())[row] += 1
 

@@ -395,6 +395,82 @@ def test_suite_fails_on_ambiguous_hyphen_and_asyncio_prefixed_param_ids(tmp_path
     assert "mismatched backend rows" in proc_mismatched.stdout + proc_mismatched.stderr
 
 
+def test_equal_value_param_ids_and_stacked_ids_are_distinguished_by_idlist(
+    tmp_path: Path,
+) -> None:
+    """Rows sharing a value but differing in pytest id (cold/warm) must run on both backends."""
+    skewed_dir = tmp_path / "cold_warm_skewed"
+    skewed_dir.mkdir()
+    _write_proxy_conftest(skewed_dir)
+    skewed_conftest = skewed_dir / "conftest.py"
+    skewed_conftest.write_text(
+        skewed_conftest.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if it.nodeid.endswith('[asyncio-cold]') or it.nodeid.endswith('[trio-warm]')\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    (skewed_dir / "test_cold_warm.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize(\n"
+        "    'val',\n"
+        "    [pytest.param(1, id='cold'), pytest.param(1, id='warm')],\n"
+        ")\n"
+        "async def test_equal_val(val: int) -> None:\n"
+        "    assert val == 1\n",
+        encoding="utf-8",
+    )
+    proc_skewed = _run_pytest_on(skewed_dir)
+    assert proc_skewed.returncode != 0
+    assert "mismatched backend rows" in proc_skewed.stdout + proc_skewed.stderr
+
+    stacked_dir = tmp_path / "stacked_ok"
+    stacked_dir.mkdir()
+    _write_proxy_conftest(stacked_dir)
+    (stacked_dir / "test_stacked.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('a', [pytest.param(1, id='cold'), pytest.param(1, id='warm')])\n"
+        "@pytest.mark.parametrize(\n"
+        "    'b',\n"
+        "    [\n"
+        "        pytest.param('t', id='trio'),\n"
+        "        pytest.param('ax', id='asyncio-x'),\n"
+        "        pytest.param('c', id='cold'),\n"
+        "        pytest.param('w', id='warm'),\n"
+        "    ],\n"
+        ")\n"
+        "async def test_stacked(a: int, b: str) -> None:\n"
+        "    assert a == 1 and b\n",
+        encoding="utf-8",
+    )
+    proc_stacked = _run_pytest_on(stacked_dir)
+    assert proc_stacked.returncode == 0, f"{proc_stacked.stdout}\n{proc_stacked.stderr}"
+
+    missing_dir = tmp_path / "missing_idlist"
+    missing_dir.mkdir()
+    _write_proxy_conftest(missing_dir)
+    missing_conftest = missing_dir / "conftest.py"
+    missing_conftest.write_text(
+        missing_conftest.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    for it in items:\n"
+        + "        if hasattr(it, 'callspec') and hasattr(it.callspec, '_idlist'):\n"
+        + "            delattr(it.callspec, '_idlist')\n",
+        encoding="utf-8",
+    )
+    (missing_dir / "test_missing.py").write_text(
+        "async def test_no_idlist() -> None:\n    assert True\n",
+        encoding="utf-8",
+    )
+    proc_missing = _run_pytest_on(missing_dir)
+    assert proc_missing.returncode != 0
+    assert "_idlist" in proc_missing.stdout + proc_missing.stderr
+
+
 @pytest.mark.parametrize(
     "backends",
     [
