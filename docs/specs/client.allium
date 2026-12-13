@@ -491,14 +491,16 @@ surface WireRefusalMappingSurface {
         -- other `httpx2.RequestError` maps to `TransportError`,
         -- `httpx2.StreamError` (for example from a caller response hook
         -- reading, iterating, or closing an unread body) maps to
-        -- `TransportError` (CLI exit `10`), an `idna` codec error when
-        -- encoding a host maps to `TransportError` on both `asyncio` and
-        -- `trio`, `httpx2.InvalidURL` maps to `InvalidArgumentError`, and
+        -- `TransportError` (CLI exit `10`), a `UnicodeError` from the
+        -- transport's socket host resolution (for an unencodable base URL or
+        -- proxy host) maps to `TransportError` on both `asyncio` and `trio`,
+        -- `httpx2.InvalidURL` maps to `InvalidArgumentError`, and
         -- `httpx2.HTTPStatusError` from a caller-supplied hook maps to
         -- `ProtocolError` (each chained as `__cause__`). Any other
-        -- non-`httpx2` exception from a caller-supplied transport or hook —
-        -- including a `UnicodeError` raised by a caller hook rather than the
-        -- `idna` codec — propagates unchanged from direct route calls. Wire
+        -- non-`httpx2` exception from a caller-supplied transport, `respx2`
+        -- side effect, or hook — including any `UnicodeError` (whether UTF-8
+        -- or `idna`) raised outside `httpcore2` socket resolution — propagates
+        -- unchanged from direct route calls. Wire
         -- JSON responses are decoded strictly as UTF-8 from raw response bytes
         -- regardless of any `Content-Type` `charset` header (invalid UTF-8
         -- fails closed with `ProtocolError`). Extra unknown JSON fields on 200
