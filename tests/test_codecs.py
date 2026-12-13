@@ -3,9 +3,14 @@
 """Unit tests for shared wire codecs, strict JSON helpers, and timeout/status types."""
 
 from enum import StrEnum
+from http import HTTPStatus
 from typing import cast
 
+import httpx2
 import pytest
+import respx2
+
+from pachinko_client import PachinkoClient
 
 from pachinko_client._codecs import (
     MAX_RANK,
@@ -311,3 +316,32 @@ def test_client_timeout_rejects_invalid_phase_values(bad_phase: object) -> None:
     """ClientTimeout rejects bool, non-numeric, non-finite, and non-positive phase timeouts."""
     with pytest.raises(InvalidArgumentError):
         ClientTimeout(read=cast("float | None", bad_phase))
+
+
+@pytest.mark.parametrize(
+    ("base_url", "segment", "expected_raw_path"),
+    [
+        ("http://pachinko.invalid", ".", b"/consumers/%2E/pull"),
+        ("http://pachinko.invalid", "..", b"/consumers/%2E%2E/pull"),
+        ("http://pachinko.invalid/api/v1", ".", b"/api/v1/consumers/%2E/pull"),
+        ("http://pachinko.invalid/api/v1", "..", b"/api/v1/consumers/%2E%2E/pull"),
+    ],
+)
+async def test_dot_segments_survive_url_normalization_over_respx2(
+    respx2_router: respx2.MockRouter,
+    base_url: str,
+    segment: str,
+    expected_raw_path: bytes,
+) -> None:
+    """`.` and `..` encoded as `%2E` and `%2E%2E` arrive intact on the wire through respx2."""
+    encoded = encode_path_segment(segment)
+    route_path = f"/consumers/{encoded}/pull"
+    route = respx2_router.post(f"{base_url}{route_path}").respond(HTTPStatus.OK, json={})
+
+    async with PachinkoClient(base_url) as client:
+        response = await client._request("POST", route_path)
+
+    assert response.status_code == HTTPStatus.OK
+    assert route.call_count == 1
+    sent_request: httpx2.Request = route.calls[0].request
+    assert sent_request.url.raw_path == expected_raw_path

@@ -4,13 +4,17 @@
 
 import json
 
+import httpx2
 import pytest
+import respx2
 
+from pachinko_client import PachinkoClient
 from pachinko_client._errors import (
     BODY_EXCERPT_MAX_CHARS,
     BadRequestError,
     BodyTooLargeError,
     EqualRankError,
+    InvalidArgumentError,
     LeaseNotActiveError,
     LeaseNotYoursError,
     MarkConflictError,
@@ -23,6 +27,8 @@ from pachinko_client._errors import (
     RefusalError,
     RequestTimeoutError,
     TooManyRowsError,
+    TransportError,
+    TransportTimeoutError,
 )
 from pachinko_client._refusals import REFUSAL_MAP, decode_refusal
 
@@ -153,3 +159,206 @@ def test_decode_refusal_truncates_body_excerpt_at_256_chars() -> None:
     assert exc_info.value.status_code == HTTP_SERVICE_UNAVAILABLE
     assert exc_info.value.body_excerpt is not None
     assert len(exc_info.value.body_excerpt) == BODY_EXCERPT_MAX_CHARS
+
+
+BASE_URL = "http://pachinko.invalid"
+HTTP_CREATED = 201
+HTTP_FOUND = 302
+HTTP_TEMPORARY_REDIRECT = 307
+HTTP_NOT_FOUND = 404
+HTTP_URI_TOO_LONG = 414
+
+
+@pytest.mark.parametrize(("status_code", "code", "exc_cls"), EXPECTED_REFUSAL_ROWS)
+async def test_client_refusal_decoder_table_through_respx2(
+    respx2_router: respx2.MockRouter,
+    status_code: int,
+    code: str,
+    exc_cls: type[RefusalError],
+) -> None:
+    """Every row of the 11-row Errors table raises its typed RefusalError via respx2."""
+    route = respx2_router.get(f"{BASE_URL}/healthz").respond(
+        status_code,
+        json={"error": code, "message": f"detail for {code}"},
+    )
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(exc_cls) as exc_info:
+            await client.healthz()
+    assert type(exc_info.value) is exc_cls
+    assert not isinstance(exc_info.value, PullTimeoutError)
+    assert exc_info.value.status_code == status_code
+    assert exc_info.value.code == code
+    assert exc_info.value.message == f"detail for {code}"
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("status_code", "body", "content_type"),
+    [
+        (HTTP_BAD_REQUEST, '{"error": "unknown_code", "message": "x"}', "application/json"),
+        (HTTP_CONFLICT, '{"error": "bad_request", "message": "wrong"}', "application/json"),
+        (HTTP_BAD_GATEWAY, "<html>bad gateway</html>", "text/html"),
+        (HTTP_BAD_REQUEST, '{"message": "no error key"}', "application/json"),
+        (HTTP_NOT_FOUND, "", "text/plain"),
+        (HTTP_URI_TOO_LONG, "", "text/plain"),
+        (HTTP_INTERNAL_SERVER_ERROR, "", "text/plain"),
+        (HTTP_CREATED, "created", "text/plain"),
+        (HTTP_FOUND, "", "text/plain"),
+        (HTTP_TEMPORARY_REDIRECT, "", "text/plain"),
+    ],
+)
+async def test_client_fails_closed_on_protocol_violations_through_respx2(
+    respx2_router: respx2.MockRouter,
+    status_code: int,
+    body: str,
+    content_type: str,
+) -> None:
+    """Unknown codes, wrong statuses, non-JSON, missing error, and unexpected statuses fail closed."""
+    headers = {"Content-Type": content_type}
+    if status_code in {HTTP_FOUND, HTTP_TEMPORARY_REDIRECT}:
+        headers["Location"] = f"{BASE_URL}/redirected"
+    route = respx2_router.get(f"{BASE_URL}/healthz").respond(
+        status_code,
+        content=body.encode("utf-8"),
+        headers=headers,
+    )
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(ProtocolError) as exc_info:
+            await client.healthz()
+    assert exc_info.value.status_code == status_code
+    assert route.call_count == 1
+
+
+async def test_client_maps_transport_errors_through_respx2(
+    respx2_router: respx2.MockRouter,
+) -> None:
+    """ConnectError, ReadTimeout, ConnectTimeout, and closed connections map cleanly."""
+    connect_exc = httpx2.ConnectError("connection refused")
+    respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=connect_exc)
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(TransportError) as err:
+            await client.healthz()
+    assert type(err.value) is TransportError
+    assert err.value.__cause__ is connect_exc
+
+    read_timeout_exc = httpx2.ReadTimeout("timed out reading")
+    respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=read_timeout_exc)
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(TransportTimeoutError) as timeout_err:
+            await client.healthz()
+    assert isinstance(timeout_err.value, TransportError)
+    assert timeout_err.value.__cause__ is read_timeout_exc
+
+    connect_timeout_exc = httpx2.ConnectTimeout("timed out connecting")
+    respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=connect_timeout_exc)
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(TransportTimeoutError) as connect_timeout_err:
+            await client.healthz()
+    assert connect_timeout_err.value.__cause__ is connect_timeout_exc
+
+    closed_exc = httpx2.RemoteProtocolError("server disconnected without sending a response")
+    respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=closed_exc)
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(TransportError) as closed_err:
+            await client.healthz()
+    assert type(closed_err.value) is TransportError
+    assert closed_err.value.__cause__ is closed_exc
+
+    read_err_exc = httpx2.ReadError("connection reset by peer")
+    respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=read_err_exc)
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(TransportError) as read_err:
+            await client.healthz()
+    assert type(read_err.value) is TransportError
+    assert read_err.value.__cause__ is read_err_exc
+
+
+async def test_client_maps_invalid_url_http_status_hook_and_propagates_foreign_exc(
+    respx2_router: respx2.MockRouter,
+) -> None:
+    """InvalidURL -> InvalidArgumentError; hook HTTPStatusError -> ProtocolError; foreign passes."""
+    invalid_url_exc = httpx2.InvalidURL("URL too long")
+    respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=invalid_url_exc)
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(InvalidArgumentError) as inv_err:
+            await client.healthz()
+    assert inv_err.value.__cause__ is invalid_url_exc
+
+    async def _raise_for_status(response: httpx2.Response) -> None:
+        await response.aread()
+        response.raise_for_status()
+
+    respx2_router.get(f"{BASE_URL}/healthz").respond(
+        HTTP_INTERNAL_SERVER_ERROR,
+        text="upstream failure",
+    )
+    async with httpx2.AsyncClient(event_hooks={"response": [_raise_for_status]}) as supplied:
+        async with PachinkoClient(BASE_URL, http_client=supplied) as client:
+            with pytest.raises(ProtocolError) as proto_err:
+                await client.healthz()
+    assert proto_err.value.status_code == HTTP_INTERNAL_SERVER_ERROR
+    assert proto_err.value.body_excerpt == "upstream failure"
+    assert isinstance(proto_err.value.__cause__, httpx2.HTTPStatusError)
+
+    respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=ValueError("foreign boom"))
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(ValueError, match="foreign boom"):
+            await client.healthz()
+
+    async def _foreign_hook(_response: httpx2.Response) -> None:
+        msg = "hook foreign boom"
+        raise KeyError(msg)
+
+    respx2_router.get(f"{BASE_URL}/healthz").respond(200, content=b"ok")
+    async with httpx2.AsyncClient(event_hooks={"response": [_foreign_hook]}) as supplied:
+        async with PachinkoClient(BASE_URL, http_client=supplied) as client:
+            with pytest.raises(KeyError, match="hook foreign boom"):
+                await client.healthz()
+
+
+async def test_no_automatic_retry_on_408_503_or_transport_failure(
+    respx2_router: respx2.MockRouter,
+) -> None:
+    """408 request_timeout, 503 not_ready, and transport errors are never retried automatically."""
+    route_408 = respx2_router.get(f"{BASE_URL}/healthz").respond(
+        HTTP_REQUEST_TIMEOUT,
+        json={"error": "request_timeout", "message": "busy"},
+    )
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(RequestTimeoutError):
+            await client.healthz()
+    assert route_408.call_count == 1
+
+    route_503_healthz = respx2_router.get(f"{BASE_URL}/healthz").respond(
+        HTTP_SERVICE_UNAVAILABLE,
+        json={"error": "not_ready", "message": "stopping"},
+    )
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(NotReadyError):
+            await client.healthz()
+    assert route_503_healthz.call_count == 1
+
+    route_503_readyz = respx2_router.get(f"{BASE_URL}/readyz").respond(
+        HTTP_SERVICE_UNAVAILABLE,
+        json={"error": "not_ready", "message": "starting"},
+    )
+    async with PachinkoClient(BASE_URL) as client:
+        status = await client.readyz()
+    assert status.ready is False
+    assert route_503_readyz.call_count == 1
+
+    route_conn = respx2_router.get(f"{BASE_URL}/healthz").mock(
+        side_effect=httpx2.ConnectError("down"),
+    )
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(TransportError):
+            await client.healthz()
+    assert route_conn.call_count == 1
+
+    route_timeout = respx2_router.get(f"{BASE_URL}/healthz").mock(
+        side_effect=httpx2.ReadTimeout("slow"),
+    )
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(TransportTimeoutError):
+            await client.healthz()
+    assert route_timeout.call_count == 1
