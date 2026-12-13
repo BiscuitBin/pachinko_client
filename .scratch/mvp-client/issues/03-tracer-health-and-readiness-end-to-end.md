@@ -326,10 +326,13 @@ Every async test uses the shared `anyio_backend` fixture with no local parametri
 | 5N2 | Neon | handback round 5 | Same finding as 5A1: skewed suites using `pytest.HIDDEN_PARAM` exited `0` under id-based matching. | fixed in `a51b904` (same fix as 5A1) |
 | 6A1 | Astra | handback round 6 | Rows from two separate `pytest_generate_tests` generations of the same function (`--keep-duplicates` with the same file twice and a counter-parametrized `value`) merged, letting a skewed subset keeping only `(asyncio, 1)` and `(trio, 2)` exit `0`. | fixed in `d01fc52` (`pytest_generate_tests` tags each generation with `generation = len(generated)` before its loop and stores `(callspec, generation, row)`; `AsyncFuncKey` includes `generation` so each generation is balanced on its own while session-finish omits `generation` from its label; added unfiltered 4-item and skewed `--keep-duplicates` controls in `tests/test_structured_concurrency.py`) |
 | 6A2 | Astra | handback round 6 | A nested `conftest.py` whose own `@pytest.hookimpl(wrapper=True, tryfirst=True)` `pytest_generate_tests` parametrizes after its `yield` is rejected. | rebutted (the suite fails loudly with `has no parameter rows recorded at generation` instead of passing unchecked, nothing in this repository does this, and parametrizing in a plain `pytest_generate_tests` hook works) |
-| 6N1 | Neon | handback round 6 | Empty-argname `parametrize` with `usefixtures` marks inside `pytest.param`. | rebutted (pytest 9.2.0 refuses `usefixtures` inside `pytest.param`, so the suite given cannot be collected) |
+| 6N1 | Neon | handback round 6 | Empty-argname `parametrize` with `usefixtures` marks inside `pytest.param`. | not fixed, known limit (first rebutted because pytest 9.2.0 refuses `usefixtures` inside `pytest.param`; round 7 showed the gap is real with other marks or none, see 7A1) |
 | 6N2 | Neon | handback round 6 | `_extract_generation_row` dropped all `PROTECTED_FIXTURE_NAMES`, so a module-level `metafunc.parametrize("anyio_backend_name", ["a", "b"], indirect=True)` keeping only `[a-asyncio]` and `[b-trio]` exited `0`. | fixed in `d01fc52` (`_extract_generation_row` excludes only `"anyio_backend"`, leaving non-backend fixtures in the row key; added skewed `anyio_backend_name` control asserting `mismatched backend rows` in `tests/test_structured_concurrency.py`) |
 | 6N3 | Neon | handback round 6 | Same finding as 6A2: a nested `conftest.py` whose own `wrapper=True, tryfirst=True` `pytest_generate_tests` parametrizes after its `yield` is rejected. | rebutted (same reason as 6A2) |
-| 6N4 | Neon | handback round 6 | Strict mode with a marker added late. | rebutted (the manager ran the scenario and it exits `0`) |
+| 6N4 | Neon | handback round 6 | Strict mode with a marker added late. | not fixed, known limit (first rebutted on a run that had not entered strict mode, because `pytest.ini` still set `auto`; see 7A3) |
+| 7A1, 7N1 | Astra, Neon | handback round 7 | `parametrize((), ...)` adds no index, so its cases share one row key, and choosing `[asyncio-case_a]` with `[trio-case_b]` exits `0`. The 6N1 rebuttal was wrong. Astra rated it minor, Neon major. | not fixed, known limit (reproduced; `main`'s audit at `a87318a` does the same. A full run, which is what `just check` does, runs every case on both backends. Nothing in this repository parametrizes without argument names) |
+| 7A2 | Astra | handback round 7 | 6A2 and 6N3 are still a valid suite rejected. | not fixed, known limit (agreed, for the reasons in 6A2: it fails loudly, nothing here does it, and a plain hook works) |
+| 7A3, 7N2 | Astra, Neon | handback round 7 | In real strict mode (`-o anyio_mode=strict`), a test marked `anyio` during collection is rejected, though it runs on both backends. The 6N4 rebuttal was wrong. | not fixed, known limit (reproduced; it fails loudly with `has no parameter rows recorded at generation`, and `pytest.ini` pins `anyio_mode = auto`) |
 
 Note: the `typos` gate finding at `0384eac` (a non-ASCII test literal in `tests/test_codecs.py` whose ASCII prefix triggered `typos`) was fixed in `a1408bd` by switching to `"é"` -> `"%C3%A9"` and `"日本"` -> `"%E6%97%A5%E6%9C%AC"` without adding any `_typos.toml` exception.
 
@@ -395,7 +398,7 @@ Facts stated in upstream `docs/reference/http-api.md` at `2df967e` (citing only 
   - CLI runner, root options, unified `ERROR_EXIT_CODES`, probes, and M8: `ddea663` (red) -> `1771f4f` (green).
   - Boundaries, `docs/boundaries.md`, wheel smoke, and docs: `95c4014` (red) -> `b0bde06` (green).
   - M9–M16 fixes: `df9d524` (red) -> `9cfa9dc` (green) and `d08a9e5` (M11 `//x` update).
-- **Manager's full gate:** `just check` exited `0` with the worktree unchanged on every commit a review read, and on the final ones: `508bdc2` and `e3015c1` (258 tests each, before any code), `2b7cd5e` (576 tests), `b6842c6` (628), `396c794` (650), and `573cb7e` (665 tests, 98.72% coverage), the last commit that changes code. The commit after it changes only this ticket file.
+- **Manager's full gate:** `just check` exited `0` with the worktree unchanged on every commit a review read, and on the final ones: `508bdc2` and `e3015c1` (258 tests each, before any code), `2b7cd5e` (576 tests), `b6842c6` (628), `396c794` (650), `e159746` (665), `27c6ec8` (677), `adaaf5f` (681), and `86168e4` (683 tests, 98.72% coverage). The last commit that changes `src/` is `550a2c1`, and the last that changes any code is `d01fc52`, a test-only fix that the `86168e4` run includes. The commit after `86168e4` changes only this ticket file; the manager ran the gate on it before pushing, and the pull request's CI runs on it too.
 - **Other Python versions:** the local gate runs on Python 3.15. The manager also ran the library tests (`tests/test_client.py`, `test_codecs.py`, `test_refusals.py`, `test_respx2.py`) at `573cb7e` on 3.11, 3.12, 3.13 and 3.14: 363 passed on each. The CLI, Pact and wheel tests need compiled dependencies that were not cached for those versions, so those were not run there. The pull request's CI runs the full gate on 3.11, 3.14 and 3.15; nothing runs them on 3.12 or 3.13.
 
 #### Fail-then-pass evidence (manager, in a scratch clone with its own environment)
@@ -429,7 +432,7 @@ At `573cb7e` restored:
 2 passed
 ```
 
-**Moved and changed controls.** All at `573cb7e`, each weakened as described, then restored:
+**Moved and changed controls.** All at `573cb7e`, each weakened as described, then restored. `src/`, `tach.toml` and `scripts/` have not changed since:
 
 | What was weakened | Weakened | Restored |
 | --- | --- | --- |
@@ -452,12 +455,24 @@ At `573cb7e` restored:
 | `tests/conftest.py`: the row key as at `9cde7c7` | 2 failed | 2 passed |
 | `tests/conftest.py`: the row key as at `9cfa9dc` | 1 failed, 1 passed | 2 passed |
 
+**Both-backends audit, final controls.** All of `tests/test_structured_concurrency.py` at `86168e4`, with `tests/conftest.py` put back to each earlier version of the audit (with an empty `pytest_generate_tests` added where the version had none, because the controls import it), then restored:
+
+| Audit as at | Weakened | Restored |
+| --- | --- | --- |
+| `2fd9e91` (ids, backend removed by value) | 7 failed, 29 passed | 36 passed |
+| `2e4599c` (ids, backend removed by position) | 6 failed, 30 passed | 36 passed |
+| `a51b904` (row indices, generations merged) | 2 failed, 34 passed | 36 passed |
+
 ### Process notes
 
-- **Reviews:** `design` at `508bdc2`; `handback` at `2b7cd5e` by Astra, Neon and the `code-review` skill; then two more `handback` rounds by Astra and Neon, scoped to the fixes, at `b6842c6` and `396c794`. Every run exited `0`, wrote its review first time and left the worktree unchanged. All findings are fixed except HN2, which is rebutted: the hosts it names were run and none raised.
-- **Not independently reviewed:** the round 3 fixes (`75aab04`, `550a2c1`, `2fd9e91`). The manager read them, and measured the host rule on Python 3.11 to 3.15 with both backends before the builder wrote it, because rounds 2 and 3 each found a fault in a design the manager had suggested.
+- **Reviews:** `design` at `508bdc2`; `handback` at `2b7cd5e` by Astra, Neon and the `code-review` skill; then six more `handback` rounds by Astra and Neon, each scoped to the fixes before it, at `b6842c6`, `396c794`, `e159746`, `27c6ec8`, `adaaf5f` and `86168e4`. Every run exited `0`, wrote its review first time and left the worktree unchanged. Rounds 4 to 7 ran after the pull request was opened, while its merge was on hold.
+- **Round 7, the last:** neither reviewer found a fault in the code of `d01fc52`. Both showed that the manager had wrongly rebutted 6N1 and 6N4. The manager reproduced both, corrected the two rows, and changed no code.
+- **Findings not fixed:** HN2 is rebutted (the hosts it names were run and none raised). 6A2 with 6N3, 6N1 and 6N4 are real and are left as known limits, below.
+- **Why the both-backends audit took so many rounds:** rounds 2 to 6 each found a fault in how it matched rows, and the designs were the manager's, not the builder's. The versions up to `2e4599c` matched rows by value or by pytest id, and neither identifies a row. From `a51b904` it uses pytest's own row index for each parameter. Only this test gate was affected: no round after 3 found a fault in `src/`.
+- **A control that proved nothing:** the missing-`_idlist` control added in `2fd9e91` passed only because pytest crashed on it. `a51b904` replaced it with one that asserts the audit's own message.
+- **Known limits of the both-backends audit:** the manager chose to stop here, because no test in this repository can reach any of these today. One can pass an uneven run: choosing single tests by id from a `parametrize` with no argument names (7A1), which `main`'s audit also missed. Two reject a valid suite with a clear message: parametrizing after the `yield` in a nested `tryfirst` wrapper around `pytest_generate_tests` (6A2), and adding the `anyio` mark during collection in strict mode (7A3).
 - **`main`:** it stayed at `a87318a` throughout, so there was nothing to bring in. The manager's brief replaces the rebase with a merge, because a live remote builder rules out a force-push.
-- **Risk, `callspec._idlist`:** the both-backends audit reads this private pytest attribute. If a pytest upgrade removes it, the suite fails and says so, rather than passing without the check.
+- **Risk, pytest internals:** the both-backends audit reads the private `Metafunc._calls`, and relies on pytest filling `CallSpec.indices` before the `pytest_generate_tests` hook returns. pytest is pinned to 9.2.0. If an upgrade removes either, every async test fails with `has no parameter rows recorded at generation`, rather than passing without the check.
 - **Risk, host errors:** mapping an unencodable host on `trio` depends on the module names `httpcore2` and `socket` in the traceback. If an `httpx2` upgrade renames its transport package, the tests for those hosts fail on `trio`.
 - **Builder:** remote Antigravity agent, model `gemini-4-neon-high`, one session, no relaunch. The manager renamed its Rex session by mistake at the start and restored the name at once. It accepted its workspace trust prompt once, as the brief allows.
 - **Authorization:** the maintainer authorized pushing this branch and opening its pull request on 2026-12-11.
