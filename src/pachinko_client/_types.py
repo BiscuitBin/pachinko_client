@@ -16,8 +16,13 @@ def _validate_timeout_phase(value: float | None, *, phase: str) -> None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         msg = f"ClientTimeout.{phase} must be a positive finite number or None."
         raise InvalidArgumentError(msg)
-    if not math.isfinite(value) or value <= 0:
-        msg = f"ClientTimeout.{phase} must be a positive finite number, got {value!r}."
+    try:
+        is_finite = math.isfinite(value)
+    except OverflowError as exc:
+        msg = f"ClientTimeout.{phase} must be a positive finite number."
+        raise InvalidArgumentError(msg) from exc
+    if not is_finite or value <= 0:
+        msg = f"ClientTimeout.{phase} must be a positive finite number."
         raise InvalidArgumentError(msg)
 
 

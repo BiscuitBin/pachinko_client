@@ -270,7 +270,7 @@ class PachinkoClient:
             raise InvalidArgumentError(msg) from exc
         except httpx2.HTTPStatusError as exc:
             status_code = exc.response.status_code
-            excerpt = truncate_body_excerpt(exc.response.text)
+            excerpt = _response_body_excerpt(exc.response)
             msg = f"HTTP status error raised by response hook ({status_code}): {exc}"
             raise ProtocolError(msg, status_code=status_code, body_excerpt=excerpt) from exc
         except RuntimeError as exc:
@@ -288,7 +288,7 @@ class PachinkoClient:
         """Decode a non-2xx wire response into a `RefusalError` or raise `ProtocolError`."""
         return decode_refusal(
             response.status_code,
-            response.text,
+            response.content,
             pull_consumer_id=pull_consumer_id,
         )
 
@@ -302,7 +302,7 @@ class PachinkoClient:
             raise ProtocolError(
                 msg,
                 status_code=response.status_code,
-                body_excerpt=response.text,
+                body_excerpt=_response_body_excerpt(response),
             )
         raise self._decode_refusal(response)
 
@@ -315,17 +315,22 @@ class PachinkoClient:
                 raise ProtocolError(
                     msg,
                     status_code=response.status_code,
-                    body_excerpt=response.text,
+                    body_excerpt=_response_body_excerpt(response),
                 )
             return ReadinessStatus(ready=True, message=None)
         if response.status_code == HTTPStatus.SERVICE_UNAVAILABLE:
-            refusal = decode_refusal(response.status_code, response.text)
+            refusal = decode_refusal(response.status_code, response.content)
             if isinstance(refusal, NotReadyError):
                 return ReadinessStatus(ready=False, message=refusal.message)
             msg = f"Unexpected HTTP 503 refusal {refusal.code!r} from GET /readyz."
             raise ProtocolError(
                 msg,
                 status_code=response.status_code,
-                body_excerpt=response.text,
+                body_excerpt=_response_body_excerpt(response),
             )
         raise self._decode_refusal(response)
+
+
+def _response_body_excerpt(response: httpx2.Response) -> str | None:
+    """Decode raw response bytes with UTF-8 replacement for bounded `ProtocolError` excerpts."""
+    return truncate_body_excerpt(response.content.decode("utf-8", errors="replace"))

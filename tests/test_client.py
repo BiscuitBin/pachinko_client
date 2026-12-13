@@ -116,7 +116,7 @@ def test_base_url_rejects_invalid_values(bad_url: object) -> None:
     ],
 )
 def test_client_rejects_invalid_timeout_values(bad_timeout: object) -> None:
-    """PachinkoClient refuses timeout=None, bools, non-positive, huge-int, and non-finite values."""
+    """PachinkoClient refuses None, bools, non-positive, huge-int, and non-finite timeouts."""
     with pytest.raises(InvalidArgumentError):
         PachinkoClient(BASE_URL, timeout=cast("ClientTimeout | float", bad_timeout))
 

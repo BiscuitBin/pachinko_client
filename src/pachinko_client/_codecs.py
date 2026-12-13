@@ -91,7 +91,7 @@ def validate_rank(rank: int) -> int:
         msg = "rank must be an int, not bool or another type."
         raise InvalidArgumentError(msg)
     if raw < MIN_RANK or raw > MAX_RANK:
-        msg = f"rank {raw} is outside signed 64-bit range [{MIN_RANK}, {MAX_RANK}]."
+        msg = f"rank is outside signed 64-bit range [{MIN_RANK}, {MAX_RANK}]."
         raise InvalidArgumentError(msg)
     return raw
 
@@ -121,12 +121,18 @@ def coerce_lease_id(lease_id: LeaseId | str) -> LeaseId:
     return LeaseId(lease_id)
 
 
-def parse_json_object(body_text: str, *, status_code: int) -> dict[str, object]:
-    """Parse `body_text` as a JSON object or fail closed with `ProtocolError`."""
-    excerpt = truncate_body_excerpt(body_text)
+def parse_json_object(body_bytes: bytes, *, status_code: int) -> dict[str, object]:
+    """Decode raw UTF-8 `body_bytes` as a JSON object or fail closed with `ProtocolError`."""
+    excerpt = truncate_body_excerpt(body_bytes.decode("utf-8", errors="replace"))
+    try:
+        body_text = body_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        msg = f"Expected valid UTF-8 JSON object in HTTP {status_code} response body."
+        raise ProtocolError(msg, status_code=status_code, body_excerpt=excerpt) from exc
     try:
         parsed: object = json.loads(body_text)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
+        # json.JSONDecodeError subclasses ValueError; ValueError also covers int-digit limits.
         msg = f"Expected JSON object in HTTP {status_code} response body."
         raise ProtocolError(msg, status_code=status_code, body_excerpt=excerpt) from exc
     if not isinstance(parsed, dict):

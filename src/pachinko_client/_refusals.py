@@ -40,13 +40,13 @@ REFUSAL_MAP: dict[tuple[int, str], type[RefusalError]] = {
 
 def decode_refusal(
     status_code: int,
-    body_text: str,
+    body_bytes: bytes,
     *,
     pull_consumer_id: str | None = None,
 ) -> RefusalError:
-    """Decode a non-2xx wire refusal into its typed `RefusalError` subclass."""
-    excerpt = truncate_body_excerpt(body_text)
-    obj = parse_json_object(body_text, status_code=status_code)
+    """Decode a non-2xx wire refusal from raw UTF-8 bytes into its typed `RefusalError`."""
+    excerpt = truncate_body_excerpt(body_bytes.decode("utf-8", errors="replace"))
+    obj = parse_json_object(body_bytes, status_code=status_code)
     code = require_str_field(obj, "error", status_code=status_code, body_excerpt=excerpt)
     message = require_str_field(obj, "message", status_code=status_code, body_excerpt=excerpt)
     exc_cls = REFUSAL_MAP.get((status_code, code))
