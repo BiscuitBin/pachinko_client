@@ -626,9 +626,16 @@ def test_smoke_strips_hostile_proxy_env_vars_for_probe(
 
 
 @pytest.mark.parametrize(
-    ("label", "healthz_body"),
+    ("label", "healthz_body", "expected_error"),
     [
-        ("exits-zero", "        raise SystemExit(0)\n"),
+        (
+            "exits-zero",
+            (
+                '        sys.stderr.write(\'{"error": "transport_error", "message": "x"}\\n\')\n'
+                "        raise SystemExit(0)\n"
+            ),
+            "pachinko-client healthz offline probe exited 0, expected 10",
+        ),
         (
             "writes-stdout",
             (
@@ -636,6 +643,7 @@ def test_smoke_strips_hostile_proxy_env_vars_for_probe(
                 '        sys.stderr.write(\'{"error": "transport_error", "message": "x"}\\n\')\n'
                 "        raise SystemExit(10)\n"
             ),
+            "pachinko-client healthz offline probe wrote to stdout",
         ),
     ],
 )
@@ -644,6 +652,7 @@ def test_smoke_fails_when_probe_exits_zero_or_writes_stdout(
     tmp_path: Path,
     label: str,
     healthz_body: str,
+    expected_error: str,
 ) -> None:
     """A wheel whose `healthz` probe exits 0 or writes to stdout fails the CLI smoke check."""
     _dist_dir, wheel, _sdist = built_dist
@@ -673,7 +682,7 @@ def test_smoke_fails_when_probe_exits_zero_or_writes_stdout(
     )
     result = _run_smoke("--wheel", str(broken))
     assert result.returncode != 0, result.stdout + result.stderr
-    assert "healthz" in result.stderr
+    assert expected_error in result.stderr, result.stderr
 
 
 def test_smoke_fails_on_broken_cli_even_with_source_tree_on_pythonpath(
