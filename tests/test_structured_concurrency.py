@@ -471,6 +471,101 @@ def test_equal_value_param_ids_and_stacked_ids_are_distinguished_by_idlist(
     assert "_idlist" in proc_missing.stdout + proc_missing.stderr
 
 
+_SESSION_FIXTURES_AC = (
+    "import pytest\n\n"
+    "@pytest.fixture(scope='session', params=['asyncio', 'cold'])\n"
+    "def first(request: pytest.FixtureRequest) -> str:\n"
+    "    return str(request.param)\n\n"
+    "@pytest.fixture(scope='session', params=['cold', 'asyncio'])\n"
+    "def second(request: pytest.FixtureRequest) -> str:\n"
+    "    return str(request.param)\n\n"
+    "async def test_pair(first: str, second: str) -> None:\n"
+    "    assert first and second\n"
+)
+
+
+def test_session_fixtures_asyncio_cold_valid_product_passes(tmp_path: Path) -> None:
+    """Valid full product first=[asyncio, cold], second=[cold, asyncio] passes."""
+    _write_proxy_conftest(tmp_path)
+    (tmp_path / "test_valid_ac.py").write_text(_SESSION_FIXTURES_AC, encoding="utf-8")
+    proc = _run_pytest_on(tmp_path)
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+
+def test_session_fixtures_asyncio_cold_skewed_subset_fails_mismatched_rows(
+    tmp_path: Path,
+) -> None:
+    """Keeping only [asyncio-cold-asyncio] and [cold-asyncio-trio] fails with mismatched rows."""
+    _write_proxy_conftest(tmp_path)
+    conftest_path = tmp_path / "conftest.py"
+    conftest_path.write_text(
+        conftest_path.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if it.nodeid.endswith('[asyncio-cold-asyncio]')\n"
+        + "        or it.nodeid.endswith('[cold-asyncio-trio]')\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_skewed_ac.py").write_text(_SESSION_FIXTURES_AC, encoding="utf-8")
+    proc = _run_pytest_on(tmp_path)
+    assert proc.returncode != 0, f"{proc.stdout}\n{proc.stderr}"
+    assert "mismatched backend rows" in proc.stdout + proc.stderr
+
+
+def test_session_fixtures_asyncio_trio_valid_product_passes(tmp_path: Path) -> None:
+    """Valid full product first=[asyncio, trio], second=[trio, asyncio] passes."""
+    _write_proxy_conftest(tmp_path)
+    (tmp_path / "test_valid_at.py").write_text(
+        "import pytest\n\n"
+        "@pytest.fixture(scope='session', params=['asyncio', 'trio'])\n"
+        "def first(request: pytest.FixtureRequest) -> str:\n"
+        "    return str(request.param)\n\n"
+        "@pytest.fixture(scope='session', params=['trio', 'asyncio'])\n"
+        "def second(request: pytest.FixtureRequest) -> str:\n"
+        "    return str(request.param)\n\n"
+        "async def test_pair(first: str, second: str) -> None:\n"
+        "    assert first and second\n",
+        encoding="utf-8",
+    )
+    proc = _run_pytest_on(tmp_path)
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+
+def test_session_fixtures_ambiguous_backend_position_fails_closed(tmp_path: Path) -> None:
+    """Keeping only [asyncio-a-asyncio] and [trio-a-trio] fails closed on ambiguous position."""
+    _write_proxy_conftest(tmp_path)
+    conftest_path = tmp_path / "conftest.py"
+    conftest_path.write_text(
+        conftest_path.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if it.nodeid.endswith('[asyncio-a-asyncio]')\n"
+        + "        or it.nodeid.endswith('[trio-a-trio]')\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_ambiguous.py").write_text(
+        "import pytest\n\n"
+        "@pytest.fixture(scope='session', params=['asyncio', 'trio'])\n"
+        "def first(request: pytest.FixtureRequest) -> str:\n"
+        "    return str(request.param)\n\n"
+        "@pytest.fixture(scope='session', params=['a', 'b'])\n"
+        "def second(request: pytest.FixtureRequest) -> str:\n"
+        "    return str(request.param)\n\n"
+        "async def test_pair(first: str, second: str) -> None:\n"
+        "    assert first and second\n",
+        encoding="utf-8",
+    )
+    proc = _run_pytest_on(tmp_path)
+    assert proc.returncode != 0, f"{proc.stdout}\n{proc.stderr}"
+    assert "backend id position cannot be determined" in proc.stdout + proc.stderr
+
+
 @pytest.mark.parametrize(
     "backends",
     [
