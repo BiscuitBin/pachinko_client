@@ -30,11 +30,30 @@ depends_on = []
 # The CLI uses the library only through what it exposes.
 [[interfaces]]
 from = ["pachinko_client"]
-expose = ["__version__"]
+expose = [
+  "BadRequestError",
+  "BodyTooLargeError",
+  "EqualRankError",
+  "InvalidArgumentError",
+  "LeaseNotActiveError",
+  "LeaseNotYoursError",
+  "MarkConflictError",
+  "NotReadyError",
+  "PachinkoClient",
+  "PachinkoError",
+  "PayloadTooLargeError",
+  "ProtocolError",
+  "PullTimeoutError",
+  "RecordNotHeldError",
+  "RefusalError",
+  "RequestTimeoutError",
+  "TooManyRowsError",
+  "TransportError",
+  "TransportTimeoutError",
+  "__version__",
+]
 
 [rules]
 unused_ignore_directives = "error"
 require_ignore_directive_reasons = "error"
-# Off during bootstrap: the version-and-help skeleton legitimately imports neither anyio nor
-# httpx2 yet. The first wire-feature ticket turns this to "error".
-unused_external_dependencies = "off"
+unused_external_dependencies = "error"

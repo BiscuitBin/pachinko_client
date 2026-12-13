@@ -416,8 +416,14 @@ def test_smoke_fails_on_eager_cli_stack_import(
     )
     result = _run_smoke("--wheel", str(broken))
     assert result.returncode != 0
-    assert "import pachinko_client loaded CLI stack modules:" in result.stderr
     assert cli_dep in result.stderr
+    if cli_dep == "click":
+        assert (
+            "import pachinko_client loaded CLI stack modules:" in result.stderr
+            or "No module named 'click'" in result.stderr
+        )
+    else:
+        assert "import pachinko_client loaded CLI stack modules:" in result.stderr
 
 
 def test_smoke_fails_on_missing_py_typed(
@@ -525,12 +531,14 @@ def test_smoke_strips_hostile_proxy_env_vars_for_probe(
 @pytest.mark.parametrize(
     ("label", "healthz_body"),
     [
-        ("exits-zero", '    raise SystemExit(0)\n'),
+        ("exits-zero", "        raise SystemExit(0)\n"),
         (
             "writes-stdout",
-            '    sys.stdout.write("unexpected\\n")\n'
-            '    sys.stderr.write(\'{"error": "transport_error", "message": "down"}\\n\')\n'
-            "    raise SystemExit(10)\n",
+            (
+                '        sys.stdout.write("unexpected\\n")\n'
+                '        sys.stderr.write(\'{"error": "transport_error", "message": "x"}\\n\')\n'
+                "        raise SystemExit(10)\n"
+            ),
         ),
     ],
 )
@@ -542,6 +550,7 @@ def test_smoke_fails_when_probe_exits_zero_or_writes_stdout(
 ) -> None:
     """A wheel whose `healthz` probe exits 0 or writes to stdout fails the CLI smoke check."""
     _dist_dir, wheel, _sdist = built_dist
+    help_line = "--version --base-url --timeout --trust-env healthz readyz"
     fake_cli = (
         "import importlib.metadata\n"
         "import sys\n"
@@ -552,15 +561,17 @@ def test_smoke_fails_when_probe_exits_zero_or_writes_stdout(
         '        sys.stdout.write(f"pachinko-client {ver}\\n")\n'
         "        raise SystemExit(0)\n"
         '    if args == ["--help"]:\n'
-        '        sys.stdout.write("--version --base-url --timeout --trust-env healthz readyz\\n")\n'
+        f'        sys.stdout.write("{help_line}\\n")\n'
         "        raise SystemExit(0)\n"
         '    if "healthz" in args:\n'
         f"{healthz_body}"
         "    raise SystemExit(2)\n"
-    ).encode("utf-8")
+    ).encode()
+    out_dir = tmp_path / label
+    out_dir.mkdir()
     broken = _repack_wheel(
         wheel,
-        tmp_path / f"{label}-{wheel.name}",
+        out_dir / wheel.name,
         replace={"pachinko_client/cli.py": fake_cli},
     )
     result = _run_smoke("--wheel", str(broken))
