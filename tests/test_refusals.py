@@ -385,6 +385,13 @@ async def test_client_maps_invalid_url_http_status_hook_and_propagates_foreign_e
 
 
 @pytest.mark.parametrize(
+    "target_base_url",
+    [
+        pytest.param(BASE_URL, id="good-host"),
+        pytest.param("http://a..b", id="bad-host"),
+    ],
+)
+@pytest.mark.parametrize(
     "hook_exc",
     [
         pytest.param(UnicodeError("label empty or too long"), id="plain-unicode-error"),
@@ -393,28 +400,46 @@ async def test_client_maps_invalid_url_http_status_hook_and_propagates_foreign_e
             id="utf8-unicode-encode-error",
         ),
         pytest.param(
+            UnicodeDecodeError("utf-8", b"\xff", 0, 1, "hook decode boom"),
+            id="utf8-unicode-decode-error",
+        ),
+        pytest.param(
             UnicodeEncodeError("idna", "x", 0, 1, "hook idna boom"),
             id="idna-unicode-encode-error",
         ),
     ],
 )
-async def test_caller_hook_unicode_error_propagates_unchanged(
-    respx2_router: respx2.MockRouter,
+async def test_caller_request_hook_unicode_error_propagates_unchanged(
+    target_base_url: str,
     hook_exc: UnicodeError,
 ) -> None:
-    """A UnicodeError (even idna) raised by a hook on a good host passes through unchanged."""
+    """Request hooks raising UTF-8 or IDNA UnicodeError pass through on good and bad hosts."""
 
-    async def _bad_unicode_hook(_response: httpx2.Response) -> None:
+    async def _bad_unicode_hook(_request: httpx2.Request) -> None:
         raise hook_exc
 
-    respx2_router.get(f"{BASE_URL}/healthz").respond(200, content=b"ok")
     async with (
-        httpx2.AsyncClient(event_hooks={"response": [_bad_unicode_hook]}) as supplied,
-        PachinkoClient(BASE_URL, http_client=supplied) as client,
+        httpx2.AsyncClient(
+            trust_env=False,
+            event_hooks={"request": [_bad_unicode_hook]},
+        ) as supplied,
+        PachinkoClient(target_base_url, http_client=supplied) as client,
     ):
         with pytest.raises(type(hook_exc)) as exc_info:
             await client.healthz()
     assert exc_info.value is hook_exc
+
+
+async def test_owned_client_respx2_unicode_decode_error_propagates_unchanged(
+    respx2_router: respx2.MockRouter,
+) -> None:
+    """A respx2 side effect raising UnicodeDecodeError on an owned client passes through."""
+    decode_exc = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=decode_exc)
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(UnicodeDecodeError) as exc_info:
+            await client.healthz()
+    assert exc_info.value is decode_exc
 
 
 async def test_no_automatic_retry_on_408_503_or_transport_failure(

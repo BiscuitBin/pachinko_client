@@ -760,3 +760,15 @@ async def test_unencodable_idna_host_raises_transport_error_on_both_backends(
                 await client.healthz()
     assert type(exc_info.value) is TransportError
     assert exc_info.value.__cause__ is not None
+
+
+async def test_supplied_client_with_unencodable_proxy_host_raises_transport_error() -> None:
+    """A supplied client with an unencodable proxy host raises exact chained TransportError."""
+    async with (
+        httpx2.AsyncClient(proxy="http://a..b:8080", trust_env=False) as supplied,
+        PachinkoClient(BASE_URL, http_client=supplied) as client,
+    ):
+        with pytest.raises(TransportError) as exc_info:
+            await client.healthz()
+    assert type(exc_info.value) is TransportError
+    assert exc_info.value.__cause__ is not None

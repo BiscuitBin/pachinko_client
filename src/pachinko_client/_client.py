@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Async HTTP client lifecycle, transport error mapping, and probe methods."""
 
+import socket
 from collections.abc import Mapping
 from enum import Enum
 from http import HTTPStatus
@@ -155,13 +156,26 @@ def _closed_client_error(*, owns_client: bool) -> ClientClosedError:
     return ClientClosedError(msg)
 
 
-def _host_fails_idna(base_url: str) -> bool:
-    """Return True iff `base_url`'s host cannot be encoded with Python's `idna` codec."""
-    host = httpx2.URL(base_url).host
-    try:
-        host.encode("idna")
-    except UnicodeError:
-        return True
+def _is_transport_socket_unicode_error(exc: UnicodeError) -> bool:
+    """Return True iff `exc`'s traceback passes through `httpcore2` into stdlib `socket`.
+
+    Python 3.11 raises plain `UnicodeError` with no cause and no `encodings.idna` frame,
+    3.12 raises plain `UnicodeError`, and 3.13+ raises `UnicodeEncodeError`. Across
+    Python 3.11-3.15 on asyncio and trio, only the `httpcore2` -> stdlib `socket` frame
+    sequence on `exc.__traceback__` is common to all unencodable-host DNS failures.
+    """
+    seen_httpcore2 = False
+    tb = exc.__traceback__
+    while tb is not None:
+        frame_globals = tb.tb_frame.f_globals
+        module_name = frame_globals.get("__name__")
+        if isinstance(module_name, str):
+            top_level = module_name.split(".", maxsplit=1)[0]
+            if top_level == "httpcore2":
+                seen_httpcore2 = True
+            elif seen_httpcore2 and top_level == "socket" and frame_globals is socket.__dict__:
+                return True
+        tb = tb.tb_next
     return False
 
 
@@ -171,9 +185,8 @@ def _map_request_exception(
     request_label: str,
     owns_client: bool,
     client_is_closed: bool,
-    host_fails_idna: bool,
 ) -> PachinkoError | None:
-    """Map an `httpx2` or IDNA codec exception to `PachinkoError`, or return `None` to re-raise."""
+    """Map an `httpx2` or transport socket `UnicodeError` to `PachinkoError`, or `None`."""
     mapped: PachinkoError | None = None
     if client_is_closed and isinstance(
         exc,
@@ -193,7 +206,7 @@ def _map_request_exception(
             status_code=status_code,
             body_excerpt=_response_body_excerpt(exc.response),
         )
-    elif isinstance(exc, UnicodeError) and (owns_client or host_fails_idna):
+    elif isinstance(exc, UnicodeError) and _is_transport_socket_unicode_error(exc):
         mapped = TransportError(f"HTTP transport error during {request_label}: {exc}")
     return mapped
 
@@ -216,7 +229,6 @@ class PachinkoClient:
     ) -> None:
         """Validate configuration and construct a client in the `NEW` lifecycle state."""
         self._base_url: str = _validate_and_normalize_base_url(base_url)
-        self._host_fails_idna: bool = _host_fails_idna(self._base_url)
         self._timeout: ClientTimeout = _coerce_timeout(timeout)
         self._httpx_timeout: httpx2.Timeout = _to_httpx_timeout(self._timeout)
 
@@ -340,7 +352,6 @@ class PachinkoClient:
                 request_label=f"{method} {route_path}",
                 owns_client=owns_client,
                 client_is_closed=http_client.is_closed,
-                host_fails_idna=self._host_fails_idna,
             )
             if mapped is not None:
                 raise mapped from exc
