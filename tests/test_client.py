@@ -693,20 +693,44 @@ async def test_trust_env_invalid_proxy_or_cert_env_raises_invalid_argument_and_s
         assert client.base_url == BASE_URL
 
 
-async def test_trust_env_false_does_not_remap_client_construction_errors(
+@pytest.mark.parametrize(
+    ("env_var", "env_val"),
+    [
+        pytest.param("HTTP_PROXY", "http://127.0.0.1:abc", id="malformed-proxy"),
+        pytest.param("HTTP_PROXY", "ftp://127.0.0.1:8080", id="unsupported-scheme"),
+        pytest.param("HTTP_PROXY", "socks5://127.0.0.1:1080", id="socks-no-socksio"),
+        pytest.param(
+            "SSL_CERT_FILE",
+            "/nonexistent/pachinko-missing-ca.pem",
+            id="missing-ssl-cert-file",
+        ),
+    ],
+)
+async def test_trust_env_false_ignores_bad_proxy_and_cert_env_vars(
+    respx2_router: respx2.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    env_val: str,
 ) -> None:
-    """With trust_env=False, owned client construction errors propagate unchanged."""
+    """With trust_env=False, bad proxy and CA env vars are ignored and healthz succeeds."""
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(env_var, env_val)
 
-    def _boom(*_args: object, **_kwargs: object) -> object:
-        msg = "unexpected constructor failure"
-        raise OSError(msg)
-
-    monkeypatch.setattr(httpx2, "AsyncClient", _boom)
-    client = PachinkoClient(BASE_URL, trust_env=False)
-    with pytest.raises(OSError, match="unexpected constructor failure"):
-        async with client:
-            pytest.fail("constructor error must propagate with trust_env=False")
+    respx2_router.get(f"{BASE_URL}/healthz").respond(HTTP_OK, content=b"ok")
+    async with PachinkoClient(BASE_URL, trust_env=False) as client:
+        assert await client.healthz() == HealthStatus(ok=True)
 
 
 @pytest.mark.parametrize(

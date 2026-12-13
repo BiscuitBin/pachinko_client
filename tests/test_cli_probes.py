@@ -328,6 +328,34 @@ def test_cli_trust_env_invalid_proxy_or_cert_env_exits_two(
     assert isinstance(err["message"], str)
 
 
+def test_cli_no_trust_env_ignores_bad_proxy_env_var(
+    respx2_router: respx2.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With `--no-trust-env`, bad proxy env vars are ignored and `healthz` succeeds."""
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "PACHINKO_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:abc")
+
+    respx2_router.get(f"{BASE_URL}/healthz").respond(HTTPStatus.OK, content=b"ok")
+    res = _runner().invoke(app, ["--base-url", BASE_URL, "--no-trust-env", "healthz"])
+    assert res.exit_code == EXIT_OK, res.output
+    assert res.stderr == ""
+    assert _parse_single_utf8_json_line(res.stdout) == {"ok": True}
+
+
 def test_cli_stream_error_exits_ten(
     respx2_router: respx2.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
