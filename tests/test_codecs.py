@@ -1,0 +1,309 @@
+# Copyright 2026 Steven Cutting
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for shared wire codecs, strict JSON helpers, and timeout/status types."""
+
+from enum import StrEnum
+from typing import cast
+
+import pytest
+
+from pachinko_client._codecs import (
+    MAX_RANK,
+    MIN_RANK,
+    LeaseId,
+    coerce_lease_id,
+    decode_payload,
+    decode_response_lease_id,
+    decode_response_payload,
+    decode_response_rank,
+    encode_path_segment,
+    encode_payload,
+    parse_json_object,
+    require_enum_field,
+    require_int_field,
+    require_list_field,
+    require_non_negative_int_field,
+    require_str_field,
+    validate_identifier,
+    validate_rank,
+)
+from pachinko_client._errors import (
+    BODY_EXCERPT_MAX_CHARS,
+    InvalidArgumentError,
+    ProtocolError,
+    truncate_body_excerpt,
+)
+from pachinko_client._types import (
+    DEFAULT_TIMEOUT,
+    ClientTimeout,
+    HealthStatus,
+    ReadinessStatus,
+)
+
+VALID_UUIDV7 = "0195c1e0-7c00-7000-8000-000000000001"
+VALID_UUIDV4 = "550e8400-e29b-41d4-a716-446655440000"
+HTTP_OK = 200
+SAMPLE_COUNT = 3
+DEFAULT_CONNECT_TIMEOUT = 5.0
+DEFAULT_READ_TIMEOUT = 35.0
+DEFAULT_WRITE_TIMEOUT = 10.0
+DEFAULT_POOL_TIMEOUT = 5.0
+
+
+class _SampleEnum(StrEnum):
+    ALPHA = "alpha"
+    BETA = "beta"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("orders", "orders"),
+        ("a/b", "a%2Fb"),
+        ("100%", "100%25"),
+        ("q?x=1", "q%3Fx%3D1"),
+        ("a#b", "a%23b"),
+        ("a+b", "a%2Bb"),
+        ("hello world", "hello%20world"),
+        ("café", "caf%C3%A9"),
+        ("k-\U0001f680", "k-%F0%9F%9A%80"),
+        ("%2F", "%252F"),
+        (".", "%2E"),
+        ("..", "%2E%2E"),
+        ("...", "..."),
+        (".hidden", ".hidden"),
+    ],
+)
+def test_encode_path_segment_table(raw: str, expected: str) -> None:
+    """Path-segment encoder encodes reserved chars once and protects `.` and `..`."""
+    assert encode_path_segment(raw) == expected
+
+
+@pytest.mark.parametrize("bad", ["", "\ud800", "a\udfff", 123, None, b"abc"])
+def test_encode_path_segment_rejects_invalid_values(bad: object) -> None:
+    """Empty strings, non-strings, and lone surrogates fail with InvalidArgumentError."""
+    with pytest.raises(InvalidArgumentError):
+        encode_path_segment(cast("str", bad))
+
+
+def test_validate_identifier_rules() -> None:
+    """Identifiers require strict UTF-8 and obey allow_empty."""
+    assert validate_identifier("a/b café", field="pocket_key") == "a/b café"
+    assert validate_identifier("", field="record_key", allow_empty=True) == ""
+
+    with pytest.raises(InvalidArgumentError, match="pocket_key"):
+        validate_identifier("", field="pocket_key")
+    with pytest.raises(InvalidArgumentError, match="consumer_id"):
+        validate_identifier("bad\ud800id", field="consumer_id")
+    bad_value: object = 42
+    with pytest.raises(InvalidArgumentError, match="record_key"):
+        validate_identifier(cast("str", bad_value), field="record_key")
+
+
+@pytest.mark.parametrize(
+    ("raw_bytes", "expected_b64"),
+    [
+        (b"", ""),
+        (b"a", "YQ=="),
+        (b"ab", "YWI="),
+        (b"abc", "YWJj"),
+        (b"\x00\xff\x10", "AP8Q"),
+    ],
+)
+def test_encode_and_decode_payload_roundtrip(raw_bytes: bytes, expected_b64: str) -> None:
+    """Payload base64 codec round-trips empty and binary payloads canonically."""
+    encoded = encode_payload(raw_bytes)
+    assert encoded == expected_b64
+    assert decode_payload(encoded) == raw_bytes
+
+
+def test_encode_and_decode_all_byte_values_roundtrip() -> None:
+    """All 256 byte values round-trip losslessly through canonical base64."""
+    payload = bytes(range(256))
+    encoded = encode_payload(payload)
+    assert encoded.isascii()
+    assert decode_payload(encoded) == payload
+
+
+@pytest.mark.parametrize("bad_payload", ["abc", bytearray(b"abc"), memoryview(b"abc"), 1, None])
+def test_encode_payload_rejects_non_bytes(bad_payload: object) -> None:
+    """encode_payload accepts strictly bytes."""
+    with pytest.raises(InvalidArgumentError):
+        encode_payload(cast("bytes", bad_payload))
+
+
+@pytest.mark.parametrize(
+    "bad_encoded",
+    [
+        123,
+        None,
+        b"YWJj",
+        "YWJ",
+        "YWJj=",
+        "====",
+        "YWJj\n",
+        " YWJj",
+        "YW Jj",
+        "café",
+        "AB==",
+        "YWJ=",
+        "-_==",
+        "abc_",
+    ],
+)
+def test_decode_payload_rejects_non_canonical_and_malformed(bad_encoded: object) -> None:
+    """decode_payload enforces version-independent canonical RFC 4648 padded base64."""
+    with pytest.raises(InvalidArgumentError):
+        decode_payload(cast("str", bad_encoded))
+
+
+@pytest.mark.parametrize("valid_rank", [MIN_RANK, -1, 0, 1, MAX_RANK])
+def test_validate_rank_accepts_signed_int64_bounds(valid_rank: int) -> None:
+    """Signed 64-bit integer bounds are accepted inclusively."""
+    assert validate_rank(valid_rank) == valid_rank
+    assert decode_response_rank(valid_rank, status_code=HTTP_OK) == valid_rank
+
+
+@pytest.mark.parametrize(
+    "bad_rank",
+    [MIN_RANK - 1, MAX_RANK + 1, True, False, 1.0, "1", None],
+)
+def test_validate_rank_and_response_rank_reject_invalid(bad_rank: object) -> None:
+    """Out-of-range, bool, and non-int ranks fail with InvalidArgumentError / ProtocolError."""
+    with pytest.raises(InvalidArgumentError):
+        validate_rank(cast("int", bad_rank))
+    with pytest.raises(ProtocolError) as exc_info:
+        decode_response_rank(bad_rank, status_code=HTTP_OK, body_excerpt="rank-body")
+    assert exc_info.value.status_code == HTTP_OK
+    assert exc_info.value.body_excerpt == "rank-body"
+
+
+@pytest.mark.parametrize("raw_uuid", [VALID_UUIDV7, VALID_UUIDV4])
+def test_lease_id_and_coerce_lease_id_accept_valid_shapes(raw_uuid: str) -> None:
+    """LeaseId accepts 36-char lower-case UUIDs (v7 and non-v7); coerce accepts LeaseId or str."""
+    lease_id = LeaseId(raw_uuid)
+    assert lease_id.value == raw_uuid
+    assert str(lease_id) == raw_uuid
+    assert coerce_lease_id(raw_uuid) == lease_id
+    assert coerce_lease_id(lease_id) is lease_id
+    assert decode_response_lease_id(raw_uuid, status_code=HTTP_OK) == lease_id
+
+
+@pytest.mark.parametrize(
+    "bad_lease_id",
+    [
+        "",
+        VALID_UUIDV7.upper(),
+        "0195c1e0-7c00-7000-8000-00000000000A",
+        "0195c1e07c0070008000000000000001",
+        "0195c1e0-7c00-7000-8000-00000000000g",
+        f"{VALID_UUIDV7}\n",
+        f" {VALID_UUIDV7}",
+        123,
+        None,
+    ],
+)
+def test_lease_id_and_coerce_reject_invalid_shapes(bad_lease_id: object) -> None:
+    """Invalid lease-id shapes fail fast with InvalidArgumentError / ProtocolError."""
+    with pytest.raises(InvalidArgumentError):
+        LeaseId(cast("str", bad_lease_id))
+    with pytest.raises(InvalidArgumentError):
+        coerce_lease_id(cast("str", bad_lease_id))
+    with pytest.raises(ProtocolError) as exc_info:
+        decode_response_lease_id(bad_lease_id, status_code=HTTP_OK)
+    assert exc_info.value.status_code == HTTP_OK
+
+
+def test_strict_json_helpers_accept_valid_and_ignore_extra_fields() -> None:
+    """Strict JSON helpers extract typed fields and ignore unknown additive keys."""
+    body = '{"name": "ok", "count": 3, "expires_at": 0, "items": [1], "kind": "alpha", "extra": 9}'
+    parsed = parse_json_object(body, status_code=HTTP_OK)
+    assert require_str_field(parsed, "name", status_code=HTTP_OK, body_excerpt=body) == "ok"
+    assert (
+        require_int_field(parsed, "count", status_code=HTTP_OK, body_excerpt=body) == SAMPLE_COUNT
+    )
+    assert (
+        require_non_negative_int_field(parsed, "expires_at", status_code=HTTP_OK, body_excerpt=body)
+        == 0
+    )
+    assert require_list_field(parsed, "items", status_code=HTTP_OK, body_excerpt=body) == [1]
+    assert (
+        require_enum_field(
+            parsed,
+            "kind",
+            _SampleEnum,
+            status_code=HTTP_OK,
+            body_excerpt=body,
+        )
+        is _SampleEnum.ALPHA
+    )
+    assert decode_response_payload("YWJj", status_code=HTTP_OK, body_excerpt=body) == b"abc"
+
+
+def test_strict_json_helpers_fail_closed_with_protocol_error() -> None:
+    """Malformed JSON, wrong types (including bool for int), and negative ints fail closed."""
+    with pytest.raises(ProtocolError):
+        parse_json_object("not-json", status_code=HTTP_OK)
+    with pytest.raises(ProtocolError):
+        parse_json_object("[]", status_code=HTTP_OK)
+
+    obj: dict[str, object] = {
+        "flag": True,
+        "neg": -1,
+        "num": 7,
+        "kind": "unknown",
+        "not_list": "abc",
+    }
+    with pytest.raises(ProtocolError):
+        require_str_field(obj, "missing", status_code=HTTP_OK, body_excerpt=None)
+    with pytest.raises(ProtocolError):
+        require_str_field(obj, "num", status_code=HTTP_OK, body_excerpt=None)
+    with pytest.raises(ProtocolError):
+        require_int_field(obj, "flag", status_code=HTTP_OK, body_excerpt=None)
+    with pytest.raises(ProtocolError):
+        require_non_negative_int_field(obj, "flag", status_code=HTTP_OK, body_excerpt=None)
+    with pytest.raises(ProtocolError):
+        require_non_negative_int_field(obj, "neg", status_code=HTTP_OK, body_excerpt=None)
+    with pytest.raises(ProtocolError):
+        require_list_field(obj, "not_list", status_code=HTTP_OK, body_excerpt=None)
+    with pytest.raises(ProtocolError):
+        require_enum_field(obj, "kind", _SampleEnum, status_code=HTTP_OK, body_excerpt=None)
+    with pytest.raises(ProtocolError):
+        decode_response_payload("YWJj=", status_code=HTTP_OK, body_excerpt=None)
+
+
+def test_truncate_body_excerpt_caps_at_256_chars() -> None:
+    """ProtocolError body_excerpt helper returns None on empty and truncates at 256 chars."""
+    assert truncate_body_excerpt(None) is None
+    assert truncate_body_excerpt("") is None
+    short = "x" * BODY_EXCERPT_MAX_CHARS
+    assert truncate_body_excerpt(short) == short
+    long_text = "é" * (BODY_EXCERPT_MAX_CHARS + 50)
+    truncated = truncate_body_excerpt(long_text)
+    assert truncated is not None
+    assert len(truncated) == BODY_EXCERPT_MAX_CHARS
+
+
+def test_client_timeout_and_probe_result_types() -> None:
+    """DEFAULT_TIMEOUT, ClientTimeout validation, HealthStatus, and ReadinessStatus work."""
+    assert DEFAULT_TIMEOUT == ClientTimeout(
+        connect=DEFAULT_CONNECT_TIMEOUT,
+        read=DEFAULT_READ_TIMEOUT,
+        write=DEFAULT_WRITE_TIMEOUT,
+        pool=DEFAULT_POOL_TIMEOUT,
+    )
+    disabled = ClientTimeout(connect=None, read=None, write=None, pool=None)
+    assert disabled.read is None
+    assert HealthStatus().ok is True
+    assert ReadinessStatus(ready=True) == ReadinessStatus(ready=True, message=None)
+    assert ReadinessStatus(ready=False, message="starting").message == "starting"
+
+
+@pytest.mark.parametrize(
+    "bad_phase",
+    [True, False, 0, -1, -0.5, float("nan"), float("inf"), float("-inf"), "5"],
+)
+def test_client_timeout_rejects_invalid_phase_values(bad_phase: object) -> None:
+    """ClientTimeout rejects bool, non-numeric, non-finite, and non-positive phase timeouts."""
+    with pytest.raises(InvalidArgumentError):
+        ClientTimeout(read=cast("float | None", bad_phase))
