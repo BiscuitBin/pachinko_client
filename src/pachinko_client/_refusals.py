@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared refusal decoder mapping upstream 11-row wire refusals."""
 
-from pachinko_client._codecs import parse_json_object, require_str_field
+from pachinko_client._codecs import parse_json_object
 from pachinko_client._errors import (
     BadRequestError,
     BodyTooLargeError,
@@ -12,13 +12,11 @@ from pachinko_client._errors import (
     MarkConflictError,
     NotReadyError,
     PayloadTooLargeError,
-    ProtocolError,
     PullTimeoutError,
     RecordNotHeldError,
     RefusalError,
     RequestTimeoutError,
     TooManyRowsError,
-    truncate_body_excerpt,
 )
 
 _HTTP_REQUEST_TIMEOUT: int = 408
@@ -45,14 +43,13 @@ def decode_refusal(
     pull_consumer_id: str | None = None,
 ) -> RefusalError:
     """Decode a non-2xx wire refusal from raw UTF-8 bytes into its typed `RefusalError`."""
-    excerpt = truncate_body_excerpt(body_bytes.decode("utf-8", errors="replace"))
-    obj = parse_json_object(body_bytes, status_code=status_code)
-    code = require_str_field(obj, "error", status_code=status_code, body_excerpt=excerpt)
-    message = require_str_field(obj, "message", status_code=status_code, body_excerpt=excerpt)
+    reader = parse_json_object(body_bytes, status_code=status_code)
+    code = reader.require_str("error")
+    message = reader.require_str("message")
     exc_cls = REFUSAL_MAP.get((status_code, code))
     if exc_cls is None:
         msg = f"Unexpected refusal pair ({status_code}, {code!r}) from service."
-        raise ProtocolError(msg, status_code=status_code, body_excerpt=excerpt)
+        raise reader.protocol_error(msg)
     if (
         status_code == _HTTP_REQUEST_TIMEOUT
         and code == "request_timeout"

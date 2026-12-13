@@ -2,17 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for the shared refusal decoder and fail-closed protocol handling."""
 
+import copy
+import io
 import json
+import pickle
 
 import httpx2
 import pytest
 import respx2
 
+import pachinko_client
 from pachinko_client import PachinkoClient
 from pachinko_client._errors import (
     BODY_EXCERPT_MAX_CHARS,
     BadRequestError,
     BodyTooLargeError,
+    ClientClosedError,
     EqualRankError,
     InvalidArgumentError,
     LeaseNotActiveError,
@@ -429,3 +434,88 @@ async def test_no_automatic_retry_on_408_503_or_transport_failure(
         with pytest.raises(TransportTimeoutError):
             await client.healthz()
     assert route_timeout.call_count == 1
+
+
+@pytest.mark.parametrize("constant", [b"NaN", b"Infinity", b"-Infinity"])
+def test_decode_refusal_rejects_non_standard_json_constants(constant: bytes) -> None:
+    """Refusal bodies containing NaN, Infinity, or -Infinity fail closed with ProtocolError."""
+    body = b'{"error": "bad_request", "message": "x", "extra": ' + constant + b"}"
+    with pytest.raises(ProtocolError) as exc_info:
+        decode_refusal(HTTP_BAD_REQUEST, body)
+    assert exc_info.value.status_code == HTTP_BAD_REQUEST
+    assert exc_info.value.body_excerpt == body.decode("utf-8")
+
+
+def _sample_exported_errors() -> list[PachinkoError]:
+    """Construct one instance of every exported PachinkoError class."""
+    samples: list[PachinkoError] = [
+        PachinkoError("base detail"),
+        ClientClosedError("client closed"),
+        InvalidArgumentError("bad arg"),
+        TransportError("socket closed"),
+        TransportTimeoutError("read timed out"),
+        ProtocolError("bad wire", status_code=HTTP_BAD_GATEWAY, body_excerpt="<html>502</html>"),
+        RefusalError(status_code=HTTP_BAD_REQUEST, code="bad_request", message="verbatim"),
+        *[
+            exc_cls(status_code=status_code, code=code, message="refusal message")
+            for status_code, code, exc_cls in EXPECTED_REFUSAL_ROWS
+        ],
+        PullTimeoutError(
+            status_code=HTTP_REQUEST_TIMEOUT,
+            code="request_timeout",
+            message="owner busy",
+            consumer_id="worker-9",
+        ),
+    ]
+    return samples
+
+
+def _assert_same_error(original: PachinkoError, restored: object) -> None:
+    """Assert a copied or unpickled error preserves class, message, and all attributes."""
+    assert type(restored) is type(original)
+    assert isinstance(restored, PachinkoError)
+    assert str(restored) == str(original)
+    assert restored.args == original.args
+    assert restored.detail == original.detail
+    if isinstance(original, ProtocolError):
+        assert isinstance(restored, ProtocolError)
+        assert restored.status_code == original.status_code
+        assert restored.body_excerpt == original.body_excerpt
+    if isinstance(original, RefusalError):
+        assert isinstance(restored, RefusalError)
+        assert restored.status_code == original.status_code
+        assert restored.code == original.code
+        assert restored.message == original.message
+    if isinstance(original, PullTimeoutError):
+        assert isinstance(restored, PullTimeoutError)
+        assert restored.consumer_id == original.consumer_id
+
+
+class _ErrorUnpickler(pickle.Unpickler):
+    """Restricted unpickler allowing only `pachinko_client._errors` globals."""
+
+    def find_class(self, module: str, name: str) -> object:
+        """Allow only `pachinko_client._errors` error classes and reconstructors."""
+        if module != "pachinko_client._errors":
+            msg = f"Unexpected pickle global: {module}.{name}"
+            raise pickle.UnpicklingError(msg)
+        return super().find_class(module, name)
+
+
+def test_all_exported_errors_round_trip_copy_deepcopy_and_pickle() -> None:
+    """Every exported PachinkoError subclass supports copy, deepcopy, and pickle round-trips."""
+    samples = _sample_exported_errors()
+    exported_error_classes = {
+        obj
+        for name in pachinko_client.__all__
+        if isinstance((obj := getattr(pachinko_client, name)), type)
+        and issubclass(obj, PachinkoError)
+    }
+    assert {type(exc) for exc in samples} == exported_error_classes
+
+    for exc in samples:
+        _assert_same_error(exc, copy.copy(exc))
+        _assert_same_error(exc, copy.deepcopy(exc))
+        raw = pickle.dumps(exc)
+        restored = _ErrorUnpickler(io.BytesIO(raw)).load()
+        _assert_same_error(exc, restored)

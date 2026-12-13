@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exception hierarchy and body-excerpt helper for pachinko_client."""
 
+from collections.abc import Callable
+
 BODY_EXCERPT_MAX_CHARS: int = 256
 _HTTP_REQUEST_TIMEOUT: int = 408
 
@@ -13,6 +15,39 @@ def truncate_body_excerpt(body: str | None) -> str | None:
     if len(body) <= BODY_EXCERPT_MAX_CHARS:
         return body
     return body[:BODY_EXCERPT_MAX_CHARS]
+
+
+def _reconstruct_protocol_error(
+    exc_cls: type["ProtocolError"],
+    detail: str,
+    status_code: int,
+    body_excerpt: str | None,
+) -> "ProtocolError":
+    return exc_cls(detail, status_code=status_code, body_excerpt=body_excerpt)
+
+
+def _reconstruct_refusal_error(
+    exc_cls: type["RefusalError"],
+    status_code: int,
+    code: str,
+    message: str,
+) -> "RefusalError":
+    return exc_cls(status_code=status_code, code=code, message=message)
+
+
+def _reconstruct_pull_timeout_error(
+    exc_cls: type["PullTimeoutError"],
+    status_code: int,
+    code: str,
+    message: str,
+    consumer_id: str,
+) -> "PullTimeoutError":
+    return exc_cls(
+        status_code=status_code,
+        code=code,
+        message=message,
+        consumer_id=consumer_id,
+    )
 
 
 class PachinkoError(Exception):
@@ -60,6 +95,13 @@ class ProtocolError(PachinkoError):
         self.body_excerpt = truncate_body_excerpt(body_excerpt)
         super().__init__(detail)
 
+    def __reduce__(self) -> tuple[Callable[..., "ProtocolError"], tuple[object, ...]]:
+        """Support `copy` and `pickle` despite keyword-only `__init__` parameters."""
+        return (
+            _reconstruct_protocol_error,
+            (type(self), self.detail, self.status_code, self.body_excerpt),
+        )
+
 
 class RefusalError(PachinkoError):
     """Base exception for structured non-2xx refusals from the pachinko service."""
@@ -74,6 +116,13 @@ class RefusalError(PachinkoError):
         self.code = code
         self.message = message
         super().__init__(f"{status_code} {code}: {message}")
+
+    def __reduce__(self) -> tuple[Callable[..., "RefusalError"], tuple[object, ...]]:
+        """Support `copy` and `pickle` despite keyword-only `__init__` parameters."""
+        return (
+            _reconstruct_refusal_error,
+            (type(self), self.status_code, self.code, self.message),
+        )
 
 
 class BadRequestError(RefusalError):
@@ -136,3 +185,10 @@ class PullTimeoutError(RequestTimeoutError):
         """Record the timed-out pull's `consumer_id` alongside the refusal fields."""
         self.consumer_id = consumer_id
         super().__init__(status_code=status_code, code=code, message=message)
+
+    def __reduce__(self) -> tuple[Callable[..., "PullTimeoutError"], tuple[object, ...]]:
+        """Support `copy` and `pickle` for `PullTimeoutError`."""
+        return (
+            _reconstruct_pull_timeout_error,
+            (type(self), self.status_code, self.code, self.message, self.consumer_id),
+        )

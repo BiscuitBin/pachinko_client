@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for shared wire codecs, strict JSON helpers, and timeout/status types."""
 
+import json
 from enum import StrEnum
 from http import HTTPStatus
 from typing import cast
@@ -10,23 +11,17 @@ import httpx2
 import pytest
 import respx2
 
+import pachinko_client._codecs as codecs_mod
 from pachinko_client._codecs import (
     MAX_RANK,
     MIN_RANK,
+    JsonObjectReader,
     LeaseId,
     coerce_lease_id,
     decode_payload,
-    decode_response_lease_id,
-    decode_response_payload,
-    decode_response_rank,
     encode_path_segment,
     encode_payload,
     parse_json_object,
-    require_enum_field,
-    require_int_field,
-    require_list_field,
-    require_non_negative_int_field,
-    require_str_field,
     validate_identifier,
     validate_rank,
 )
@@ -163,9 +158,10 @@ def test_decode_payload_rejects_non_canonical_and_malformed(bad_encoded: object)
 
 @pytest.mark.parametrize("valid_rank", [MIN_RANK, -1, 0, 1, MAX_RANK])
 def test_validate_rank_accepts_signed_int64_bounds(valid_rank: int) -> None:
-    """Signed 64-bit integer bounds are accepted inclusively."""
+    """Signed 64-bit integer bounds are accepted inclusively on input and JSON reader."""
     assert validate_rank(valid_rank) == valid_rank
-    assert decode_response_rank(valid_rank, status_code=HTTP_OK) == valid_rank
+    reader = parse_json_object(json.dumps({"rank": valid_rank}).encode(), status_code=HTTP_OK)
+    assert reader.require_rank("rank") == valid_rank
 
 
 @pytest.mark.parametrize(
@@ -186,8 +182,13 @@ def test_validate_rank_and_response_rank_reject_invalid(bad_rank: object) -> Non
     """Out-of-range (including huge ints), bool, and non-int ranks fail cleanly."""
     with pytest.raises(InvalidArgumentError):
         validate_rank(cast("int", bad_rank))
+    reader = JsonObjectReader(
+        _data={"rank": bad_rank},
+        status_code=HTTP_OK,
+        body_excerpt="rank-body",
+    )
     with pytest.raises(ProtocolError) as exc_info:
-        decode_response_rank(bad_rank, status_code=HTTP_OK, body_excerpt="rank-body")
+        reader.require_rank("rank")
     assert exc_info.value.status_code == HTTP_OK
     assert exc_info.value.body_excerpt == "rank-body"
 
@@ -200,7 +201,8 @@ def test_lease_id_and_coerce_lease_id_accept_valid_shapes(raw_uuid: str) -> None
     assert str(lease_id) == raw_uuid
     assert coerce_lease_id(raw_uuid) == lease_id
     assert coerce_lease_id(lease_id) is lease_id
-    assert decode_response_lease_id(raw_uuid, status_code=HTTP_OK) == lease_id
+    reader = parse_json_object(json.dumps({"lease_id": raw_uuid}).encode(), status_code=HTTP_OK)
+    assert reader.require_lease_id("lease_id") == lease_id
 
 
 @pytest.mark.parametrize(
@@ -223,42 +225,86 @@ def test_lease_id_and_coerce_reject_invalid_shapes(bad_lease_id: object) -> None
         LeaseId(cast("str", bad_lease_id))
     with pytest.raises(InvalidArgumentError):
         coerce_lease_id(cast("str", bad_lease_id))
-    with pytest.raises(ProtocolError) as exc_info:
-        decode_response_lease_id(bad_lease_id, status_code=HTTP_OK)
-    assert exc_info.value.status_code == HTTP_OK
-
-
-def test_strict_json_helpers_accept_valid_and_ignore_extra_fields() -> None:
-    """Strict JSON helpers extract typed fields and ignore unknown additive keys."""
-    body = '{"name": "ok", "count": 3, "expires_at": 0, "items": [1], "kind": "alpha", "extra": 9}'
-    parsed = parse_json_object(body.encode("utf-8"), status_code=HTTP_OK)
-    assert require_str_field(parsed, "name", status_code=HTTP_OK, body_excerpt=body) == "ok"
-    assert (
-        require_int_field(parsed, "count", status_code=HTTP_OK, body_excerpt=body) == SAMPLE_COUNT
-    )
-    expires_at = require_non_negative_int_field(
-        parsed,
-        "expires_at",
+    reader = JsonObjectReader(
+        _data={"lease_id": bad_lease_id},
         status_code=HTTP_OK,
-        body_excerpt=body,
+        body_excerpt="lease-body",
     )
-    assert expires_at == 0
-    assert require_list_field(parsed, "items", status_code=HTTP_OK, body_excerpt=body) == [1]
-    assert (
-        require_enum_field(
-            parsed,
-            "kind",
-            _SampleEnum,
-            status_code=HTTP_OK,
-            body_excerpt=body,
-        )
-        is _SampleEnum.ALPHA
-    )
-    assert decode_response_payload("YWJj", status_code=HTTP_OK, body_excerpt=body) == b"abc"
+    with pytest.raises(ProtocolError) as exc_info:
+        reader.require_lease_id("lease_id")
+    assert exc_info.value.status_code == HTTP_OK
+    assert exc_info.value.body_excerpt == "lease-body"
 
 
-def test_strict_json_helpers_fail_closed_with_protocol_error() -> None:
-    """Malformed, non-UTF-8, oversized-int, and deeply nested JSON bodies fail closed."""
+def test_json_object_reader_accepts_valid_nested_fields_and_ignores_extra_keys() -> None:
+    """JsonObjectReader extracts typed fields, nested object lists, and ignores extra keys."""
+    expected_records: list[dict[str, object]] = [
+        {"record_key": "r1", "rank": 0, "payload": "YWJj", "mark": "alpha", "extra": True},
+        {"record_key": "", "rank": MAX_RANK, "payload": "", "mark": "beta"},
+    ]
+    body_obj: dict[str, object] = {
+        "name": "ok",
+        "count": SAMPLE_COUNT,
+        "expires_at": 0,
+        "kind": "alpha",
+        "outcomes": ["alpha", "beta"],
+        "lease_id": VALID_UUIDV7,
+        "records": expected_records,
+        "extra": 9,
+    }
+    body = json.dumps(body_obj)
+    reader = parse_json_object(body.encode("utf-8"), status_code=HTTP_OK)
+    assert isinstance(reader, JsonObjectReader)
+    assert reader.status_code == HTTP_OK
+    assert reader.body_excerpt == body[:BODY_EXCERPT_MAX_CHARS]
+    assert reader.require_str("name") == "ok"
+    assert reader.require_int("count") == SAMPLE_COUNT
+    assert reader.require_non_negative_int("expires_at") == 0
+    assert reader.require_enum("kind", _SampleEnum) is _SampleEnum.ALPHA
+    assert reader.require_enum_list("outcomes", _SampleEnum) == (
+        _SampleEnum.ALPHA,
+        _SampleEnum.BETA,
+    )
+    assert reader.require_lease_id("lease_id") == LeaseId(VALID_UUIDV7)
+
+    nested = reader.require_object_list("records")
+    assert len(nested) == len(expected_records)
+    assert nested[0].status_code == HTTP_OK
+    assert nested[0].body_excerpt == reader.body_excerpt
+    assert nested[0].require_str("record_key") == "r1"
+    assert nested[0].require_rank("rank") == 0
+    assert nested[0].require_payload("payload") == b"abc"
+    assert nested[0].require_enum("mark", _SampleEnum) is _SampleEnum.ALPHA
+    assert nested[1].require_str("record_key") == ""
+    assert nested[1].require_rank("rank") == MAX_RANK
+    assert nested[1].require_payload("payload") == b""
+    assert nested[1].require_enum("mark", _SampleEnum) is _SampleEnum.BETA
+
+
+@pytest.mark.parametrize("constant", [b"NaN", b"Infinity", b"-Infinity"])
+def test_parse_json_object_rejects_non_standard_constants(constant: bytes) -> None:
+    """NaN, Infinity, and -Infinity are rejected with ProtocolError."""
+    body = b'{"x": ' + constant + b"}"
+    with pytest.raises(ProtocolError) as exc_info:
+        parse_json_object(body, status_code=HTTP_OK)
+    assert exc_info.value.status_code == HTTP_OK
+    assert exc_info.value.body_excerpt == body.decode("utf-8")
+
+
+def test_json_object_reader_fail_closed_and_old_free_helpers_removed() -> None:
+    """Malformed JSON, bad field types, and non-object items fail closed with ProtocolError."""
+    for removed_name in (
+        "require_str_field",
+        "require_int_field",
+        "require_non_negative_int_field",
+        "require_list_field",
+        "require_enum_field",
+        "decode_response_rank",
+        "decode_response_payload",
+        "decode_response_lease_id",
+    ):
+        assert not hasattr(codecs_mod, removed_name), removed_name
+
     with pytest.raises(ProtocolError):
         parse_json_object(b"not-json", status_code=HTTP_OK)
     with pytest.raises(ProtocolError):
@@ -282,29 +328,42 @@ def test_strict_json_helpers_fail_closed_with_protocol_error() -> None:
     assert utf8_err.value.status_code == HTTP_OK
     assert utf8_err.value.body_excerpt == '{"k": "bad\ufffd\ufffd"}'
 
-    obj: dict[str, object] = {
-        "flag": True,
-        "neg": -1,
-        "num": 7,
-        "kind": "unknown",
-        "not_list": "abc",
-    }
-    with pytest.raises(ProtocolError):
-        require_str_field(obj, "missing", status_code=HTTP_OK, body_excerpt=None)
-    with pytest.raises(ProtocolError):
-        require_str_field(obj, "num", status_code=HTTP_OK, body_excerpt=None)
-    with pytest.raises(ProtocolError):
-        require_int_field(obj, "flag", status_code=HTTP_OK, body_excerpt=None)
-    with pytest.raises(ProtocolError):
-        require_non_negative_int_field(obj, "flag", status_code=HTTP_OK, body_excerpt=None)
-    with pytest.raises(ProtocolError):
-        require_non_negative_int_field(obj, "neg", status_code=HTTP_OK, body_excerpt=None)
-    with pytest.raises(ProtocolError):
-        require_list_field(obj, "not_list", status_code=HTTP_OK, body_excerpt=None)
-    with pytest.raises(ProtocolError):
-        require_enum_field(obj, "kind", _SampleEnum, status_code=HTTP_OK, body_excerpt=None)
-    with pytest.raises(ProtocolError):
-        decode_response_payload("YWJj=", status_code=HTTP_OK, body_excerpt=None)
+    reader = parse_json_object(
+        json.dumps(
+            {
+                "flag": True,
+                "neg": -1,
+                "num": 7,
+                "kind": "unknown",
+                "not_list": "abc",
+                "bad_enum_list_type": [1],
+                "bad_enum_list_val": ["alpha", "bogus"],
+                "bad_payload": "YWJj=",
+                "bad_records": [{"ok": True}, "not-an-object"],
+            }
+        ).encode("utf-8"),
+        status_code=HTTP_OK,
+    )
+    for bad_call in (
+        lambda: reader.require_str("missing"),
+        lambda: reader.require_str("num"),
+        lambda: reader.require_int("missing"),
+        lambda: reader.require_int("flag"),
+        lambda: reader.require_non_negative_int("flag"),
+        lambda: reader.require_non_negative_int("neg"),
+        lambda: reader.require_enum("kind", _SampleEnum),
+        lambda: reader.require_enum_list("not_list", _SampleEnum),
+        lambda: reader.require_enum_list("bad_enum_list_type", _SampleEnum),
+        lambda: reader.require_enum_list("bad_enum_list_val", _SampleEnum),
+        lambda: reader.require_payload("bad_payload"),
+        lambda: reader.require_payload("num"),
+        lambda: reader.require_object_list("not_list"),
+        lambda: reader.require_object_list("bad_records"),
+    ):
+        with pytest.raises(ProtocolError) as err:
+            bad_call()
+        assert err.value.status_code == HTTP_OK
+        assert err.value.body_excerpt == reader.body_excerpt
 
 
 def test_truncate_body_excerpt_caps_at_256_chars() -> None:

@@ -563,3 +563,22 @@ async def test_readyz_fail_closed_and_other_refusals(respx2_router: respx2.MockR
             await client.readyz()
         assert timeout_err.value.status_code == HTTP_REQUEST_TIMEOUT
         assert timeout_err.value.code == "request_timeout"
+
+
+@pytest.mark.parametrize("constant", [b"NaN", b"Infinity", b"-Infinity"])
+async def test_readyz_rejects_non_standard_json_constants(
+    respx2_router: respx2.MockRouter,
+    constant: bytes,
+) -> None:
+    """GET /readyz 503 bodies containing NaN, Infinity, or -Infinity fail closed."""
+    body = b'{"error": "not_ready", "message": "starting", "extra": ' + constant + b"}"
+    respx2_router.get(f"{BASE_URL}/readyz").respond(
+        HTTP_SERVICE_UNAVAILABLE,
+        content=body,
+        headers={"Content-Type": "application/json"},
+    )
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(ProtocolError) as exc_info:
+            await client.readyz()
+    assert exc_info.value.status_code == HTTP_SERVICE_UNAVAILABLE
+    assert exc_info.value.body_excerpt == body.decode("utf-8")

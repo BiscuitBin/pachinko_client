@@ -9,7 +9,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TypeVar
+from typing import NoReturn, TypeVar
 from urllib.parse import quote
 
 from pachinko_client._errors import (
@@ -121,8 +121,136 @@ def coerce_lease_id(lease_id: LeaseId | str) -> LeaseId:
     return LeaseId(lease_id)
 
 
-def parse_json_object(body_bytes: bytes, *, status_code: int) -> dict[str, object]:
-    """Decode raw UTF-8 `body_bytes` as a JSON object or fail closed with `ProtocolError`."""
+def _reject_json_constant(constant: str) -> NoReturn:
+    """Reject non-standard JSON constants (`NaN`, `Infinity`, `-Infinity`)."""
+    msg = f"Non-standard JSON constant {constant!r} is not allowed."
+    raise ValueError(msg)
+
+
+@dataclass(frozen=True, slots=True)
+class JsonObjectReader:
+    """Frozen fail-closed reader for a decoded JSON object carrying status and excerpt."""
+
+    _data: Mapping[str, object]
+    status_code: int
+    body_excerpt: str | None
+
+    def protocol_error(self, detail: str) -> ProtocolError:
+        """Build a `ProtocolError` carrying this reader's status code and body excerpt."""
+        return ProtocolError(
+            detail,
+            status_code=self.status_code,
+            body_excerpt=self.body_excerpt,
+        )
+
+    def require_str(self, key: str) -> str:
+        """Extract a required `str` field or fail closed with `ProtocolError`."""
+        value = self._data.get(key)
+        if not isinstance(value, str):
+            msg = f"Expected string field {key!r} in HTTP {self.status_code} response."
+            raise self.protocol_error(msg)
+        return value
+
+    def require_int(self, key: str) -> int:
+        """Extract a required `int` field (rejecting `bool`) or fail closed."""
+        if key not in self._data:
+            msg = f"Missing integer field {key!r} in HTTP {self.status_code} response."
+            raise self.protocol_error(msg)
+        value = self._data[key]
+        if isinstance(value, bool) or not isinstance(value, int):
+            msg = f"Expected integer field {key!r} in HTTP {self.status_code} response."
+            raise self.protocol_error(msg)
+        return value
+
+    def require_non_negative_int(self, key: str) -> int:
+        """Extract a required non-negative `int` field (such as `expires_at`) or fail closed."""
+        value = self.require_int(key)
+        if value < 0:
+            msg = (
+                f"Expected non-negative integer field {key!r} in HTTP {self.status_code} response."
+            )
+            raise self.protocol_error(msg)
+        return value
+
+    def require_enum(self, key: str, enum_cls: type[_EnumT]) -> _EnumT:
+        """Extract a required `StrEnum` field or fail closed with `ProtocolError`."""
+        raw = self.require_str(key)
+        try:
+            return enum_cls(raw)
+        except ValueError as exc:
+            msg = (
+                f"Unknown value {raw!r} for enum field {key!r} "
+                f"in HTTP {self.status_code} response."
+            )
+            raise self.protocol_error(msg) from exc
+
+    def require_enum_list(self, key: str, enum_cls: type[_EnumT]) -> tuple[_EnumT, ...]:
+        """Extract a required JSON array of `StrEnum` strings or fail closed."""
+        raw_list = self._data.get(key)
+        if not isinstance(raw_list, list):
+            msg = f"Expected array field {key!r} in HTTP {self.status_code} response."
+            raise self.protocol_error(msg)
+        result: list[_EnumT] = []
+        for idx, item in enumerate(raw_list):
+            if not isinstance(item, str):
+                msg = f"Expected string at {key}[{idx}] in HTTP {self.status_code} response."
+                raise self.protocol_error(msg)
+            try:
+                result.append(enum_cls(item))
+            except ValueError as exc:
+                msg = (
+                    f"Unknown value {item!r} at {key}[{idx}] in HTTP {self.status_code} response."
+                )
+                raise self.protocol_error(msg) from exc
+        return tuple(result)
+
+    def require_rank(self, key: str) -> int:
+        """Extract a required signed 64-bit integer rank field or fail closed."""
+        raw = self.require_int(key)
+        try:
+            return validate_rank(raw)
+        except InvalidArgumentError as exc:
+            raise self.protocol_error(str(exc)) from exc
+
+    def require_payload(self, key: str) -> bytes:
+        """Extract and decode a required canonical base64 payload field or fail closed."""
+        raw = self.require_str(key)
+        try:
+            return decode_payload(raw)
+        except InvalidArgumentError as exc:
+            raise self.protocol_error(str(exc)) from exc
+
+    def require_lease_id(self, key: str) -> LeaseId:
+        """Extract and validate a required `LeaseId` field or fail closed."""
+        raw = self.require_str(key)
+        try:
+            return LeaseId(raw)
+        except InvalidArgumentError as exc:
+            raise self.protocol_error(str(exc)) from exc
+
+    def require_object_list(self, key: str) -> tuple["JsonObjectReader", ...]:
+        """Extract a required JSON array of JSON objects as nested readers or fail closed."""
+        raw_list = self._data.get(key)
+        if not isinstance(raw_list, list):
+            msg = f"Expected array field {key!r} in HTTP {self.status_code} response."
+            raise self.protocol_error(msg)
+        readers: list[JsonObjectReader] = []
+        for idx, item in enumerate(raw_list):
+            if not isinstance(item, dict):
+                msg = f"Expected JSON object at {key}[{idx}] in HTTP {self.status_code} response."
+                raise self.protocol_error(msg)
+            readers.append(
+                JsonObjectReader(
+                    _data=item,
+                    status_code=self.status_code,
+                    body_excerpt=self.body_excerpt,
+                )
+            )
+        return tuple(readers)
+
+
+def parse_json_object(body_bytes: bytes, *, status_code: int) -> JsonObjectReader:
+    """Decode raw UTF-8 `body_bytes` as a strict JSON object reader or fail closed."""
     excerpt = truncate_body_excerpt(body_bytes.decode("utf-8", errors="replace"))
     try:
         body_text = body_bytes.decode("utf-8", errors="strict")
@@ -130,143 +258,17 @@ def parse_json_object(body_bytes: bytes, *, status_code: int) -> dict[str, objec
         msg = f"Expected valid UTF-8 JSON object in HTTP {status_code} response body."
         raise ProtocolError(msg, status_code=status_code, body_excerpt=excerpt) from exc
     try:
-        parsed: object = json.loads(body_text)
+        parsed: object = json.loads(body_text, parse_constant=_reject_json_constant)
     except (ValueError, RecursionError) as exc:
-        # json.JSONDecodeError subclasses ValueError; ValueError also covers int-digit limits.
+        # json.JSONDecodeError subclasses ValueError; ValueError also covers int-digit limits
+        # and rejected non-standard NaN/Infinity/-Infinity constants.
         msg = f"Expected JSON object in HTTP {status_code} response body."
         raise ProtocolError(msg, status_code=status_code, body_excerpt=excerpt) from exc
     if not isinstance(parsed, dict):
         msg = f"Expected JSON object in HTTP {status_code} response body."
         raise ProtocolError(msg, status_code=status_code, body_excerpt=excerpt)
-    return parsed
-
-
-def require_str_field(
-    obj: Mapping[str, object],
-    key: str,
-    *,
-    status_code: int,
-    body_excerpt: str | None,
-) -> str:
-    """Extract a required `str` field from a decoded JSON object or raise `ProtocolError`."""
-    value = obj.get(key)
-    if not isinstance(value, str):
-        msg = f"Expected string field {key!r} in HTTP {status_code} response."
-        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt)
-    return value
-
-
-def require_int_field(
-    obj: Mapping[str, object],
-    key: str,
-    *,
-    status_code: int,
-    body_excerpt: str | None,
-) -> int:
-    """Extract a required `int` field (rejecting `bool`) or raise `ProtocolError`."""
-    if key not in obj:
-        msg = f"Missing integer field {key!r} in HTTP {status_code} response."
-        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt)
-    value = obj[key]
-    if isinstance(value, bool) or not isinstance(value, int):
-        msg = f"Expected integer field {key!r} in HTTP {status_code} response."
-        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt)
-    return value
-
-
-def require_non_negative_int_field(
-    obj: Mapping[str, object],
-    key: str,
-    *,
-    status_code: int,
-    body_excerpt: str | None,
-) -> int:
-    """Extract a required non-negative `int` field (such as `expires_at`) or fail closed."""
-    value = require_int_field(obj, key, status_code=status_code, body_excerpt=body_excerpt)
-    if value < 0:
-        msg = f"Expected non-negative integer field {key!r} in HTTP {status_code} response."
-        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt)
-    return value
-
-
-def require_list_field(
-    obj: Mapping[str, object],
-    key: str,
-    *,
-    status_code: int,
-    body_excerpt: str | None,
-) -> list[object]:
-    """Extract a required JSON array field or raise `ProtocolError`."""
-    value = obj.get(key)
-    if not isinstance(value, list):
-        msg = f"Expected array field {key!r} in HTTP {status_code} response."
-        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt)
-    return value
-
-
-def require_enum_field(
-    obj: Mapping[str, object],
-    key: str,
-    enum_cls: type[_EnumT],
-    *,
-    status_code: int,
-    body_excerpt: str | None,
-) -> _EnumT:
-    """Extract a required `StrEnum` field or fail closed with `ProtocolError`."""
-    raw = require_str_field(obj, key, status_code=status_code, body_excerpt=body_excerpt)
-    try:
-        return enum_cls(raw)
-    except ValueError as exc:
-        msg = f"Unknown value {raw!r} for enum field {key!r} in HTTP {status_code} response."
-        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt) from exc
-
-
-def decode_response_rank(
-    raw: object,
-    *,
-    status_code: int,
-    field: str = "rank",
-    body_excerpt: str | None = None,
-) -> int:
-    """Validate a decoded response rank or fail closed with `ProtocolError`."""
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        msg = f"Expected signed 64-bit integer for {field!r} in HTTP {status_code} response."
-        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt)
-    try:
-        return validate_rank(raw)
-    except InvalidArgumentError as exc:
-        raise ProtocolError(str(exc), status_code=status_code, body_excerpt=body_excerpt) from exc
-
-
-def decode_response_payload(
-    raw: object,
-    *,
-    status_code: int,
-    field: str = "payload",
-    body_excerpt: str | None = None,
-) -> bytes:
-    """Decode a response base64 payload field or fail closed with `ProtocolError`."""
-    if not isinstance(raw, str):
-        msg = f"Expected base64 string for {field!r} in HTTP {status_code} response."
-        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt)
-    try:
-        return decode_payload(raw)
-    except InvalidArgumentError as exc:
-        raise ProtocolError(str(exc), status_code=status_code, body_excerpt=body_excerpt) from exc
-
-
-def decode_response_lease_id(
-    raw: object,
-    *,
-    status_code: int,
-    field: str = "lease_id",
-    body_excerpt: str | None = None,
-) -> LeaseId:
-    """Validate a response `lease_id` field or fail closed with `ProtocolError`."""
-    if not isinstance(raw, str):
-        msg = f"Expected UUID string for {field!r} in HTTP {status_code} response."
-        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt)
-    try:
-        return LeaseId(raw)
-    except InvalidArgumentError as exc:
-        raise ProtocolError(str(exc), status_code=status_code, body_excerpt=body_excerpt) from exc
+    return JsonObjectReader(
+        _data=parsed,
+        status_code=status_code,
+        body_excerpt=excerpt,
+    )
