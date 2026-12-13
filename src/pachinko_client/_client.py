@@ -155,30 +155,23 @@ def _closed_client_error(*, owns_client: bool) -> ClientClosedError:
     return ClientClosedError(msg)
 
 
-def _is_idna_codec_error(exc: UnicodeError) -> bool:
-    """Return True iff `exc` (or its direct `UnicodeError` cause) came from `encodings.idna`."""
-    current: BaseException | None = exc
-    seen: set[int] = set()
-    while isinstance(current, UnicodeError) and id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, UnicodeEncodeError) and current.encoding == "idna":
-            return True
-        tb = current.__traceback__
-        while tb is not None and tb.tb_next is not None:
-            tb = tb.tb_next
-        if tb is not None and tb.tb_frame.f_globals.get("__name__") == "encodings.idna":
-            return True
-        current = current.__cause__
+def _host_fails_idna(base_url: str) -> bool:
+    """Return True iff `base_url`'s host cannot be encoded with Python's `idna` codec."""
+    host = httpx2.URL(base_url).host
+    try:
+        host.encode("idna")
+    except UnicodeError:
+        return True
     return False
 
 
 def _map_request_exception(
     exc: Exception,
     *,
-    method: str,
-    route_path: str,
+    request_label: str,
     owns_client: bool,
     client_is_closed: bool,
+    host_fails_idna: bool,
 ) -> PachinkoError | None:
     """Map an `httpx2` or IDNA codec exception to `PachinkoError`, or return `None` to re-raise."""
     mapped: PachinkoError | None = None
@@ -188,13 +181,11 @@ def _map_request_exception(
     ):
         mapped = _closed_client_error(owns_client=owns_client)
     elif isinstance(exc, httpx2.TimeoutException):
-        mapped = TransportTimeoutError(
-            f"HTTP transport timeout during {method} {route_path}: {exc}",
-        )
+        mapped = TransportTimeoutError(f"HTTP transport timeout during {request_label}: {exc}")
     elif isinstance(exc, (httpx2.RequestError, httpx2.StreamError)):
-        mapped = TransportError(f"HTTP transport error during {method} {route_path}: {exc}")
+        mapped = TransportError(f"HTTP transport error during {request_label}: {exc}")
     elif isinstance(exc, httpx2.InvalidURL):
-        mapped = InvalidArgumentError(f"Invalid request URL for {method} {route_path}: {exc}")
+        mapped = InvalidArgumentError(f"Invalid request URL for {request_label}: {exc}")
     elif isinstance(exc, httpx2.HTTPStatusError):
         status_code = exc.response.status_code
         mapped = ProtocolError(
@@ -202,8 +193,8 @@ def _map_request_exception(
             status_code=status_code,
             body_excerpt=_response_body_excerpt(exc.response),
         )
-    elif isinstance(exc, UnicodeError) and _is_idna_codec_error(exc):
-        mapped = TransportError(f"HTTP transport error during {method} {route_path}: {exc}")
+    elif isinstance(exc, UnicodeError) and (owns_client or host_fails_idna):
+        mapped = TransportError(f"HTTP transport error during {request_label}: {exc}")
     return mapped
 
 
@@ -225,6 +216,7 @@ class PachinkoClient:
     ) -> None:
         """Validate configuration and construct a client in the `NEW` lifecycle state."""
         self._base_url: str = _validate_and_normalize_base_url(base_url)
+        self._host_fails_idna: bool = _host_fails_idna(self._base_url)
         self._timeout: ClientTimeout = _coerce_timeout(timeout)
         self._httpx_timeout: httpx2.Timeout = _to_httpx_timeout(self._timeout)
 
@@ -269,17 +261,24 @@ class PachinkoClient:
             if self._supplied_client.is_closed:
                 msg = "Cannot enter PachinkoClient with a closed supplied httpx2.AsyncClient."
                 raise ClientClosedError(msg)
-        else:
+        elif self._trust_env:
             try:
                 self._owned_client = httpx2.AsyncClient(
                     base_url=self._base_url,
                     timeout=self._httpx_timeout,
-                    trust_env=bool(self._trust_env),
+                    trust_env=True,
                     follow_redirects=False,
                 )
             except (httpx2.InvalidURL, ValueError, ImportError, OSError) as exc:
                 msg = f"Invalid HTTP client environment configuration: {exc}"
                 raise InvalidArgumentError(msg) from exc
+        else:
+            self._owned_client = httpx2.AsyncClient(
+                base_url=self._base_url,
+                timeout=self._httpx_timeout,
+                trust_env=False,
+                follow_redirects=False,
+            )
 
         self._state = _ClientState.OPEN
         return self
@@ -338,10 +337,10 @@ class PachinkoClient:
         except Exception as exc:
             mapped = _map_request_exception(
                 exc,
-                method=method,
-                route_path=route_path,
+                request_label=f"{method} {route_path}",
                 owns_client=owns_client,
                 client_is_closed=http_client.is_closed,
+                host_fails_idna=self._host_fails_idna,
             )
             if mapped is not None:
                 raise mapped from exc

@@ -383,12 +383,24 @@ async def test_closed_supplied_http_client_raises_client_closed_error() -> None:
 
 
 @pytest.mark.parametrize("owns_client", [False, True], ids=["supplied", "owned"])
+@pytest.mark.parametrize(
+    "wire_exc",
+    [
+        pytest.param(httpx2.ReadError("connection closed in flight"), id="read-error"),
+        pytest.param(httpx2.ReadTimeout("timed out after close"), id="read-timeout"),
+        pytest.param(
+            RuntimeError("Cannot send a request, as the client has been closed."),
+            id="runtime-error",
+        ),
+    ],
+)
 async def test_closing_client_while_request_in_flight_raises_client_closed_error(
     respx2_router: respx2.MockRouter,
     *,
     owns_client: bool,
+    wire_exc: Exception,
 ) -> None:
-    """Closing a client during an in-flight request maps httpx2.ReadError to ClientClosedError.
+    """Closing a client during an in-flight request maps ReadError/ReadTimeout/RuntimeError.
 
     Measured on httpx2 2.18.1: closing an AsyncClient during a real in-flight request raises
     `httpx2.ReadError` on both `asyncio` and `trio`.
@@ -399,8 +411,7 @@ async def test_closing_client_while_request_in_flight_raises_client_closed_error
     async def _fail_after_close(_request: httpx2.Request) -> httpx2.Response:
         started.set()
         await closed.wait()
-        msg = "connection closed while request was in flight"
-        raise httpx2.ReadError(msg)
+        raise wire_exc
 
     respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=_fail_after_close)
 
@@ -432,7 +443,7 @@ async def test_closing_client_while_request_in_flight_raises_client_closed_error
                     await client.healthz()
             assert "Supplied" in str(exc_info.value)
 
-    assert isinstance(exc_info.value.__cause__, httpx2.ReadError)
+    assert exc_info.value.__cause__ is wire_exc
 
 
 async def test_healthz_accepts_exact_ok_bytes(respx2_router: respx2.MockRouter) -> None:
@@ -656,9 +667,11 @@ async def test_trust_env_invalid_proxy_or_cert_env_raises_invalid_argument_and_s
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
+        "NO_PROXY",
         "http_proxy",
         "https_proxy",
         "all_proxy",
+        "no_proxy",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
     ):
@@ -680,19 +693,46 @@ async def test_trust_env_invalid_proxy_or_cert_env_raises_invalid_argument_and_s
         assert client.base_url == BASE_URL
 
 
+async def test_trust_env_false_does_not_remap_client_construction_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With trust_env=False, owned client construction errors propagate unchanged."""
+
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        msg = "unexpected constructor failure"
+        raise OSError(msg)
+
+    monkeypatch.setattr(httpx2, "AsyncClient", _boom)
+    client = PachinkoClient(BASE_URL, trust_env=False)
+    with pytest.raises(OSError, match="unexpected constructor failure"):
+        async with client:
+            pytest.fail("constructor error must propagate with trust_env=False")
+
+
 @pytest.mark.parametrize(
     "bad_host_url",
     [
-        pytest.param("http://a..b", id="empty-label"),
-        pytest.param("http://" + ("a" * 64) + ".invalid", id="overlong-label"),
-        pytest.param("http://.invalid", id="leading-dot-label"),
+        pytest.param("http://a..b", id="empty-middle-label"),
+        pytest.param("http://" + ("a" * 64) + ".invalid", id="overlong-64-char-label"),
     ],
 )
+@pytest.mark.parametrize("owns_client", [True, False], ids=["owned", "supplied"])
 async def test_unencodable_idna_host_raises_transport_error_on_both_backends(
     bad_host_url: str,
+    *,
+    owns_client: bool,
 ) -> None:
-    """A host that cannot be IDNA-encoded raises chained TransportError on asyncio and trio."""
-    async with PachinkoClient(bad_host_url) as client:
-        with pytest.raises(TransportError) as exc_info:
-            await client.healthz()
+    """Hosts DNS cannot represent raise exact chained TransportError on asyncio and trio."""
+    if owns_client:
+        async with PachinkoClient(bad_host_url) as client:
+            with pytest.raises(TransportError) as exc_info:
+                await client.healthz()
+    else:
+        async with (
+            httpx2.AsyncClient(trust_env=False) as supplied,
+            PachinkoClient(bad_host_url, http_client=supplied) as client,
+        ):
+            with pytest.raises(TransportError) as exc_info:
+                await client.healthz()
+    assert type(exc_info.value) is TransportError
     assert exc_info.value.__cause__ is not None

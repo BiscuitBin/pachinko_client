@@ -392,13 +392,17 @@ async def test_client_maps_invalid_url_http_status_hook_and_propagates_foreign_e
             UnicodeEncodeError("utf-8", "x", 0, 1, "hook encode boom"),
             id="utf8-unicode-encode-error",
         ),
+        pytest.param(
+            UnicodeEncodeError("idna", "x", 0, 1, "hook idna boom"),
+            id="idna-unicode-encode-error",
+        ),
     ],
 )
 async def test_caller_hook_unicode_error_propagates_unchanged(
     respx2_router: respx2.MockRouter,
     hook_exc: UnicodeError,
 ) -> None:
-    """A UnicodeError raised by a caller hook passes through unchanged (not mapped as IDNA)."""
+    """A UnicodeError (even idna) raised by a hook on a good host passes through unchanged."""
 
     async def _bad_unicode_hook(_response: httpx2.Response) -> None:
         raise hook_exc
@@ -500,12 +504,13 @@ def _sample_exported_errors() -> list[PachinkoError]:
 
 
 def _assert_same_error(original: PachinkoError, restored: object) -> None:
-    """Assert a copied or unpickled error preserves class, message, and all attributes."""
+    """Assert a copied or unpickled error preserves class, message, notes, and all attributes."""
     assert type(restored) is type(original)
     assert isinstance(restored, PachinkoError)
     assert str(restored) == str(original)
     assert restored.args == original.args
     assert restored.detail == original.detail
+    assert getattr(restored, "__notes__", None) == getattr(original, "__notes__", None)
     if isinstance(original, ProtocolError):
         assert isinstance(restored, ProtocolError)
         assert restored.status_code == original.status_code
@@ -532,7 +537,7 @@ class _ErrorUnpickler(pickle.Unpickler):
 
 
 def test_all_exported_errors_round_trip_copy_deepcopy_and_pickle() -> None:
-    """Every exported PachinkoError subclass supports copy, deepcopy, and pickle round-trips."""
+    """Every exported PachinkoError subclass supports copy, deepcopy, and pickle with notes."""
     samples = _sample_exported_errors()
     exported_error_classes = {
         obj
@@ -543,6 +548,7 @@ def test_all_exported_errors_round_trip_copy_deepcopy_and_pickle() -> None:
     assert {type(exc) for exc in samples} == exported_error_classes
 
     for exc in samples:
+        exc.add_note("attached context note")
         _assert_same_error(exc, copy.copy(exc))
         _assert_same_error(exc, copy.deepcopy(exc))
         raw = pickle.dumps(exc)

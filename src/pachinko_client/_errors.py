@@ -100,11 +100,14 @@ class ProtocolError(PachinkoError):
         self.body_excerpt = truncate_body_excerpt(body_excerpt)
         super().__init__(detail)
 
-    def __reduce__(self) -> tuple[Callable[..., "ProtocolError"], tuple[object, ...]]:
-        """Support `copy` and `pickle` despite keyword-only `__init__` parameters."""
+    def __reduce__(
+        self,
+    ) -> tuple[Callable[..., "ProtocolError"], tuple[object, ...], dict[str, object]]:
+        """Support `copy` and `pickle` (including `add_note` notes) despite kw-only `__init__`."""
         return (
             _reconstruct_protocol_error,
             (type(self), self.detail, self.status_code, self.body_excerpt),
+            self.__dict__,
         )
 
 
@@ -122,11 +125,14 @@ class RefusalError(PachinkoError):
         self.message = message
         super().__init__(f"{status_code} {code}: {message}")
 
-    def __reduce__(self) -> tuple[Callable[..., "RefusalError"], tuple[object, ...]]:
-        """Support `copy` and `pickle` despite keyword-only `__init__` parameters."""
+    def __reduce__(
+        self,
+    ) -> tuple[Callable[..., "RefusalError"], tuple[object, ...], dict[str, object]]:
+        """Support `copy` and `pickle` (including `add_note` notes) despite kw-only `__init__`."""
         return (
             _reconstruct_refusal_error,
             (type(self), self.status_code, self.code, self.message),
+            self.__dict__,
         )
 
 
@@ -191,9 +197,12 @@ class PullTimeoutError(RequestTimeoutError):
         self.consumer_id = consumer_id
         super().__init__(status_code=status_code, code=code, message=message)
 
-    def __reduce__(self) -> tuple[Callable[..., "PullTimeoutError"], tuple[object, ...]]:
-        """Support `copy` and `pickle` for `PullTimeoutError`."""
+    def __reduce__(
+        self,
+    ) -> tuple[Callable[..., "PullTimeoutError"], tuple[object, ...], dict[str, object]]:
+        """Support `copy` and `pickle` (including `add_note` notes) for `PullTimeoutError`."""
         return (
             _reconstruct_pull_timeout_error,
             (type(self), self.status_code, self.code, self.message, self.consumer_id),
+            self.__dict__,
         )
