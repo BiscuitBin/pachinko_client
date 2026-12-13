@@ -33,7 +33,7 @@ _BACKEND_CLASS_NAMES: dict[str, str] = {
     "TrioBackend": "trio",
 }
 
-LogicalTestKey = tuple[str, str, tuple[tuple[str, int], ...]]
+LogicalTestKey = tuple[str, str, tuple[tuple[str, str, str], ...]]
 
 
 @dataclass
@@ -78,15 +78,15 @@ def _logical_key(item: pytest.Function) -> LogicalTestKey | None:
     callspec = getattr(item, "callspec", None)
     if callspec is None:
         return None
-    indices = tuple(
+    params_key = tuple(
         sorted(
-            (name, idx)
-            for name, idx in callspec.indices.items()
+            (name, type(val).__qualname__, repr(val))
+            for name, val in callspec.params.items()
             if name not in PROTECTED_FIXTURE_NAMES
         )
     )
     parent_id = item.parent.nodeid if item.parent is not None else ""
-    return (parent_id, item.originalname, indices)
+    return (parent_id, item.originalname, params_key)
 
 
 def _check_namespace_for_overrides(obj: object, label: str, errors: list[str]) -> None:

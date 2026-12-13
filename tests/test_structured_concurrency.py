@@ -243,6 +243,35 @@ def test_suite_fails_when_one_backend_is_skipped(tmp_path: Path) -> None:
     assert "trio" in proc.stdout + proc.stderr
 
 
+def test_suite_handles_parametrized_async_tests_across_both_backends(tmp_path: Path) -> None:
+    """Parametrized async tests pass when both backends run and fail if one row skips trio."""
+    _write_proxy_conftest(tmp_path)
+    good = tmp_path / "test_param_good.py"
+    good.write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('val', [1, 2])\n"
+        "async def test_param(val: int, anyio_backend_name: str) -> None:\n"
+        "    assert val in {1, 2}\n"
+        "    assert anyio_backend_name in {'asyncio', 'trio'}\n",
+        encoding="utf-8",
+    )
+    proc_good = _run_pytest_on(good)
+    assert proc_good.returncode == 0, f"{proc_good.stdout}\n{proc_good.stderr}"
+
+    bad = tmp_path / "test_param_skip.py"
+    bad.write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('val', [1, 2])\n"
+        "async def test_param_skip(val: int, anyio_backend_name: str) -> None:\n"
+        "    if val == 2 and anyio_backend_name == 'trio':\n"
+        "        pytest.skip('skipping trio on row 2')\n",
+        encoding="utf-8",
+    )
+    proc_bad = _run_pytest_on(bad)
+    assert proc_bad.returncode != 0
+    assert "trio" in proc_bad.stdout + proc_bad.stderr
+
+
 @pytest.mark.parametrize(
     "backends",
     [

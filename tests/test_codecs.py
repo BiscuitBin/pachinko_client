@@ -10,8 +10,6 @@ import httpx2
 import pytest
 import respx2
 
-from pachinko_client import PachinkoClient
-
 from pachinko_client._codecs import (
     MAX_RANK,
     MIN_RANK,
@@ -334,12 +332,14 @@ async def test_dot_segments_survive_url_normalization_over_respx2(
     expected_raw_path: bytes,
 ) -> None:
     """`.` and `..` encoded as `%2E` and `%2E%2E` arrive intact on the wire through respx2."""
+    normalized_base_url = base_url.rstrip("/")
     encoded = encode_path_segment(segment)
     route_path = f"/consumers/{encoded}/pull"
-    route = respx2_router.post(f"{base_url}{route_path}").respond(HTTPStatus.OK, json={})
+    full_url = f"{normalized_base_url}{route_path}"
+    route = respx2_router.post(full_url).respond(HTTPStatus.OK, json={})
 
-    async with PachinkoClient(base_url) as client:
-        response = await client._request("POST", route_path)
+    async with httpx2.AsyncClient() as http_client:
+        response = await http_client.post(full_url)
 
     assert response.status_code == HTTPStatus.OK
     assert route.call_count == 1

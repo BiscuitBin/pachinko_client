@@ -213,7 +213,7 @@ async def test_client_fails_closed_on_protocol_violations_through_respx2(
     body: str,
     content_type: str,
 ) -> None:
-    """Unknown codes, wrong statuses, non-JSON, missing error, and unexpected statuses fail closed."""
+    """Unknown codes, wrong statuses, non-JSON, and unexpected statuses fail closed."""
     headers = {"Content-Type": content_type}
     if status_code in {HTTP_FOUND, HTTP_TEMPORARY_REDIRECT}:
         headers["Location"] = f"{BASE_URL}/redirected"
@@ -276,7 +276,7 @@ async def test_client_maps_transport_errors_through_respx2(
 async def test_client_maps_invalid_url_http_status_hook_and_propagates_foreign_exc(
     respx2_router: respx2.MockRouter,
 ) -> None:
-    """InvalidURL -> InvalidArgumentError; hook HTTPStatusError -> ProtocolError; foreign passes."""
+    """InvalidURL -> InvalidArgumentError; HTTPStatusError -> ProtocolError; foreign passes."""
     invalid_url_exc = httpx2.InvalidURL("URL too long")
     respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=invalid_url_exc)
     async with PachinkoClient(BASE_URL) as client:
@@ -292,10 +292,12 @@ async def test_client_maps_invalid_url_http_status_hook_and_propagates_foreign_e
         HTTP_INTERNAL_SERVER_ERROR,
         text="upstream failure",
     )
-    async with httpx2.AsyncClient(event_hooks={"response": [_raise_for_status]}) as supplied:
-        async with PachinkoClient(BASE_URL, http_client=supplied) as client:
-            with pytest.raises(ProtocolError) as proto_err:
-                await client.healthz()
+    async with (
+        httpx2.AsyncClient(event_hooks={"response": [_raise_for_status]}) as supplied,
+        PachinkoClient(BASE_URL, http_client=supplied) as client,
+    ):
+        with pytest.raises(ProtocolError) as proto_err:
+            await client.healthz()
     assert proto_err.value.status_code == HTTP_INTERNAL_SERVER_ERROR
     assert proto_err.value.body_excerpt == "upstream failure"
     assert isinstance(proto_err.value.__cause__, httpx2.HTTPStatusError)
@@ -310,10 +312,12 @@ async def test_client_maps_invalid_url_http_status_hook_and_propagates_foreign_e
         raise KeyError(msg)
 
     respx2_router.get(f"{BASE_URL}/healthz").respond(200, content=b"ok")
-    async with httpx2.AsyncClient(event_hooks={"response": [_foreign_hook]}) as supplied:
-        async with PachinkoClient(BASE_URL, http_client=supplied) as client:
-            with pytest.raises(KeyError, match="hook foreign boom"):
-                await client.healthz()
+    async with (
+        httpx2.AsyncClient(event_hooks={"response": [_foreign_hook]}) as supplied,
+        PachinkoClient(BASE_URL, http_client=supplied) as client,
+    ):
+        with pytest.raises(KeyError, match="hook foreign boom"):
+            await client.healthz()
 
 
 async def test_no_automatic_retry_on_408_503_or_transport_failure(
@@ -329,6 +333,7 @@ async def test_no_automatic_retry_on_408_503_or_transport_failure(
             await client.healthz()
     assert route_408.call_count == 1
 
+    respx2_router.clear()
     route_503_healthz = respx2_router.get(f"{BASE_URL}/healthz").respond(
         HTTP_SERVICE_UNAVAILABLE,
         json={"error": "not_ready", "message": "stopping"},
@@ -338,6 +343,7 @@ async def test_no_automatic_retry_on_408_503_or_transport_failure(
             await client.healthz()
     assert route_503_healthz.call_count == 1
 
+    respx2_router.clear()
     route_503_readyz = respx2_router.get(f"{BASE_URL}/readyz").respond(
         HTTP_SERVICE_UNAVAILABLE,
         json={"error": "not_ready", "message": "starting"},
@@ -347,6 +353,7 @@ async def test_no_automatic_retry_on_408_503_or_transport_failure(
     assert status.ready is False
     assert route_503_readyz.call_count == 1
 
+    respx2_router.clear()
     route_conn = respx2_router.get(f"{BASE_URL}/healthz").mock(
         side_effect=httpx2.ConnectError("down"),
     )
@@ -355,6 +362,7 @@ async def test_no_automatic_retry_on_408_503_or_transport_failure(
             await client.healthz()
     assert route_conn.call_count == 1
 
+    respx2_router.clear()
     route_timeout = respx2_router.get(f"{BASE_URL}/healthz").mock(
         side_effect=httpx2.ReadTimeout("slow"),
     )
