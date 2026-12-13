@@ -124,6 +124,12 @@ def test_no_anyio_run_outside_cli_module() -> None:
     assert violations == []
 
 
+def test_cli_module_has_single_anyio_run_call_site() -> None:
+    """`src/pachinko_client/cli.py` routes async CLI execution through one `anyio.run` call."""
+    calls = _scan_file_for_anyio_run(CLI_MODULE)
+    assert len(calls) == 1, calls
+
+
 @pytest.mark.parametrize(
     "snippet",
     [

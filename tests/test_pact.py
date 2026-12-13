@@ -16,6 +16,7 @@ from pathlib import Path
 import httpx2
 import pytest
 from pact.error import MismatchesError, MissingRequest, RequestNotFound
+from typer.testing import CliRunner
 
 from git_helpers import isolated_git_env, run_git
 from pachinko_client import (
@@ -25,12 +26,14 @@ from pachinko_client import (
     ReadinessStatus,
     TransportError,
 )
+from pachinko_client.cli import app
 from pact_harness import PactHarness, managed_pact_harness
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACTS_DIR = REPO_ROOT / "pacts"
 CHECK_SCRIPT = REPO_ROOT / "scripts" / "check.py"
 EXPECTED_PACT_FILE = "pachinko-client-pachinko.json"
+CLI_TRANSPORT_ERROR_EXIT = 10
 
 
 def _closed_loopback_port() -> int:
@@ -154,6 +157,45 @@ async def test_pact_ignores_proxy_env_on_both_backends(
         status = await client.healthz()
 
     assert status == HealthStatus(ok=True)
+
+
+def test_cli_trust_env_and_no_trust_env_against_pact_proxy(
+    pact_server: PactHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI `--trust-env` hits the unreachable loopback proxy while `--no-trust-env` bypasses it."""
+    unreachable_proxy = f"http://127.0.0.1:{_closed_loopback_port()}"
+    for env_var in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.setenv(env_var, unreachable_proxy)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("PACHINKO_BASE_URL", raising=False)
+
+    (
+        pact_server.pact.upon_receiving("a health check request")
+        .with_request("GET", "/healthz")
+        .will_respond_with(HTTPStatus.OK)
+        .with_body("ok", content_type="text/plain")
+    )
+    base_url = pact_server.start()
+    cli_runner = CliRunner(env={"COLUMNS": "200", "TERMINAL_WIDTH": "200"})
+
+    proxied = cli_runner.invoke(app, ["--base-url", str(base_url), "--trust-env", "healthz"])
+    assert proxied.exit_code == CLI_TRANSPORT_ERROR_EXIT
+    assert proxied.stdout == ""
+    assert json.loads(proxied.stderr)["error"] == "transport_error"
+
+    direct = cli_runner.invoke(app, ["--base-url", str(base_url), "--no-trust-env", "healthz"])
+    assert direct.exit_code == 0, direct.output
+    assert json.loads(direct.stdout) == {"ok": True}
+    assert direct.stderr == ""
 
 
 async def test_pact_writes_contract_to_configured_directory(tmp_path: Path) -> None:
