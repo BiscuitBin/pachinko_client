@@ -29,7 +29,7 @@ Every refusal on every route has the body `{"error": code, "message": text}`, an
 
 **Blocked by:** 02 (Draft the client's Allium spec), which must be signed off
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Library
 
@@ -93,14 +93,14 @@ Each of these was a positive control for a version-only surface. Each one moves 
 
 ## Done
 
-- [ ] `just check` passes
-- [ ] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). The test plan lists every existing test or script assertion that assumes the version-only package, found with a search of `tests/` and `scripts/`, and says how each one moves without losing strength. Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
-- [ ] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Re-run `just check`, then run the `handback` review, and fix or rebut each finding.
-- [ ] Fail-then-pass evidence in the hand-back:
+- [x] `just check` passes
+- [x] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). The test plan lists every existing test or script assertion that assumes the version-only package, found with a search of `tests/` and `scripts/`, and says how each one moves without losing strength. Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
+- [x] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Re-run `just check`, then run the `handback` review, and fix or rebut each finding.
+- [x] Fail-then-pass evidence in the hand-back:
   - the Pact test failing on a wrong path, then passing;
   - the decoder test failing on an unknown code before fail-closed handling exists, then passing;
   - each moved control failing once it is weakened, then passing once it is restored.
-- [ ] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections.
+- [x] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections.
 
 ## Test plan
 
@@ -382,4 +382,69 @@ Facts stated in upstream `docs/reference/http-api.md` at `2df967e` (citing only 
   - CLI runner, root options, unified `ERROR_EXIT_CODES`, probes, and M8: `ddea663` (red) -> `1771f4f` (green).
   - Boundaries, `docs/boundaries.md`, wheel smoke, and docs: `95c4014` (red) -> `b0bde06` (green).
   - M9–M16 fixes: `df9d524` (red) -> `9cfa9dc` (green) and `d08a9e5` (M11 `//x` update).
-- **Full `just check`, `main` merge, `handback` review, code review, and required fail-then-pass quotes (Pact wrong-path `/wrong/healthz`, refusal unknown-code quote, and every moved control weakened then restored):** `MANAGER TO RUN`.
+- **Manager's full gate:** `just check` exited `0` with the worktree unchanged on every commit a review read, and on the final ones: `508bdc2` and `e3015c1` (258 tests each, before any code), `2b7cd5e` (576 tests), `b6842c6` (628), `396c794` (650), and `573cb7e` (665 tests, 98.72% coverage), the last commit that changes code. The commit after it changes only this ticket file.
+- **Other Python versions:** the local gate runs on Python 3.15. The manager also ran the library tests (`tests/test_client.py`, `test_codecs.py`, `test_refusals.py`, `test_respx2.py`) at `573cb7e` on 3.11, 3.12, 3.13 and 3.14: 363 passed on each. The CLI, Pact and wheel tests need compiled dependencies that were not cached for those versions, so those were not run there. The pull request's CI runs the full gate on 3.11, 3.14 and 3.15; nothing runs them on 3.12 or 3.13.
+
+#### Fail-then-pass evidence (manager, in a scratch clone with its own environment)
+
+**Decoder, unknown code.** `tests/test_refusals.py::test_decode_refusal_unknown_code_fails_closed`.
+
+At `7e43b5b`, before fail-closed handling existed:
+
+```text
+E       KeyError: (400, 'future_refusal_code')
+FAILED tests/test_refusals.py::test_decode_refusal_unknown_code_fails_closed
+1 failed
+```
+
+At `0384eac`, and again at `573cb7e`:
+
+```text
+1 passed
+```
+
+**Pact, wrong path.** At `573cb7e` with `healthz()` changed to send `GET /health`, `tests/test_pact.py::test_pact_healthz_contract`:
+
+```text
+(1) Request not found: GET /health
+2 failed, 2 errors
+```
+
+At `573cb7e` restored:
+
+```text
+2 passed
+```
+
+**Moved and changed controls.** All at `573cb7e`, each weakened as described, then restored:
+
+| What was weakened | Weakened | Restored |
+| --- | --- | --- |
+| `tests/test_api.py`: drop `LeaseId` from `__all__` | 1 failed, 6 passed | 7 passed |
+| `tach.toml`: `unused_external_dependencies = "off"` (exact config, throwaway control, boundaries script) | 3 failed | 3 passed |
+| `tach.toml`: `unused_external_dependencies = "warn"` (the same three) | 3 failed | 3 passed |
+| `tach.toml`: add `_version` to `expose` | 3 failed | 3 passed |
+| `docs/boundaries.md`: change one setting in the stated block | 1 failed | 1 passed |
+| `cli.py`: import `LeaseId`, which is not exposed | 1 failed | 1 passed |
+| `check_boundaries.py`: disable the whole-package import check | 2 failed, 1 passed | 3 passed |
+| `tach.toml`: `unused_ignore_directives = "warn"` | 2 failed | 2 passed |
+| `tach.toml`: `ignore_type_checking_imports = true` | 2 failed, 3 passed | 5 passed |
+| `wheel_smoke.py`: remove the version comparison | 1 failed | 1 passed |
+| `wheel_smoke.py`: remove the eager CLI import check | 2 failed, 1 passed | 3 passed |
+| `wheel_smoke.py`: remove the `__all__` comparison | 1 failed | 1 passed |
+| `wheel_smoke.py`: drop `_refusals.py` from `REQUIRED_PACKAGE_FILES` | 1 failed | 1 passed |
+| `wheel_smoke.py`: stop stripping `http_proxy` | 1 failed | 1 passed |
+| `wheel_smoke.py`: remove the probe's exit-code check | 1 failed, 1 passed | 2 passed |
+| `wheel_smoke.py`: drop `_refusals.py` from `REQUIRED_SDIST_FILES` | 2 failed, 28 passed | 30 passed |
+| `tests/conftest.py`: the row key as at `9cde7c7` | 2 failed | 2 passed |
+| `tests/conftest.py`: the row key as at `9cfa9dc` | 1 failed, 1 passed | 2 passed |
+
+### Process notes
+
+- **Reviews:** `design` at `508bdc2`; `handback` at `2b7cd5e` by Astra, Neon and the `code-review` skill; then two more `handback` rounds by Astra and Neon, scoped to the fixes, at `b6842c6` and `396c794`. Every run exited `0`, wrote its review first time and left the worktree unchanged. All findings are fixed except HN2, which is rebutted: the hosts it names were run and none raised.
+- **Not independently reviewed:** the round 3 fixes (`75aab04`, `550a2c1`, `2fd9e91`). The manager read them, and measured the host rule on Python 3.11 to 3.15 with both backends before the builder wrote it, because rounds 2 and 3 each found a fault in a design the manager had suggested.
+- **`main`:** it stayed at `a87318a` throughout, so there was nothing to bring in. The manager's brief replaces the rebase with a merge, because a live remote builder rules out a force-push.
+- **Risk, `callspec._idlist`:** the both-backends audit reads this private pytest attribute. If a pytest upgrade removes it, the suite fails and says so, rather than passing without the check.
+- **Risk, host errors:** mapping an unencodable host on `trio` depends on the module names `httpcore2` and `socket` in the traceback. If an `httpx2` upgrade renames its transport package, the tests for those hosts fail on `trio`.
+- **Builder:** remote Antigravity agent, model `gemini-4-neon-high`, one session, no relaunch. The manager renamed its Rex session by mistake at the start and restored the name at once. It accepted its workspace trust prompt once, as the brief allows.
+- **Authorization:** the maintainer authorized pushing this branch and opening its pull request on 2026-12-11.
