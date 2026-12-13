@@ -43,6 +43,7 @@ def _clean_env(*, extra: dict[str, str] | None = None) -> dict[str, str]:
             "COVERAGE_PROCESS_CONFIG",
             "COVERAGE_FILE",
             "COVERAGE_RCFILE",
+            "PACHINKO_BASE_URL",
         }
     }
     env["UV_OFFLINE"] = "1"
@@ -78,6 +79,12 @@ def _run_smoke(
         text=True,
         check=False,
     )
+
+
+def _read_wheel_member(source_wheel: Path, member: str) -> bytes:
+    """Read one raw file member out of a built wheel archive."""
+    with zipfile.ZipFile(source_wheel, "r") as src:
+        return src.read(member)
 
 
 def _repack_wheel(
@@ -401,20 +408,15 @@ def test_smoke_fails_on_eager_cli_stack_import(
 ) -> None:
     """A wheel that eagerly imports typer, click, or rich fails the clean API import check."""
     _dist_dir, wheel, _sdist = built_dist
+    real_init = _read_wheel_member(wheel, "pachinko_client/__init__.py")
     broken = _repack_wheel(
         wheel,
         tmp_path / wheel.name,
-        replace={
-            "pachinko_client/__init__.py": (
-                f"import {cli_dep}\n"
-                "from importlib.metadata import version\n"
-                '__version__ = version("pachinko-client")\n'
-                '__all__ = ["__version__"]\n'
-            ).encode()
-        },
+        replace={"pachinko_client/__init__.py": f"import {cli_dep}\n".encode() + real_init},
     )
     result = _run_smoke("--wheel", str(broken))
     assert result.returncode != 0
+    assert "import pachinko_client loaded CLI stack modules:" in result.stderr
     assert cli_dep in result.stderr
 
 
@@ -434,22 +436,136 @@ def test_smoke_fails_on_missing_py_typed(
     assert "py.typed" in result.stderr
 
 
-def test_smoke_fails_on_version_mismatch(
+@pytest.mark.parametrize(
+    "missing_module",
+    ["pachinko_client/_client.py", "pachinko_client/_refusals.py"],
+)
+def test_smoke_fails_on_missing_required_module(
     built_dist: tuple[Path, Path, Path],
     tmp_path: Path,
+    missing_module: str,
 ) -> None:
-    """A wheel whose `__version__` disagrees with installed metadata fails the smoke test."""
+    """A wheel missing a required internal module fails the smoke test."""
     _dist_dir, wheel, _sdist = built_dist
     broken = _repack_wheel(
         wheel,
         tmp_path / wheel.name,
-        replace={
-            "pachinko_client/__init__.py": (b'__version__ = "9.9.9"\n__all__ = ["__version__"]\n')
-        },
+        remove={missing_module},
     )
     result = _run_smoke("--wheel", str(broken))
     assert result.returncode != 0
-    assert "__version__" in result.stderr
+    assert missing_module in result.stderr or "import pachinko_client failed" in result.stderr
+
+
+def test_smoke_fails_on_version_mismatch(
+    built_dist: tuple[Path, Path, Path],
+    tmp_path: Path,
+) -> None:
+    """A wheel whose `__version__` disagrees with installed metadata fails with exact message."""
+    _dist_dir, wheel, _sdist = built_dist
+    real_init = _read_wheel_member(wheel, "pachinko_client/__init__.py").decode("utf-8")
+    mutated = real_init.replace(
+        '__version__: str = _version("pachinko-client")',
+        '__version__: str = "9.9.9"',
+        1,
+    )
+    assert mutated != real_init
+    broken = _repack_wheel(
+        wheel,
+        tmp_path / wheel.name,
+        replace={"pachinko_client/__init__.py": mutated.encode("utf-8")},
+    )
+    result = _run_smoke("--wheel", str(broken))
+    assert result.returncode != 0
+    assert "pachinko_client.__version__ is '9.9.9', metadata says" in result.stderr
+
+
+def test_smoke_fails_on_unexpected_public_all(
+    built_dist: tuple[Path, Path, Path],
+    tmp_path: Path,
+) -> None:
+    """A wheel with the real `__version__` but shrunken `__all__` fails on `__all__` mismatch."""
+    _dist_dir, wheel, _sdist = built_dist
+    real_init = _read_wheel_member(wheel, "pachinko_client/__init__.py").decode("utf-8")
+    idx = real_init.index("__all__ = [")
+    mutated = real_init[:idx] + '__all__ = ["__version__"]\n'
+    broken = _repack_wheel(
+        wheel,
+        tmp_path / wheel.name,
+        replace={"pachinko_client/__init__.py": mutated.encode("utf-8")},
+    )
+    result = _run_smoke("--wheel", str(broken))
+    assert result.returncode != 0
+    assert "pachinko_client.__all__ is ['__version__']" in result.stderr
+
+
+def test_smoke_strips_hostile_proxy_env_vars_for_probe(
+    built_dist: tuple[Path, Path, Path],
+) -> None:
+    """Hostile upper/lower proxy vars and PACHINKO_BASE_URL cannot break the loopback probe."""
+    _dist_dir, wheel, _sdist = built_dist
+    result = _run_smoke(
+        "--wheel",
+        str(wheel),
+        extra_env={
+            "HTTP_PROXY": "http://127.0.0.1:1",
+            "HTTPS_PROXY": "http://127.0.0.1:1",
+            "ALL_PROXY": "http://127.0.0.1:1",
+            "NO_PROXY": "",
+            "http_proxy": "http://127.0.0.1:1",
+            "https_proxy": "http://127.0.0.1:1",
+            "all_proxy": "http://127.0.0.1:1",
+            "no_proxy": "",
+            "PACHINKO_BASE_URL": "http://ambient-shell.invalid",
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("label", "healthz_body"),
+    [
+        ("exits-zero", '    raise SystemExit(0)\n'),
+        (
+            "writes-stdout",
+            '    sys.stdout.write("unexpected\\n")\n'
+            '    sys.stderr.write(\'{"error": "transport_error", "message": "down"}\\n\')\n'
+            "    raise SystemExit(10)\n",
+        ),
+    ],
+)
+def test_smoke_fails_when_probe_exits_zero_or_writes_stdout(
+    built_dist: tuple[Path, Path, Path],
+    tmp_path: Path,
+    label: str,
+    healthz_body: str,
+) -> None:
+    """A wheel whose `healthz` probe exits 0 or writes to stdout fails the CLI smoke check."""
+    _dist_dir, wheel, _sdist = built_dist
+    fake_cli = (
+        "import importlib.metadata\n"
+        "import sys\n"
+        "def app(*_args, **_kwargs):\n"
+        "    args = sys.argv[1:]\n"
+        '    ver = importlib.metadata.version("pachinko-client")\n'
+        '    if args in (["--version"], ["version"]):\n'
+        '        sys.stdout.write(f"pachinko-client {ver}\\n")\n'
+        "        raise SystemExit(0)\n"
+        '    if args == ["--help"]:\n'
+        '        sys.stdout.write("--version --base-url --timeout --trust-env healthz readyz\\n")\n'
+        "        raise SystemExit(0)\n"
+        '    if "healthz" in args:\n'
+        f"{healthz_body}"
+        "    raise SystemExit(2)\n"
+    ).encode("utf-8")
+    broken = _repack_wheel(
+        wheel,
+        tmp_path / f"{label}-{wheel.name}",
+        replace={"pachinko_client/cli.py": fake_cli},
+    )
+    result = _run_smoke("--wheel", str(broken))
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "healthz" in result.stderr
 
 
 def test_smoke_fails_on_broken_cli_even_with_source_tree_on_pythonpath(
