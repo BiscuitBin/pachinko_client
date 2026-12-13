@@ -1,0 +1,423 @@
+-- allium: 3
+
+-- Single and batch publish specification (`PUT /pockets/{pocket_key}/records/{record_key}`
+-- and `POST /records`) for the `pachinko_client` library and `pachinko-client`
+-- CLI (decision 0018).
+--
+-- AHEAD-OF-IMPLEMENTATION NOTE: `PublishLibrarySurface`, `PublishWireSurface`,
+-- `BatchPublishWireSurface`, and `PublishCliSurface` are specified ahead of
+-- implementation (single publish in ticket 04; batch publish in ticket 08).
+-- Ticket 10 removes this note.
+
+use "./wire.allium" as wire
+use "./client.allium" as client
+
+------------------------------------------------------------
+-- Enumerations
+------------------------------------------------------------
+
+-- Single-publish result enum (`PublishOutcome` in `pachinko_client`, ticket 04).
+-- Excludes `equal_rank`, which single `PUT` refuses with `409 equal_rank`.
+enum PublishOutcome {
+    created | new_key | superseded | stale
+}
+
+-- Per-row batch-publish result enum (`BatchPublishOutcome` in
+-- `pachinko_client`, ticket 08). Extends `PublishOutcome` with `equal_rank`.
+enum BatchPublishOutcome {
+    created | new_key | superseded | stale | equal_rank
+}
+
+------------------------------------------------------------
+-- Value Types
+------------------------------------------------------------
+
+-- One input row for `PachinkoClient.publish_batch` (`PublishRecord`, ticket 08).
+-- Validated on construction via the shared wire codecs: non-empty strict-UTF-8
+-- `pocket_key` and `record_key`, signed 64-bit `rank`, and strict `bytes`
+-- `payload`.
+value PublishRecord {
+    pocket_key: String
+    record_key: String
+    rank: Integer
+    payload: wire/PayloadBytes
+}
+
+------------------------------------------------------------
+-- Entities
+------------------------------------------------------------
+
+-- Return type of `PachinkoClient.publish_batch(records)` (`BatchPublishResult`,
+-- ticket 08), holding one `BatchPublishOutcome` per input row in row order.
+entity BatchPublishResult {
+    outcomes: List<BatchPublishOutcome>
+
+    invariant NonEmptyBatchOutcomes {
+        outcomes.count >= 1
+    }
+}
+
+-- In-flight `PUT /pockets/{pocket_key}/records/{record_key}` call.
+entity PublishCall {
+    session: client/PachinkoClient
+    pocket_key: String
+    record_key: String
+    rank: Integer
+    payload: wire/PayloadBytes
+    result: PublishOutcome?
+    publish_state: pending | succeeded | refused | failed
+
+    transitions publish_state {
+        pending -> succeeded
+        pending -> refused
+        pending -> failed
+        terminal: succeeded, refused, failed
+    }
+
+    invariant NonEmptyPublishKeys {
+        pocket_key != "" and record_key != ""
+    }
+
+    invariant ValidPublishRank {
+        rank >= wire/config.min_rank and rank <= wire/config.max_rank
+    }
+}
+
+-- In-flight `POST /records` batch publish call.
+entity BatchPublishCall {
+    session: client/PachinkoClient
+    records: List<PublishRecord>
+    result: BatchPublishResult?
+    batch_publish_state: pending | succeeded | refused | failed
+
+    transitions batch_publish_state {
+        pending -> succeeded
+        pending -> refused
+        pending -> failed
+        terminal: succeeded, refused, failed
+    }
+
+    invariant NonEmptyValidBatchRecords {
+        records.count >= 1
+            and records.all(r =>
+                r.pocket_key != ""
+                and r.record_key != ""
+                and r.rank >= wire/config.min_rank
+                and r.rank <= wire/config.max_rank
+            )
+    }
+}
+
+------------------------------------------------------------
+-- Surfaces
+------------------------------------------------------------
+
+surface PublishLibrarySurface {
+    facing caller: client/LibraryCaller
+    context session: client/PachinkoClient
+
+    exposes:
+        session.base_url
+
+    provides:
+        CallPublish(caller, session, pocket_key, record_key, rank, payload)
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
+        RejectInvalidPublishInput(caller, session, detail)
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
+        CallPublishBatch(caller, session, records)
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
+        RejectInvalidPublishBatchInput(caller, session, detail)
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
+
+    @guarantee PublishWireContract
+        -- `PachinkoClient.publish(pocket_key, record_key, rank, payload) -> PublishOutcome`
+        -- sends `PUT /pockets/{pocket_key}/records/{record_key}` with exact
+        -- JSON body `{"rank": <int>, "payload": "<base64>"}` and no extra
+        -- fields (unknown request fields are refused by the service with
+        -- `400 bad_request`). `pocket_key` and `record_key` are non-empty
+        -- strict-UTF-8 strings percent-encoded as path segments (`/` as `%2F`,
+        -- `.` as `%2E`, `..` as `%2E%2E`); `rank` is a signed 64-bit integer;
+        -- `payload` is strict `bytes` encoded as canonical padded base64 (empty
+        -- and non-UTF-8 bytes round-trip). Invalid inputs or transport URL
+        -- length overflow raise `InvalidArgumentError` before sending; HTTP
+        -- `414 URI Too Long` fails closed with `ProtocolError`. HTTP `200` with
+        -- `{"outcome": "created" | "new_key" | "superseded" | "stale"}` returns
+        -- `PublishOutcome`; an unknown value fails closed with `ProtocolError`.
+        -- `409 equal_rank` raises `EqualRankError` regardless of payload.
+        -- Documented refusals are `409 equal_rank`, `400 bad_request`,
+        -- `413 payload_too_large` (single `PUT` counts as row 1),
+        -- `413 body_too_large`, `408 request_timeout`, and `503 not_ready`;
+        -- any refusal from the 11-row map maps to its typed `RefusalError`
+        -- (never `PullTimeoutError`) through `client/WireRefusalMappingSurface`.
+        -- Retrying after `408` or transport failure is safe (never done
+        -- automatically by the client), though a retry returning `stale` or
+        -- `EqualRankError` shows that rank or higher is stored rather than
+        -- proving the first attempt landed. Unlanded T60 (`PUT /records/{*name}`,
+        -- key rules, `InvalidRecordName`) is not enforced at pin
+        -- `2df967e4149c31a71b515d55093835d84905494e`.
+
+    @guarantee PublishBatchWireContract
+        -- `PachinkoClient.publish_batch(records) -> BatchPublishResult` takes a
+        -- non-empty sequence of `PublishRecord` items (an empty sequence or any
+        -- invalid row raises `InvalidArgumentError` before sending) and sends
+        -- `POST /records` with exact JSON body
+        -- `{"records": [{"pocket_key", "record_key", "rank", "payload"}, ...]}`
+        -- and no extra fields. Keys in JSON bodies are validated without
+        -- percent-encoding (`"a/b"` travels as `"a/b"`). HTTP `200` with
+        -- `{"outcomes": [...]}` returns `BatchPublishResult(outcomes=...)` in
+        -- row order, each entry a `BatchPublishOutcome` (`created`, `new_key`,
+        -- `superseded`, `stale`, or `equal_rank`); rows apply independently in
+        -- order and per-row `equal_rank` is data rather than a refusal. A
+        -- response whose `outcomes` length differs from `len(records)` or
+        -- contains an unknown entry fails closed with `ProtocolError`. Whole-
+        -- batch refusals apply before any row takes effect, checked in order:
+        -- (1) `413 body_too_large`, (2) `400 bad_request` (invalid JSON,
+        -- unknown/missing/wrongly typed field, out-of-range rank, or empty
+        -- `records`), (3) `413 too_many_rows`, (4) `400 bad_request` (first bad
+        -- base64 row), (5) `413 payload_too_large` (first oversized row), plus
+        -- cross-cutting `408 request_timeout` and `503 not_ready`; any refusal
+        -- from the 11-row map maps to its typed `RefusalError` (never
+        -- `PullTimeoutError`) through `client/WireRefusalMappingSurface`.
+        -- Refusal `message` text (whether `records[n]` 0-based or `row N`
+        -- 1-based) is passed through verbatim without parsing. Retrying after
+        -- `408` or transport failure is safe (never automatic); per-row `stale`
+        -- or `equal_rank` on retry does not prove the first attempt landed.
+}
+
+-- Service replies observed on the wire for an in-flight single publish call.
+surface PublishWireSurface {
+    facing service: wire/Service
+    context call: PublishCall
+
+    exposes:
+        call.publish_state
+        call.result
+
+    provides:
+        DeliverPublishOutcome(service, call, publish_outcome)
+            when call.publish_state = pending
+        DeliverPublishRefusal(service, call, refusal)
+            when call.publish_state = pending
+        FailPublishCall(service, call, failure)
+            when call.publish_state = pending
+}
+
+-- Service replies observed on the wire for an in-flight batch publish call.
+surface BatchPublishWireSurface {
+    facing service: wire/Service
+    context call: BatchPublishCall
+
+    exposes:
+        call.batch_publish_state
+        call.result
+
+    provides:
+        DeliverBatchPublishResult(service, call, batch_outcomes)
+            when call.batch_publish_state = pending
+        DeliverBatchPublishRefusal(service, call, refusal)
+            when call.batch_publish_state = pending
+        FailBatchPublishCall(service, call, failure)
+            when call.batch_publish_state = pending
+}
+
+surface PublishCliSurface {
+    facing operator: client/Operator
+    context options: client/CliRootOptions
+
+    exposes:
+        options.base_url
+        options.timeout
+        options.trust_env
+
+    provides:
+        RunCliPublishOk(operator, options)
+            when options.base_url != null and options.base_url != ""
+        RunCliPublishBatchAllApplied(operator, options)
+            when options.base_url != null and options.base_url != ""
+        RunCliPublishBatchWithEqualRank(operator, options)
+            when options.base_url != null and options.base_url != ""
+
+    @guarantee PublishCliCommand
+        -- `pachinko-client [OPTIONS] publish POCKET_KEY RECORD_KEY --rank INT [--payload-file PATH]`
+        -- reads raw payload bytes from `PATH` or binary stdin when `PATH` is
+        -- `-` (the default) so non-UTF-8 bytes round-trip byte for byte, with
+        -- no separate inline text payload flag. Missing, directory, or
+        -- unreadable `PATH` writes `{"error": "invalid_argument", "message": "<detail>"}`
+        -- naming the path and OS reason to stderr (empty stdout), sends zero
+        -- requests, and exits `2`. On success, prints
+        -- `{"outcome": "<created|new_key|superseded|stale>"}` to stdout (empty
+        -- stderr) and exits `0`. `EqualRankError` exits `21`; other refusals
+        -- and errors follow `client/CliRouteInvocation`.
+
+    @guarantee PublishBatchCliCommand
+        -- `pachinko-client [OPTIONS] publish-batch [--input PATH]` reads
+        -- NDJSON (one JSON object per non-blank line) from `PATH` or binary
+        -- stdin when `PATH` is `-` (the default), validates strict UTF-8 and
+        -- buffers all rows in memory before sending one `POST /records`
+        -- request with no client-side row count cap. Each non-blank line must
+        -- be a JSON object with exact keys `pocket_key`, `record_key`, `rank`,
+        -- and `payload` (decoded with `decode_payload` and validated via
+        -- `PublishRecord`). Unreadable input, invalid UTF-8, invalid JSON,
+        -- extra or missing keys, wrong types, invalid record fields, invalid
+        -- canonical base64, or zero non-blank lines writes
+        -- `{"error": "invalid_argument", "message": "<detail>"}` (naming the
+        -- 1-based line number for row errors) to stderr (empty stdout), sends
+        -- zero requests, and exits `2`. On HTTP `200`, prints
+        -- `{"outcomes": ["<created|new_key|superseded|stale|equal_rank>", ...]}`
+        -- to stdout (empty stderr) and exits `0` when no row is `equal_rank`,
+        -- or exits `6` when at least one row is `equal_rank`. Refusals and
+        -- errors follow `client/CliRouteInvocation`.
+}
+
+------------------------------------------------------------
+-- Rules
+------------------------------------------------------------
+
+rule CallPublish {
+    when: CallPublish(caller, session, pocket_key, record_key, rank, payload)
+    requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
+    requires: pocket_key != "" and record_key != ""
+    requires: rank >= wire/config.min_rank and rank <= wire/config.max_rank
+    ensures: PublishCall.created(
+        session: session,
+        pocket_key: pocket_key,
+        record_key: record_key,
+        rank: rank,
+        payload: payload,
+        result: null,
+        publish_state: pending
+    )
+}
+
+rule RejectInvalidPublishInput {
+    when: RejectInvalidPublishInput(caller, session, detail)
+    requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
+    ensures: wire/InvalidArgumentError.created(detail: detail)
+}
+
+rule DeliverPublishOutcome {
+    when: DeliverPublishOutcome(service, call, publish_outcome)
+    requires: call.publish_state = pending
+    ensures: call.result = publish_outcome
+    ensures: call.publish_state = succeeded
+}
+
+rule DeliverPublishRefusal {
+    when: DeliverPublishRefusal(service, call, refusal)
+    requires: call.publish_state = pending
+    requires: refusal.kind != PullTimeoutError
+    ensures: call.publish_state = refused
+}
+
+rule FailPublishCall {
+    when: FailPublishCall(service, call, failure)
+    requires: call.publish_state = pending
+    requires:
+        (failure.cause_kind = from_pachinko_error
+            and failure.pachinko_error.kind in {
+                ClientClosedError,
+                InvalidArgumentError,
+                TransportError,
+                TransportTimeoutError,
+                ProtocolError
+            })
+        or failure.cause_kind = from_foreign_exception
+    ensures: call.publish_state = failed
+}
+
+rule CallPublishBatch {
+    when: CallPublishBatch(caller, session, records)
+    requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
+    requires: records.count >= 1
+    requires: records.all(r =>
+        r.pocket_key != ""
+        and r.record_key != ""
+        and r.rank >= wire/config.min_rank
+        and r.rank <= wire/config.max_rank
+    )
+    ensures: BatchPublishCall.created(
+        session: session,
+        records: records,
+        result: null,
+        batch_publish_state: pending
+    )
+}
+
+rule RejectInvalidPublishBatchInput {
+    when: RejectInvalidPublishBatchInput(caller, session, detail)
+    requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
+    ensures: wire/InvalidArgumentError.created(detail: detail)
+}
+
+rule DeliverBatchPublishResult {
+    when: DeliverBatchPublishResult(service, call, batch_outcomes)
+    requires: call.batch_publish_state = pending
+    requires: batch_outcomes.count = call.records.count
+    ensures:
+        let batch_result = BatchPublishResult.created(outcomes: batch_outcomes)
+        call.result = batch_result
+    ensures: call.batch_publish_state = succeeded
+}
+
+rule DeliverBatchPublishRefusal {
+    when: DeliverBatchPublishRefusal(service, call, refusal)
+    requires: call.batch_publish_state = pending
+    requires: refusal.kind != PullTimeoutError
+    ensures: call.batch_publish_state = refused
+}
+
+rule FailBatchPublishCall {
+    when: FailBatchPublishCall(service, call, failure)
+    requires: call.batch_publish_state = pending
+    requires:
+        (failure.cause_kind = from_pachinko_error
+            and failure.pachinko_error.kind in {
+                ClientClosedError,
+                InvalidArgumentError,
+                TransportError,
+                TransportTimeoutError,
+                ProtocolError
+            })
+        or failure.cause_kind = from_foreign_exception
+    ensures: call.batch_publish_state = failed
+}
+
+rule RunCliPublishOk {
+    when: RunCliPublishOk(operator, options)
+    requires: options.base_url != null and options.base_url != ""
+    ensures: client/CliRouteInvocation.created(
+        command: publish,
+        exit_class: succeeded,
+        exit_code: 0,
+        stdout_json: true,
+        stderr_json: false
+    )
+}
+
+rule RunCliPublishBatchAllApplied {
+    when: RunCliPublishBatchAllApplied(operator, options)
+    requires: options.base_url != null and options.base_url != ""
+    ensures: client/CliRouteInvocation.created(
+        command: `publish-batch`,
+        exit_class: succeeded,
+        exit_code: 0,
+        stdout_json: true,
+        stderr_json: false
+    )
+}
+
+rule RunCliPublishBatchWithEqualRank {
+    when: RunCliPublishBatchWithEqualRank(operator, options)
+    requires: options.base_url != null and options.base_url != ""
+    ensures: client/CliRouteInvocation.created(
+        command: `publish-batch`,
+        exit_class: batch_equal_rank_data,
+        exit_code: 6,
+        stdout_json: true,
+        stderr_json: false
+    )
+}

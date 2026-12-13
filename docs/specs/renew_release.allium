@@ -1,0 +1,355 @@
+-- allium: 3
+
+-- Renew and release specification (`POST /leases/{lease_id}/renew` and
+-- `POST /leases/{lease_id}/release`) for the `pachinko_client` library and
+-- `pachinko-client` CLI (decision 0018; post-T51 wire pin
+-- `2df967e4149c31a71b515d55093835d84905494e`).
+--
+-- AHEAD-OF-IMPLEMENTATION NOTE: `RenewReleaseLibrarySurface`,
+-- `RenewWireSurface`, `ReleaseWireSurface`, and `RenewReleaseCliSurface` are
+-- specified ahead of implementation and are implemented in ticket 07.
+-- Ticket 10 removes this note.
+
+use "./wire.allium" as wire
+use "./client.allium" as client
+
+------------------------------------------------------------
+-- Enumerations
+------------------------------------------------------------
+
+-- Whether a released pocket still has queued or deferred records (`queued`) or
+-- goes idle (`idle`) (`PocketFate` in `pachinko_client`, ticket 07).
+enum PocketFate {
+    queued | idle
+}
+
+------------------------------------------------------------
+-- Entities
+------------------------------------------------------------
+
+-- Return type of `PachinkoClient.renew` (`RenewResult`, ticket 07; kept
+-- distinct from `MarkResult`). `expires_at` is milliseconds since the Unix
+-- epoch on the service's anchored monotonic clock (upstream decision 0026; not
+-- comparable with local wall time).
+entity RenewResult {
+    expires_at: Integer
+
+    invariant NonNegativeRenewExpiry {
+        expires_at >= 0
+    }
+}
+
+-- Return type of `PachinkoClient.release` (`ReleaseResult`, ticket 07; also
+-- exposed on `helper/HeldLease.release_result` in ticket 09). Post-T51 wire
+-- replies carry both `pocket` and the ended `lease_id`.
+entity ReleaseResult {
+    pocket: PocketFate
+    lease_id: wire/LeaseId
+}
+
+-- In-flight `POST /leases/{lease_id}/renew` call.
+entity RenewCall {
+    session: client/PachinkoClient
+    lease_id: wire/LeaseId
+    consumer_id: String
+    result: RenewResult?
+    renew_state: pending | succeeded | refused | failed
+
+    transitions renew_state {
+        pending -> succeeded
+        pending -> refused
+        pending -> failed
+        terminal: succeeded, refused, failed
+    }
+
+    invariant NonEmptyRenewConsumerId {
+        consumer_id != ""
+    }
+}
+
+-- In-flight `POST /leases/{lease_id}/release` call.
+entity ReleaseCall {
+    session: client/PachinkoClient
+    lease_id: wire/LeaseId
+    consumer_id: String
+    result: ReleaseResult?
+    release_state: pending | succeeded | refused | failed
+
+    transitions release_state {
+        pending -> succeeded
+        pending -> refused
+        pending -> failed
+        terminal: succeeded, refused, failed
+    }
+
+    invariant NonEmptyReleaseConsumerId {
+        consumer_id != ""
+    }
+}
+
+------------------------------------------------------------
+-- Surfaces
+------------------------------------------------------------
+
+surface RenewReleaseLibrarySurface {
+    facing caller: client/LibraryCaller
+    context session: client/PachinkoClient
+
+    exposes:
+        session.base_url
+
+    provides:
+        CallRenew(caller, session, lease_id, consumer_id)
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
+        RejectInvalidRenewInput(caller, session, detail)
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
+        CallRelease(caller, session, lease_id, consumer_id)
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
+        RejectInvalidReleaseInput(caller, session, detail)
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
+
+    @guarantee RenewWireContract
+        -- `PachinkoClient.renew(lease_id, consumer_id) -> RenewResult` sends
+        -- `POST /leases/{lease_id}/renew` with exact JSON body
+        -- `{"consumer_id": "..."}` and no extra fields (T54 refuses unknown
+        -- fields; `consumer_id` is unencoded in JSON). `lease_id`
+        -- (`LeaseId | str`) is shape-checked without inspecting version or
+        -- variant bits (so well-formed non-v7 UUIDs such as UUIDv4 reach the
+        -- service for `409 lease_not_active`) and percent-encoded in the path;
+        -- `consumer_id` must be non-empty strict UTF-8. Invalid inputs raise
+        -- `InvalidArgumentError` before sending. HTTP `200` with
+        -- `{"expires_at": <int>}` returns `RenewResult(expires_at=<int>)`;
+        -- missing, negative, boolean, or non-integer `expires_at` or malformed
+        -- JSON fails closed with `ProtocolError`. Retrying after `408` or
+        -- transport failure is safe because `renew` is fenced to `lease_id`
+        -- (never retried automatically by `renew` itself; bounded retry lives
+        -- only in `hold_lease`). A late renew applied before the service
+        -- sweeps the lapse succeeds.
+
+    @guarantee ReleaseWireContract
+        -- `PachinkoClient.release(lease_id, consumer_id) -> ReleaseResult`
+        -- sends `POST /leases/{lease_id}/release` with exact JSON body
+        -- `{"consumer_id": "..."}` and no extra fields. Post-T51 HTTP `200`
+        -- with `{"pocket": "queued" | "idle", "lease_id": "<uuidv7>"}` returns
+        -- `ReleaseResult(pocket=PocketFate, lease_id=LeaseId)`, requiring the
+        -- returned `lease_id` to equal the requested `lease_id`. Pre-T51
+        -- replies omitting `lease_id`, invalid `lease_id` shapes, mismatched
+        -- `lease_id` values, unknown `pocket` values, or malformed JSON fail
+        -- closed with `ProtocolError`. Retrying `release` after `408` or a
+        -- post-send transport failure is not safe (and never automatic): if the
+        -- first release applied, a retry answers `409 lease_not_active` and the
+        -- `PocketFate` is lost. A late release applied before the service
+        -- sweeps the lapse succeeds and reconciles the held set.
+
+    @guarantee LeaseControlRefusalCheckOrder
+        -- Service refusal check order (`http-api.md`, "Routes"):
+        -- (1) `400 bad_request` (lease id shape checked first before reaching
+        -- the queue owner, or invalid JSON body / unknown field),
+        -- (2) `409 lease_not_active` (ended or never-existed lease, including
+        -- well-formed non-v7 UUIDs),
+        -- (3) `403 lease_not_yours` (another consumer id's active lease).
+        -- Cross-cutting refusals are `413 body_too_large`,
+        -- `408 request_timeout`, and `503 not_ready`; any refusal from the
+        -- 11-row map maps to its typed `RefusalError` (never `PullTimeoutError`)
+        -- through `client/WireRefusalMappingSurface`. A refused action changes
+        -- and extends nothing.
+}
+
+-- Service replies observed on the wire for an in-flight renew call.
+surface RenewWireSurface {
+    facing service: wire/Service
+    context call: RenewCall
+
+    exposes:
+        call.renew_state
+        call.result
+
+    provides:
+        DeliverRenewResult(service, call, expires_at)
+            when call.renew_state = pending
+        DeliverRenewRefusal(service, call, refusal)
+            when call.renew_state = pending
+        FailRenewCall(service, call, failure)
+            when call.renew_state = pending
+}
+
+-- Service replies observed on the wire for an in-flight release call.
+surface ReleaseWireSurface {
+    facing service: wire/Service
+    context call: ReleaseCall
+
+    exposes:
+        call.release_state
+        call.result
+
+    provides:
+        DeliverReleaseResult(service, call, pocket, returned_lease_id)
+            when call.release_state = pending
+        DeliverReleaseRefusal(service, call, refusal)
+            when call.release_state = pending
+        FailReleaseCall(service, call, failure)
+            when call.release_state = pending
+}
+
+surface RenewReleaseCliSurface {
+    facing operator: client/Operator
+    context options: client/CliRootOptions
+
+    exposes:
+        options.base_url
+        options.timeout
+        options.trust_env
+
+    provides:
+        RunCliRenewOk(operator, options)
+            when options.base_url != null and options.base_url != ""
+        RunCliReleaseOk(operator, options)
+            when options.base_url != null and options.base_url != ""
+
+    @guarantee RenewReleaseCliCommands
+        -- `pachinko-client [OPTIONS] renew LEASE_ID CONSUMER_ID` prints
+        -- `{"expires_at": <int>}` on stdout (empty stderr) and exits `0`.
+        -- `pachinko-client [OPTIONS] release LEASE_ID CONSUMER_ID` prints
+        -- `{"pocket": "<queued|idle>", "lease_id": "<uuid>"}` on stdout (empty
+        -- stderr) and exits `0`. Refusals and errors write stderr JSON (empty
+        -- stdout) with exit codes per `client/CliRouteInvocation` (`20`
+        -- `bad_request`, `22` `lease_not_active`, `23` `lease_not_yours`, `28`
+        -- `body_too_large`, `29` `not_ready`, `30` `request_timeout`,
+        -- `2`/`10`/`11`/`12`/`1`).
+}
+
+------------------------------------------------------------
+-- Rules
+------------------------------------------------------------
+
+rule CallRenew {
+    when: CallRenew(caller, session, lease_id, consumer_id)
+    requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
+    requires: consumer_id != ""
+    ensures: RenewCall.created(
+        session: session,
+        lease_id: lease_id,
+        consumer_id: consumer_id,
+        result: null,
+        renew_state: pending
+    )
+}
+
+rule RejectInvalidRenewInput {
+    when: RejectInvalidRenewInput(caller, session, detail)
+    requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
+    ensures: wire/InvalidArgumentError.created(detail: detail)
+}
+
+rule DeliverRenewResult {
+    when: DeliverRenewResult(service, call, expires_at)
+    requires: call.renew_state = pending
+    requires: expires_at >= 0
+    ensures:
+        let renew_result = RenewResult.created(expires_at: expires_at)
+        call.result = renew_result
+    ensures: call.renew_state = succeeded
+}
+
+rule DeliverRenewRefusal {
+    when: DeliverRenewRefusal(service, call, refusal)
+    requires: call.renew_state = pending
+    requires: refusal.kind != PullTimeoutError
+    ensures: call.renew_state = refused
+}
+
+rule FailRenewCall {
+    when: FailRenewCall(service, call, failure)
+    requires: call.renew_state = pending
+    requires:
+        (failure.cause_kind = from_pachinko_error
+            and failure.pachinko_error.kind in {
+                ClientClosedError,
+                InvalidArgumentError,
+                TransportError,
+                TransportTimeoutError,
+                ProtocolError
+            })
+        or failure.cause_kind = from_foreign_exception
+    ensures: call.renew_state = failed
+}
+
+rule CallRelease {
+    when: CallRelease(caller, session, lease_id, consumer_id)
+    requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
+    requires: consumer_id != ""
+    ensures: ReleaseCall.created(
+        session: session,
+        lease_id: lease_id,
+        consumer_id: consumer_id,
+        result: null,
+        release_state: pending
+    )
+}
+
+rule RejectInvalidReleaseInput {
+    when: RejectInvalidReleaseInput(caller, session, detail)
+    requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
+    ensures: wire/InvalidArgumentError.created(detail: detail)
+}
+
+rule DeliverReleaseResult {
+    when: DeliverReleaseResult(service, call, pocket, returned_lease_id)
+    requires: call.release_state = pending
+    requires: returned_lease_id = call.lease_id
+    ensures:
+        let release_result = ReleaseResult.created(pocket: pocket, lease_id: returned_lease_id)
+        call.result = release_result
+    ensures: call.release_state = succeeded
+}
+
+rule DeliverReleaseRefusal {
+    when: DeliverReleaseRefusal(service, call, refusal)
+    requires: call.release_state = pending
+    requires: refusal.kind != PullTimeoutError
+    ensures: call.release_state = refused
+}
+
+rule FailReleaseCall {
+    when: FailReleaseCall(service, call, failure)
+    requires: call.release_state = pending
+    requires:
+        (failure.cause_kind = from_pachinko_error
+            and failure.pachinko_error.kind in {
+                ClientClosedError,
+                InvalidArgumentError,
+                TransportError,
+                TransportTimeoutError,
+                ProtocolError
+            })
+        or failure.cause_kind = from_foreign_exception
+    ensures: call.release_state = failed
+}
+
+rule RunCliRenewOk {
+    when: RunCliRenewOk(operator, options)
+    requires: options.base_url != null and options.base_url != ""
+    ensures: client/CliRouteInvocation.created(
+        command: renew,
+        exit_class: succeeded,
+        exit_code: 0,
+        stdout_json: true,
+        stderr_json: false
+    )
+}
+
+rule RunCliReleaseOk {
+    when: RunCliReleaseOk(operator, options)
+    requires: options.base_url != null and options.base_url != ""
+    ensures: client/CliRouteInvocation.created(
+        command: release,
+        exit_class: succeeded,
+        exit_code: 0,
+        stdout_json: true,
+        stderr_json: false
+    )
+}

@@ -1,0 +1,314 @@
+-- allium: 3
+
+-- Health and readiness probe specification (`GET /healthz` and `GET /readyz`)
+-- for the `pachinko_client` library and `pachinko-client` CLI (decision 0018).
+--
+-- AHEAD-OF-IMPLEMENTATION NOTE: `ProbeLibrarySurface`, `HealthzWireSurface`,
+-- `ReadyzWireSurface`, and `ProbeCliSurface` are specified ahead of
+-- implementation and are implemented in ticket 03. Ticket 10 removes this note.
+
+use "./wire.allium" as wire
+use "./client.allium" as client
+
+------------------------------------------------------------
+-- Entities
+------------------------------------------------------------
+
+-- Return type of `PachinkoClient.healthz()` (`HealthStatus(ok: Literal[True] = True)`).
+entity HealthStatus {
+    ok: Boolean
+
+    invariant AlwaysHealthy {
+        ok = true
+    }
+}
+
+-- Return type of `PachinkoClient.readyz()` (`ReadinessStatus(ready: bool, message: str | None = None)`).
+entity ReadinessStatus {
+    ready: Boolean
+    message: String?
+
+    invariant ReadyHasNoMessage {
+        ready implies message = null
+    }
+
+    invariant NotReadyHasMessage {
+        not ready implies message != null
+    }
+}
+
+-- In-flight `GET /healthz` call tracked across request and wire reply.
+entity HealthzCall {
+    session: client/PachinkoClient
+    healthz_state: pending | succeeded | refused | failed
+    result: HealthStatus?
+
+    transitions healthz_state {
+        pending -> succeeded
+        pending -> refused
+        pending -> failed
+        terminal: succeeded, refused, failed
+    }
+}
+
+-- In-flight `GET /readyz` call tracked across request and wire reply.
+entity ReadyzCall {
+    session: client/PachinkoClient
+    readyz_state: pending | ready | not_ready | refused | failed
+    result: ReadinessStatus?
+
+    transitions readyz_state {
+        pending -> ready
+        pending -> not_ready
+        pending -> refused
+        pending -> failed
+        terminal: ready, not_ready, refused, failed
+    }
+}
+
+------------------------------------------------------------
+-- Surfaces
+------------------------------------------------------------
+
+surface ProbeLibrarySurface {
+    facing caller: client/LibraryCaller
+    context session: client/PachinkoClient
+
+    exposes:
+        session.base_url
+
+    provides:
+        CallHealthz(caller, session)
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
+        CallReadyz(caller, session)
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
+
+    @guarantee HealthzWireContract
+        -- `PachinkoClient.healthz()` sends `GET /healthz` with no request body
+        -- and no redirect following. Neither probe is bounded by the service's
+        -- `--request-timeout-ms`. Exact HTTP `200` with text body `"ok"`
+        -- returns `HealthStatus(ok=True)`. `GET /healthz` has no documented
+        -- refusal in `http-api.md` (it answers `200` whenever the process
+        -- serves HTTP); if a `503 not_ready` or any other refusal from the
+        -- 11-row map is returned on `/healthz`, it is handled strictly by
+        -- `client/WireRefusalMappingSurface`'s uniform refusal decoder (raising
+        -- `NotReadyError` for `503 not_ready`, or the matching `RefusalError`
+        -- subclass, never `PullTimeoutError`). Any other `200` body, unexpected
+        -- status, or malformed refusal fails closed with `ProtocolError`. Never
+        -- retried automatically.
+
+    @guarantee ReadyzWireContract
+        -- `PachinkoClient.readyz()` sends `GET /readyz` with no request body
+        -- and no redirect following. Neither probe is bounded by the service's
+        -- `--request-timeout-ms`. HTTP `204` with empty body returns
+        -- `ReadinessStatus(ready=True, message=None)`. HTTP `503` with
+        -- `{"error": "not_ready", "message": "<text>"}` (for example
+        -- `"starting"` or `"stopping"`) returns
+        -- `ReadinessStatus(ready=False, message=<text>)` as data, NOT
+        -- `NotReadyError`. No other refusal is documented for `GET /readyz`,
+        -- while any other refusal from the 11-row map still maps to its typed
+        -- `RefusalError` (never `PullTimeoutError`) through
+        -- `client/WireRefusalMappingSurface`'s uniform refusal decoder. A `204`
+        -- response with a non-empty body, a `not_ready` code at any status
+        -- other than `503`, or any unexpected status fails closed with
+        -- `ProtocolError`. Never retried automatically.
+}
+
+-- Service replies observed on the wire for an in-flight `GET /healthz` call.
+surface HealthzWireSurface {
+    facing service: wire/Service
+    context call: HealthzCall
+
+    exposes:
+        call.healthz_state
+        call.result
+
+    provides:
+        DeliverHealthzOk(service, call)
+            when call.healthz_state = pending
+        DeliverHealthzRefusal(service, call, refusal)
+            when call.healthz_state = pending
+        FailHealthzCall(service, call, failure)
+            when call.healthz_state = pending
+}
+
+-- Service replies observed on the wire for an in-flight `GET /readyz` call.
+surface ReadyzWireSurface {
+    facing service: wire/Service
+    context call: ReadyzCall
+
+    exposes:
+        call.readyz_state
+        call.result
+
+    provides:
+        DeliverReadyzServing(service, call)
+            when call.readyz_state = pending
+        DeliverReadyzNotReady(service, call, message)
+            when call.readyz_state = pending
+        DeliverReadyzRefusal(service, call, refusal)
+            when call.readyz_state = pending
+        FailReadyzCall(service, call, failure)
+            when call.readyz_state = pending
+}
+
+surface ProbeCliSurface {
+    facing operator: client/Operator
+    context options: client/CliRootOptions
+
+    exposes:
+        options.base_url
+        options.timeout
+        options.trust_env
+
+    provides:
+        RunCliHealthzOk(operator, options)
+            when options.base_url != null and options.base_url != ""
+        RunCliReadyzReady(operator, options)
+            when options.base_url != null and options.base_url != ""
+        RunCliReadyzNotReady(operator, options)
+            when options.base_url != null and options.base_url != ""
+
+    @guarantee ProbeCliCommandsAndOutputs
+        -- `healthz` and `readyz` are separate commands taking no arguments
+        -- beside the shared root options.
+        -- `pachinko-client [OPTIONS] healthz` prints `{"ok": true}` on stdout
+        -- (empty stderr) and exits `0`.
+        -- `pachinko-client [OPTIONS] readyz` prints `{"ready": true}` on
+        -- stdout (empty stderr) and exits `0`, or
+        -- `{"ready": false, "message": "<text>"}` on stdout (empty stderr) and
+        -- exits `3` when the service reports not ready.
+        -- Transport, protocol, refusal, missing-base-URL, and unexpected
+        -- errors write single-line JSON to stderr (empty stdout) with the exit
+        -- codes specified on `client/CliRouteInvocation` (`2`, `10`, `11`,
+        -- `12`, `29` on `healthz`, `20`-`28` and `30` for other mapped
+        -- refusals, `1`).
+}
+
+------------------------------------------------------------
+-- Rules
+------------------------------------------------------------
+
+rule CallHealthz {
+    when: CallHealthz(caller, session)
+    requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
+    ensures: HealthzCall.created(session: session, healthz_state: pending, result: null)
+}
+
+rule DeliverHealthzOk {
+    when: DeliverHealthzOk(service, call)
+    requires: call.healthz_state = pending
+    ensures:
+        let health_status = HealthStatus.created(ok: true)
+        call.result = health_status
+    ensures: call.healthz_state = succeeded
+}
+
+rule DeliverHealthzRefusal {
+    when: DeliverHealthzRefusal(service, call, refusal)
+    requires: call.healthz_state = pending
+    requires: refusal.kind != PullTimeoutError
+    ensures: call.healthz_state = refused
+}
+
+rule FailHealthzCall {
+    when: FailHealthzCall(service, call, failure)
+    requires: call.healthz_state = pending
+    requires:
+        (failure.cause_kind = from_pachinko_error
+            and failure.pachinko_error.kind in {
+                ClientClosedError,
+                InvalidArgumentError,
+                TransportError,
+                TransportTimeoutError,
+                ProtocolError
+            })
+        or failure.cause_kind = from_foreign_exception
+    ensures: call.healthz_state = failed
+}
+
+rule CallReadyz {
+    when: CallReadyz(caller, session)
+    requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
+    ensures: ReadyzCall.created(session: session, readyz_state: pending, result: null)
+}
+
+rule DeliverReadyzServing {
+    when: DeliverReadyzServing(service, call)
+    requires: call.readyz_state = pending
+    ensures:
+        let readiness_status = ReadinessStatus.created(ready: true, message: null)
+        call.result = readiness_status
+    ensures: call.readyz_state = ready
+}
+
+rule DeliverReadyzNotReady {
+    when: DeliverReadyzNotReady(service, call, message)
+    requires: call.readyz_state = pending
+    ensures:
+        let readiness_status = ReadinessStatus.created(ready: false, message: message)
+        call.result = readiness_status
+    ensures: call.readyz_state = not_ready
+}
+
+rule DeliverReadyzRefusal {
+    when: DeliverReadyzRefusal(service, call, refusal)
+    requires: call.readyz_state = pending
+    requires: refusal.code != not_ready
+    requires: refusal.kind != PullTimeoutError
+    ensures: call.readyz_state = refused
+}
+
+rule FailReadyzCall {
+    when: FailReadyzCall(service, call, failure)
+    requires: call.readyz_state = pending
+    requires:
+        (failure.cause_kind = from_pachinko_error
+            and failure.pachinko_error.kind in {
+                ClientClosedError,
+                InvalidArgumentError,
+                TransportError,
+                TransportTimeoutError,
+                ProtocolError
+            })
+        or failure.cause_kind = from_foreign_exception
+    ensures: call.readyz_state = failed
+}
+
+rule RunCliHealthzOk {
+    when: RunCliHealthzOk(operator, options)
+    requires: options.base_url != null and options.base_url != ""
+    ensures: client/CliRouteInvocation.created(
+        command: healthz,
+        exit_class: succeeded,
+        exit_code: 0,
+        stdout_json: true,
+        stderr_json: false
+    )
+}
+
+rule RunCliReadyzReady {
+    when: RunCliReadyzReady(operator, options)
+    requires: options.base_url != null and options.base_url != ""
+    ensures: client/CliRouteInvocation.created(
+        command: readyz,
+        exit_class: succeeded,
+        exit_code: 0,
+        stdout_json: true,
+        stderr_json: false
+    )
+}
+
+rule RunCliReadyzNotReady {
+    when: RunCliReadyzNotReady(operator, options)
+    requires: options.base_url != null and options.base_url != ""
+    ensures: client/CliRouteInvocation.created(
+        command: readyz,
+        exit_class: not_ready_data,
+        exit_code: 3,
+        stdout_json: true,
+        stderr_json: false
+    )
+}

@@ -1,0 +1,334 @@
+-- allium: 3
+
+-- Ack and nack specification (`POST /leases/{lease_id}/ack` and
+-- `POST /leases/{lease_id}/nack`) for the `pachinko_client` library and
+-- `pachinko-client` CLI (decision 0018; post-T51 wire pin
+-- `2df967e4149c31a71b515d55093835d84905494e`).
+--
+-- AHEAD-OF-IMPLEMENTATION NOTE: `SettleLibrarySurface`, `AckWireSurface`,
+-- `NackWireSurface`, and `SettleCliSurface` are specified ahead of
+-- implementation and are implemented in ticket 06. Ticket 10 removes this note.
+
+use "./wire.allium" as wire
+use "./client.allium" as client
+
+------------------------------------------------------------
+-- Entities
+------------------------------------------------------------
+
+-- Return type of `PachinkoClient.ack` and `PachinkoClient.nack` (`MarkResult`,
+-- ticket 06; kept distinct from `RenewResult`). `expires_at` is milliseconds
+-- since the Unix epoch on the service's anchored monotonic clock (upstream
+-- decision 0026; not comparable with local wall time).
+entity MarkResult {
+    expires_at: Integer
+
+    invariant NonNegativeMarkExpiry {
+        expires_at >= 0
+    }
+}
+
+-- In-flight `POST /leases/{lease_id}/ack` call.
+entity AckCall {
+    session: client/PachinkoClient
+    lease_id: wire/LeaseId
+    consumer_id: String
+    record_key: String
+    result: MarkResult?
+    ack_state: pending | succeeded | refused | failed
+
+    transitions ack_state {
+        pending -> succeeded
+        pending -> refused
+        pending -> failed
+        terminal: succeeded, refused, failed
+    }
+
+    invariant NonEmptyAckConsumerId {
+        consumer_id != ""
+    }
+}
+
+-- In-flight `POST /leases/{lease_id}/nack` call.
+entity NackCall {
+    session: client/PachinkoClient
+    lease_id: wire/LeaseId
+    consumer_id: String
+    record_key: String
+    result: MarkResult?
+    nack_state: pending | succeeded | refused | failed
+
+    transitions nack_state {
+        pending -> succeeded
+        pending -> refused
+        pending -> failed
+        terminal: succeeded, refused, failed
+    }
+
+    invariant NonEmptyNackConsumerId {
+        consumer_id != ""
+    }
+}
+
+------------------------------------------------------------
+-- Surfaces
+------------------------------------------------------------
+
+surface SettleLibrarySurface {
+    facing caller: client/LibraryCaller
+    context session: client/PachinkoClient
+
+    exposes:
+        session.base_url
+
+    provides:
+        CallAck(caller, session, lease_id, consumer_id, record_key)
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
+        RejectInvalidAckInput(caller, session, detail)
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
+        CallNack(caller, session, lease_id, consumer_id, record_key)
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
+        RejectInvalidNackInput(caller, session, detail)
+            when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
+
+    @guarantee AckAndNackWireContract
+        -- `PachinkoClient.ack(lease_id, consumer_id, record_key) -> MarkResult`
+        -- sends `POST /leases/{lease_id}/ack`;
+        -- `PachinkoClient.nack(lease_id, consumer_id, record_key) -> MarkResult`
+        -- sends `POST /leases/{lease_id}/nack`. Each sends exact JSON body
+        -- `{"consumer_id": "...", "record_key": "..."}` with no extra fields
+        -- (no `pocket_key` in the MVP; T54 refuses unknown fields; JSON fields
+        -- are sent unencoded). `lease_id` (`LeaseId | str`) is shape-checked
+        -- without inspecting version or variant bits (so well-formed non-v7
+        -- UUIDs such as UUIDv4 reach the service for `409 lease_not_active`)
+        -- and percent-encoded in the path; `consumer_id` must be non-empty
+        -- strict UTF-8; `record_key` must be strict UTF-8 and accepts `""` so
+        -- held records with empty keys can be settled. Invalid inputs raise
+        -- `InvalidArgumentError` before sending. Post-T51 HTTP `200` with
+        -- `{"expires_at": <int>}` returns `MarkResult(expires_at=<int>)`;
+        -- pre-T51 `{"outcome": "acked"}` or `{"outcome": "nacked"}`, missing,
+        -- negative, boolean, or non-integer `expires_at`, or malformed JSON
+        -- fails closed with `ProtocolError`. The first mark stands: repeating
+        -- the same mark extends `expires_at` and answers `MarkResult`
+        -- indistinguishably from a first mark; the opposite mark is refused
+        -- with `409 mark_conflict`. Retrying the same mark after `408` or
+        -- transport failure is safe (never automatic), though `409 lease_not_active`
+        -- after the lease ended does not prove whether the first mark applied.
+
+    @guarantee SettleRefusalCheckOrder
+        -- Service refusal check order (`http-api.md`, "Routes"):
+        -- (1) `400 bad_request` (lease id shape checked first before reaching
+        -- the queue owner, or invalid JSON body / unknown field),
+        -- (2) `409 lease_not_active` (ended or never-existed lease, including
+        -- well-formed non-v7 UUIDs),
+        -- (3) `403 lease_not_yours` (another consumer id's active lease),
+        -- (4) `404 record_not_held` (record not held under this lease's pocket),
+        -- (5) `409 mark_conflict` (record already marked the opposite way).
+        -- Cross-cutting refusals are `413 body_too_large`,
+        -- `408 request_timeout`, and `503 not_ready`; any refusal from the
+        -- 11-row map maps to its typed `RefusalError` (never `PullTimeoutError`)
+        -- through `client/WireRefusalMappingSurface`. The two `409` codes
+        -- (`lease_not_active` and `mark_conflict`) are distinguished strictly
+        -- by refusal `code`, never by HTTP status alone. A refused action
+        -- extends and resets nothing.
+}
+
+-- Service replies observed on the wire for an in-flight ack call.
+surface AckWireSurface {
+    facing service: wire/Service
+    context call: AckCall
+
+    exposes:
+        call.ack_state
+        call.result
+
+    provides:
+        DeliverAckResult(service, call, expires_at)
+            when call.ack_state = pending
+        DeliverAckRefusal(service, call, refusal)
+            when call.ack_state = pending
+        FailAckCall(service, call, failure)
+            when call.ack_state = pending
+}
+
+-- Service replies observed on the wire for an in-flight nack call.
+surface NackWireSurface {
+    facing service: wire/Service
+    context call: NackCall
+
+    exposes:
+        call.nack_state
+        call.result
+
+    provides:
+        DeliverNackResult(service, call, expires_at)
+            when call.nack_state = pending
+        DeliverNackRefusal(service, call, refusal)
+            when call.nack_state = pending
+        FailNackCall(service, call, failure)
+            when call.nack_state = pending
+}
+
+surface SettleCliSurface {
+    facing operator: client/Operator
+    context options: client/CliRootOptions
+
+    exposes:
+        options.base_url
+        options.timeout
+        options.trust_env
+
+    provides:
+        RunCliAckOk(operator, options)
+            when options.base_url != null and options.base_url != ""
+        RunCliNackOk(operator, options)
+            when options.base_url != null and options.base_url != ""
+
+    @guarantee SettleCliCommands
+        -- `pachinko-client [OPTIONS] ack LEASE_ID CONSUMER_ID RECORD_KEY` and
+        -- `pachinko-client [OPTIONS] nack LEASE_ID CONSUMER_ID RECORD_KEY`
+        -- print `{"expires_at": <int>}` on stdout (empty stderr) and exit `0`.
+        -- Refusals and errors write stderr JSON (empty stdout) with exit codes
+        -- per `client/CliRouteInvocation` (`20` `bad_request`, `22`
+        -- `lease_not_active`, `23` `lease_not_yours`, `24` `record_not_held`,
+        -- `25` `mark_conflict`, `28` `body_too_large`, `29` `not_ready`, `30`
+        -- `request_timeout`, `2`/`10`/`11`/`12`/`1`).
+}
+
+------------------------------------------------------------
+-- Rules
+------------------------------------------------------------
+
+rule CallAck {
+    when: CallAck(caller, session, lease_id, consumer_id, record_key)
+    requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
+    requires: consumer_id != ""
+    ensures: AckCall.created(
+        session: session,
+        lease_id: lease_id,
+        consumer_id: consumer_id,
+        record_key: record_key,
+        result: null,
+        ack_state: pending
+    )
+}
+
+rule RejectInvalidAckInput {
+    when: RejectInvalidAckInput(caller, session, detail)
+    requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
+    ensures: wire/InvalidArgumentError.created(detail: detail)
+}
+
+rule DeliverAckResult {
+    when: DeliverAckResult(service, call, expires_at)
+    requires: call.ack_state = pending
+    requires: expires_at >= 0
+    ensures:
+        let mark_result = MarkResult.created(expires_at: expires_at)
+        call.result = mark_result
+    ensures: call.ack_state = succeeded
+}
+
+rule DeliverAckRefusal {
+    when: DeliverAckRefusal(service, call, refusal)
+    requires: call.ack_state = pending
+    requires: refusal.kind != PullTimeoutError
+    ensures: call.ack_state = refused
+}
+
+rule FailAckCall {
+    when: FailAckCall(service, call, failure)
+    requires: call.ack_state = pending
+    requires:
+        (failure.cause_kind = from_pachinko_error
+            and failure.pachinko_error.kind in {
+                ClientClosedError,
+                InvalidArgumentError,
+                TransportError,
+                TransportTimeoutError,
+                ProtocolError
+            })
+        or failure.cause_kind = from_foreign_exception
+    ensures: call.ack_state = failed
+}
+
+rule CallNack {
+    when: CallNack(caller, session, lease_id, consumer_id, record_key)
+    requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
+    requires: consumer_id != ""
+    ensures: NackCall.created(
+        session: session,
+        lease_id: lease_id,
+        consumer_id: consumer_id,
+        record_key: record_key,
+        result: null,
+        nack_state: pending
+    )
+}
+
+rule RejectInvalidNackInput {
+    when: RejectInvalidNackInput(caller, session, detail)
+    requires: session.state = open
+    requires: session.owns_http_client or not session.supplied_client_closed
+    ensures: wire/InvalidArgumentError.created(detail: detail)
+}
+
+rule DeliverNackResult {
+    when: DeliverNackResult(service, call, expires_at)
+    requires: call.nack_state = pending
+    requires: expires_at >= 0
+    ensures:
+        let mark_result = MarkResult.created(expires_at: expires_at)
+        call.result = mark_result
+    ensures: call.nack_state = succeeded
+}
+
+rule DeliverNackRefusal {
+    when: DeliverNackRefusal(service, call, refusal)
+    requires: call.nack_state = pending
+    requires: refusal.kind != PullTimeoutError
+    ensures: call.nack_state = refused
+}
+
+rule FailNackCall {
+    when: FailNackCall(service, call, failure)
+    requires: call.nack_state = pending
+    requires:
+        (failure.cause_kind = from_pachinko_error
+            and failure.pachinko_error.kind in {
+                ClientClosedError,
+                InvalidArgumentError,
+                TransportError,
+                TransportTimeoutError,
+                ProtocolError
+            })
+        or failure.cause_kind = from_foreign_exception
+    ensures: call.nack_state = failed
+}
+
+rule RunCliAckOk {
+    when: RunCliAckOk(operator, options)
+    requires: options.base_url != null and options.base_url != ""
+    ensures: client/CliRouteInvocation.created(
+        command: ack,
+        exit_class: succeeded,
+        exit_code: 0,
+        stdout_json: true,
+        stderr_json: false
+    )
+}
+
+rule RunCliNackOk {
+    when: RunCliNackOk(operator, options)
+    requires: options.base_url != null and options.base_url != ""
+    ensures: client/CliRouteInvocation.created(
+        command: nack,
+        exit_class: succeeded,
+        exit_code: 0,
+        stdout_json: true,
+        stderr_json: false
+    )
+}
