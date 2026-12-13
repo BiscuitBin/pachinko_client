@@ -7,6 +7,7 @@ import gc
 import inspect
 import sys
 import warnings
+from collections import Counter
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,15 +35,19 @@ _BACKEND_CLASS_NAMES: dict[str, str] = {
 }
 
 AsyncFuncKey = tuple[str, str]
+ParamRowKey = tuple[tuple[str, int], ...]
 
 
 @dataclass
 class _BackendAuditState:
     """Per-session record of expected async items, executed backends, and policy violations."""
 
+    retained_items: list[pytest.Item] = field(default_factory=list)
     items_expected: dict[int, tuple[str, str]] = field(default_factory=dict)
     items_executed: dict[int, str] = field(default_factory=dict)
-    func_backend_counts: dict[AsyncFuncKey, dict[str, int]] = field(default_factory=dict)
+    func_backend_rows: dict[AsyncFuncKey, dict[str, Counter[ParamRowKey]]] = field(
+        default_factory=dict
+    )
     errors: list[str] = field(default_factory=list)
 
 
@@ -114,17 +119,25 @@ def _inspect_item(item: pytest.Item, state: _BackendAuditState) -> None:
     assert isinstance(item, pytest.Function)
     callspec = getattr(item, "callspec", None)
     backend = callspec.params.get("anyio_backend") if callspec is not None else None
-    if not isinstance(backend, str) or backend not in EXPECTED_BACKENDS:
+    if callspec is None or not isinstance(backend, str) or backend not in EXPECTED_BACKENDS:
         state.errors.append(
             f"{item.nodeid}: async test did not bind shared anyio_backend ({backend!r})"
         )
         return
     item_id = id(item)
     if item_id not in state.items_expected:
+        state.retained_items.append(item)
         state.items_expected[item_id] = (item.nodeid, backend)
         parent_id = item.parent.nodeid if item.parent is not None else ""
-        counts = state.func_backend_counts.setdefault((parent_id, item.originalname), {})
-        counts[backend] = counts.get(backend, 0) + 1
+        row: ParamRowKey = tuple(
+            sorted(
+                (name, id(val))
+                for name, val in callspec.params.items()
+                if name not in PROTECTED_FIXTURE_NAMES
+            )
+        )
+        by_backend = state.func_backend_rows.setdefault((parent_id, item.originalname), {})
+        by_backend.setdefault(backend, Counter())[row] += 1
 
 
 def _collect_leaked_coroutines(errors: list[str]) -> None:
@@ -248,13 +261,20 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
                     f"async test {nodeid} did not execute on expected backend "
                     f"{expected_backend!r} (ran={actual_backend!r})"
                 )
-        for (parent_id, orig_name), counts in state.func_backend_counts.items():
-            asyncio_count = counts.get("asyncio", 0)
-            trio_count = counts.get("trio", 0)
+        for (parent_id, orig_name), by_backend in state.func_backend_rows.items():
+            asyncio_rows = by_backend.get("asyncio", Counter())
+            trio_rows = by_backend.get("trio", Counter())
+            asyncio_count = sum(asyncio_rows.values())
+            trio_count = sum(trio_rows.values())
             if asyncio_count == 0 or trio_count == 0 or asyncio_count != trio_count:
                 errors.append(
                     f"async test {parent_id}::{orig_name} has unbalanced backend counts "
                     f"(asyncio={asyncio_count}, trio={trio_count})"
+                )
+            elif asyncio_rows != trio_rows:
+                errors.append(
+                    f"async test {parent_id}::{orig_name} has mismatched backend rows "
+                    f"between asyncio and trio"
                 )
         _collect_leaked_coroutines(errors)
 

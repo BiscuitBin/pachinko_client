@@ -369,6 +369,31 @@ def test_suite_fails_on_ambiguous_hyphen_and_asyncio_prefixed_param_ids(tmp_path
     assert proc_unbalanced.returncode != 0
     assert "unbalanced backend counts" in proc_unbalanced.stdout + proc_unbalanced.stderr
 
+    mismatched_dir = tmp_path / "mismatched_rows"
+    mismatched_dir.mkdir()
+    _write_proxy_conftest(mismatched_dir)
+    mismatch_conftest = mismatched_dir / "conftest.py"
+    mismatch_conftest.write_text(
+        mismatch_conftest.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if it.nodeid.endswith('[asyncio-1]') or it.nodeid.endswith('[trio-2]')\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    (mismatched_dir / "test_mismatched.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('val', [1, 2])\n"
+        "async def test_skewed(val: int) -> None:\n"
+        "    assert val in {1, 2}\n",
+        encoding="utf-8",
+    )
+    proc_mismatched = _run_pytest_on(mismatched_dir)
+    assert proc_mismatched.returncode != 0
+    assert "mismatched backend rows" in proc_mismatched.stdout + proc_mismatched.stderr
+
 
 @pytest.mark.parametrize(
     "backends",

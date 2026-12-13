@@ -18,25 +18,46 @@ PYTHON_SUFFIXES: frozenset[str] = frozenset({".py", ".pyi"})
 _INTERFACE_EXPOSE_RE = re.compile(r"(?ms)(^\[\[interfaces\]\]\n.*?^expose\s*=\s*)\[.*?\]")
 
 
-def _interface_expose_list(cfg_text: str) -> list[str]:
-    """Parse `tach.toml` via `tomllib` and return the `pachinko_client` interface `expose` list."""
-    parsed = tomllib.loads(cfg_text)
+def _extract_client_expose_and_rest(
+    cfg_text: str,
+) -> tuple[list[str], dict[str, object]]:
+    """Parse `tach.toml` via `tomllib`, returning `(client_expose, rest_of_config)`."""
+    try:
+        parsed = tomllib.loads(cfg_text)
+    except tomllib.TOMLDecodeError as exc:
+        msg = f"boundaries: invalid TOML in tach.toml: {exc}"
+        raise ValueError(msg) from exc
     raw_interfaces = parsed.get("interfaces")
     if not isinstance(raw_interfaces, list) or not raw_interfaces:
         msg = "boundaries: could not locate [[interfaces]] section in tach.toml"
         raise ValueError(msg)
+    found_expose: list[str] | None = None
+    stripped_interfaces: list[object] = []
     for entry in raw_interfaces:
         if not isinstance(entry, dict):
+            stripped_interfaces.append(entry)
             continue
         from_modules = entry.get("from")
-        if isinstance(from_modules, list) and "pachinko_client" in from_modules:
+        if (
+            found_expose is None
+            and isinstance(from_modules, list)
+            and "pachinko_client" in from_modules
+        ):
             expose = entry.get("expose")
-            if isinstance(expose, list) and all(isinstance(item, str) for item in expose):
-                return list(expose)
-            msg = "boundaries: [[interfaces]] expose must be a list of strings in tach.toml"
-            raise ValueError(msg)
-    msg = "boundaries: could not locate [[interfaces]] entry for pachinko_client in tach.toml"
-    raise ValueError(msg)
+            if not isinstance(expose, list) or not all(isinstance(item, str) for item in expose):
+                msg = "boundaries: [[interfaces]] expose must be a list of strings in tach.toml"
+                raise ValueError(msg)
+            found_expose = list(expose)
+            stripped_entry = {k: v for k, v in entry.items() if k != "expose"}
+            stripped_interfaces.append(stripped_entry)
+        else:
+            stripped_interfaces.append(entry)
+    if found_expose is None:
+        msg = "boundaries: could not locate [[interfaces]] entry for pachinko_client in tach.toml"
+        raise ValueError(msg)
+    rest = dict(parsed)
+    rest["interfaces"] = stripped_interfaces
+    return found_expose, rest
 
 
 def replace_interface_expose(
@@ -45,8 +66,8 @@ def replace_interface_expose(
     *,
     require_version: bool = False,
 ) -> str:
-    """Parse `tach.toml` `[[interfaces]]` and rewrite its `expose = [...]` array."""
-    current_expose = _interface_expose_list(cfg_text)
+    """Parse `tach.toml` `[[interfaces]]`, rewrite `expose`, and verify via `tomllib`."""
+    current_expose, before_rest = _extract_client_expose_and_rest(cfg_text)
     if require_version and (not current_expose or "__version__" not in current_expose):
         msg = (
             "boundaries: positive control expected non-empty [[interfaces]] expose list "
@@ -61,6 +82,10 @@ def replace_interface_expose(
     updated, count = _INTERFACE_EXPOSE_RE.subn(rf"\g<1>{rendered}", cfg_text, count=1)
     if count != 1:
         msg = "boundaries: could not locate [[interfaces]] expose array in tach.toml"
+        raise ValueError(msg)
+    after_expose, after_rest = _extract_client_expose_and_rest(updated)
+    if after_expose != new_expose or after_rest != before_rest:
+        msg = "boundaries: rewriting [[interfaces]] expose altered unexpected tach.toml content"
         raise ValueError(msg)
     return updated
 

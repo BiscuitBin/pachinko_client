@@ -747,6 +747,26 @@ def test_positive_controls_catch_multiline_empty_interface_expose(tmp_path: Path
     assert any("non-empty [[interfaces]] expose" in err for err in errors), errors
 
 
+def test_replace_interface_expose_rejects_misplaced_interface_or_bracket_entry() -> None:
+    """`replace_interface_expose` re-parses via tomllib and rejects wrong blocks or `]` entries."""
+    mod = _load_check_boundaries()
+    original_cfg = TACH_CONFIG.read_text(encoding="utf-8")
+
+    # Another [[interfaces]] block placed first must not be silently mutated.
+    other_first = original_cfg.replace(
+        "[[interfaces]]",
+        '[[interfaces]]\nfrom = ["other_pkg"]\nexpose = ["foo"]\n\n[[interfaces]]',
+        1,
+    )
+    with pytest.raises(ValueError, match=r"tach\.toml"):
+        mod.replace_interface_expose(other_first, [])
+
+    # An entry containing `]` breaks the naive bracket slice and must fail re-parse.
+    bracket_entry = mod.replace_interface_expose(original_cfg, ["__version__", "bad]name"])
+    with pytest.raises(ValueError, match=r"tach\.toml"):
+        mod.replace_interface_expose(bracket_entry, [])
+
+
 def _extract_hook_block(config_text: str, hook_id: str) -> dict[str, str]:
     """Extract key-value fields from one hook entry in `.pre-commit-config.yaml`."""
     lines = config_text.splitlines()
