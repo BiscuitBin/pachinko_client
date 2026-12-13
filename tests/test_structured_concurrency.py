@@ -97,6 +97,7 @@ def _write_proxy_conftest(directory: Path) -> None:
         "assert spec is not None and spec.loader is not None\n"
         "mod = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(mod)\n"
+        "pytest_generate_tests = mod.pytest_generate_tests\n"
         "pytest_collection_finish = mod.pytest_collection_finish\n"
         "pytest_deselected = mod.pytest_deselected\n"
         "pytest_fixture_setup = mod.pytest_fixture_setup\n"
@@ -395,10 +396,10 @@ def test_suite_fails_on_ambiguous_hyphen_and_asyncio_prefixed_param_ids(tmp_path
     assert "mismatched backend rows" in proc_mismatched.stdout + proc_mismatched.stderr
 
 
-def test_equal_value_param_ids_and_stacked_ids_are_distinguished_by_idlist(
+def test_equal_value_param_rows_and_stacked_ids_are_distinguished_by_index(
     tmp_path: Path,
 ) -> None:
-    """Rows sharing a value but differing in pytest id (cold/warm) must run on both backends."""
+    """Rows sharing a value (cold/warm) and unrecorded callspecs are caught by generation index."""
     skewed_dir = tmp_path / "cold_warm_skewed"
     skewed_dir.mkdir()
     _write_proxy_conftest(skewed_dir)
@@ -449,26 +450,28 @@ def test_equal_value_param_ids_and_stacked_ids_are_distinguished_by_idlist(
     proc_stacked = _run_pytest_on(stacked_dir)
     assert proc_stacked.returncode == 0, f"{proc_stacked.stdout}\n{proc_stacked.stderr}"
 
-    missing_dir = tmp_path / "missing_idlist"
-    missing_dir.mkdir()
-    _write_proxy_conftest(missing_dir)
-    missing_conftest = missing_dir / "conftest.py"
-    missing_conftest.write_text(
-        missing_conftest.read_text(encoding="utf-8")
+    unrecorded_dir = tmp_path / "unrecorded_callspec"
+    unrecorded_dir.mkdir()
+    _write_proxy_conftest(unrecorded_dir)
+    unrecorded_conftest = unrecorded_dir / "conftest.py"
+    unrecorded_conftest.write_text(
+        unrecorded_conftest.read_text(encoding="utf-8")
         + "\n"
-        + "def pytest_collection_modifyitems(items):\n"
-        + "    for it in items:\n"
-        + "        if hasattr(it, 'callspec') and hasattr(it.callspec, '_idlist'):\n"
-        + "            delattr(it.callspec, '_idlist')\n",
+        + "import copy\n\n"
+        + "def pytest_itemcollected(item):\n"
+        + "    if hasattr(item, 'callspec'):\n"
+        + "        item.callspec = copy.copy(item.callspec)\n",
         encoding="utf-8",
     )
-    (missing_dir / "test_missing.py").write_text(
-        "async def test_no_idlist() -> None:\n    assert True\n",
+    (unrecorded_dir / "test_unrecorded.py").write_text(
+        "async def test_copied_callspec() -> None:\n    assert True\n",
         encoding="utf-8",
     )
-    proc_missing = _run_pytest_on(missing_dir)
-    assert proc_missing.returncode != 0
-    assert "_idlist" in proc_missing.stdout + proc_missing.stderr
+    proc_unrecorded = _run_pytest_on(unrecorded_dir)
+    unrecorded_output = proc_unrecorded.stdout + proc_unrecorded.stderr
+    assert proc_unrecorded.returncode != 0
+    assert "INTERNALERROR" not in unrecorded_output
+    assert "has no parameter rows recorded at generation" in unrecorded_output
 
 
 _SESSION_FIXTURES_AC = (
@@ -534,8 +537,10 @@ def test_session_fixtures_asyncio_trio_valid_product_passes(tmp_path: Path) -> N
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
 
 
-def test_session_fixtures_ambiguous_backend_position_fails_closed(tmp_path: Path) -> None:
-    """Keeping only [asyncio-a-asyncio] and [trio-a-trio] fails closed on ambiguous position."""
+def test_session_fixtures_backend_matching_skewed_subset_fails_mismatched_rows(
+    tmp_path: Path,
+) -> None:
+    """Keeping only [asyncio-a-asyncio] and [trio-a-trio] fails with mismatched backend rows."""
     _write_proxy_conftest(tmp_path)
     conftest_path = tmp_path / "conftest.py"
     conftest_path.write_text(
@@ -549,7 +554,7 @@ def test_session_fixtures_ambiguous_backend_position_fails_closed(tmp_path: Path
         + "    ]\n",
         encoding="utf-8",
     )
-    (tmp_path / "test_ambiguous.py").write_text(
+    (tmp_path / "test_skewed_at.py").write_text(
         "import pytest\n\n"
         "@pytest.fixture(scope='session', params=['asyncio', 'trio'])\n"
         "def first(request: pytest.FixtureRequest) -> str:\n"
@@ -563,7 +568,169 @@ def test_session_fixtures_ambiguous_backend_position_fails_closed(tmp_path: Path
     )
     proc = _run_pytest_on(tmp_path)
     assert proc.returncode != 0, f"{proc.stdout}\n{proc.stderr}"
-    assert "backend id position cannot be determined" in proc.stdout + proc.stderr
+    assert "mismatched backend rows" in proc.stdout + proc.stderr
+
+
+def test_hidden_param_session_and_function_skew_fails_mismatched_rows(tmp_path: Path) -> None:
+    """Skew across session fixture + function parametrize with HIDDEN_PARAM fails."""
+    _write_proxy_conftest(tmp_path)
+    conftest_path = tmp_path / "conftest.py"
+    conftest_path.write_text(
+        conftest_path.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    keep = {('asyncio', 'show', 'hide'), ('trio', 'hide', 'show')}\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if (\n"
+        + "            it.callspec.params['anyio_backend'],\n"
+        + "            it.callspec.params['first'],\n"
+        + "            it.callspec.params['second'],\n"
+        + "        ) in keep\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_hidden_skew_1.py").write_text(
+        "import pytest\n\n"
+        "@pytest.fixture(\n"
+        "    scope='session',\n"
+        "    params=[\n"
+        "        pytest.param('show', id='asyncio'),\n"
+        "        pytest.param('hide', id=pytest.HIDDEN_PARAM),\n"
+        "    ],\n"
+        ")\n"
+        "def first(request: pytest.FixtureRequest) -> str:\n"
+        "    return str(request.param)\n\n"
+        "@pytest.mark.parametrize(\n"
+        "    'second',\n"
+        "    [\n"
+        "        pytest.param('show', id='asyncio'),\n"
+        "        pytest.param('hide', id=pytest.HIDDEN_PARAM),\n"
+        "    ],\n"
+        ")\n"
+        "async def test_pair(first: str, second: str) -> None:\n"
+        "    assert first and second\n",
+        encoding="utf-8",
+    )
+    proc = _run_pytest_on(tmp_path)
+    assert proc.returncode != 0, f"{proc.stdout}\n{proc.stderr}"
+    assert "mismatched backend rows" in proc.stdout + proc.stderr
+
+
+def test_hidden_param_stacked_parametrize_skew_fails_mismatched_rows(tmp_path: Path) -> None:
+    """Skew across two stacked parametrize marks with HIDDEN_PARAM fails."""
+    _write_proxy_conftest(tmp_path)
+    conftest_path = tmp_path / "conftest.py"
+    conftest_path.write_text(
+        conftest_path.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    keep = {('asyncio', 1, 10), ('trio', 2, 20)}\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if (\n"
+        + "            it.callspec.params['anyio_backend'],\n"
+        + "            it.callspec.params['a'],\n"
+        + "            it.callspec.params['b'],\n"
+        + "        ) in keep\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_hidden_skew_2.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize(\n"
+        "    'a',\n"
+        "    [pytest.param(1, id=pytest.HIDDEN_PARAM), pytest.param(2, id='same')],\n"
+        ")\n"
+        "@pytest.mark.parametrize(\n"
+        "    'b',\n"
+        "    [pytest.param(10, id='same'), pytest.param(20, id=pytest.HIDDEN_PARAM)],\n"
+        ")\n"
+        "async def test_stacked_hidden(a: int, b: int) -> None:\n"
+        "    assert a and b\n",
+        encoding="utf-8",
+    )
+    proc = _run_pytest_on(tmp_path)
+    assert proc.returncode != 0, f"{proc.stdout}\n{proc.stderr}"
+    assert "mismatched backend rows" in proc.stdout + proc.stderr
+
+
+def test_hidden_param_valid_parametrize_and_session_fixture_pass(tmp_path: Path) -> None:
+    """Valid parametrize and session fixture rows using pytest.HIDDEN_PARAM pass."""
+    param_dir = tmp_path / "hidden_param_ok"
+    param_dir.mkdir()
+    _write_proxy_conftest(param_dir)
+    (param_dir / "test_hidden_param_ok.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize(\n"
+        "    'v',\n"
+        "    [pytest.param(0, id=pytest.HIDDEN_PARAM), pytest.param(1, id='visible')],\n"
+        ")\n"
+        "async def test_hidden_param(v: int) -> None:\n"
+        "    assert v in {0, 1}\n",
+        encoding="utf-8",
+    )
+    proc_param = _run_pytest_on(param_dir)
+    assert proc_param.returncode == 0, f"{proc_param.stdout}\n{proc_param.stderr}"
+
+    fixture_dir = tmp_path / "hidden_fixture_ok"
+    fixture_dir.mkdir()
+    _write_proxy_conftest(fixture_dir)
+    (fixture_dir / "test_hidden_fixture_ok.py").write_text(
+        "import pytest\n\n"
+        "@pytest.fixture(\n"
+        "    scope='session',\n"
+        "    params=[\n"
+        "        pytest.param('h', id=pytest.HIDDEN_PARAM),\n"
+        "        pytest.param('v', id='visible'),\n"
+        "    ],\n"
+        ")\n"
+        "def mode(request: pytest.FixtureRequest) -> str:\n"
+        "    return str(request.param)\n\n"
+        "async def test_hidden_fixture(mode: str) -> None:\n"
+        "    assert mode in {'h', 'v'}\n",
+        encoding="utf-8",
+    )
+    proc_fixture = _run_pytest_on(fixture_dir)
+    assert proc_fixture.returncode == 0, f"{proc_fixture.stdout}\n{proc_fixture.stderr}"
+
+
+def test_module_pytest_generate_tests_valid_passes_and_skewed_fails(tmp_path: Path) -> None:
+    """Module-level pytest_generate_tests with duplicate values passes full and fails skewed."""
+    gen_test_source = (
+        "import pytest\n\n"
+        "def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:\n"
+        "    if 'v' in metafunc.fixturenames:\n"
+        "        metafunc.parametrize('v', [1, 1, 2])\n\n"
+        "async def test_generated(v: int) -> None:\n"
+        "    assert v in {1, 2}\n"
+    )
+
+    valid_dir = tmp_path / "gen_valid"
+    valid_dir.mkdir()
+    _write_proxy_conftest(valid_dir)
+    (valid_dir / "test_gen_valid.py").write_text(gen_test_source, encoding="utf-8")
+    proc_valid = _run_pytest_on(valid_dir)
+    assert proc_valid.returncode == 0, f"{proc_valid.stdout}\n{proc_valid.stderr}"
+
+    skewed_dir = tmp_path / "gen_skewed"
+    skewed_dir.mkdir()
+    _write_proxy_conftest(skewed_dir)
+    skewed_conftest = skewed_dir / "conftest.py"
+    skewed_conftest.write_text(
+        skewed_conftest.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if it.nodeid.endswith('[1_0-asyncio]') or it.nodeid.endswith('[1_1-trio]')\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    (skewed_dir / "test_gen_skewed.py").write_text(gen_test_source, encoding="utf-8")
+    proc_skewed = _run_pytest_on(skewed_dir)
+    assert proc_skewed.returncode != 0, f"{proc_skewed.stdout}\n{proc_skewed.stderr}"
+    assert "mismatched backend rows" in proc_skewed.stdout + proc_skewed.stderr
 
 
 @pytest.mark.parametrize(

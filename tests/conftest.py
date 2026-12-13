@@ -35,7 +35,7 @@ _BACKEND_CLASS_NAMES: dict[str, str] = {
 }
 
 AsyncFuncKey = tuple[str, str]
-ParamRowKey = tuple[str, ...]
+ParamRowKey = tuple[tuple[str, int], ...]
 
 
 @dataclass
@@ -45,13 +45,14 @@ class _BackendAuditState:
     retained_items: list[pytest.Item] = field(default_factory=list)
     items_expected: dict[int, tuple[str, str]] = field(default_factory=dict)
     items_executed: dict[int, str] = field(default_factory=dict)
-    func_backend_idlists: dict[AsyncFuncKey, dict[str, Counter[ParamRowKey]]] = field(
+    func_backend_rows: dict[AsyncFuncKey, dict[str, Counter[ParamRowKey]]] = field(
         default_factory=dict
     )
     errors: list[str] = field(default_factory=list)
 
 
 _AUDIT_KEY: pytest.StashKey[_BackendAuditState] = pytest.StashKey()
+_GENERATED_ROWS_KEY: pytest.StashKey[dict[int, tuple[object, ParamRowKey]]] = pytest.StashKey()
 
 
 def _state(session: pytest.Session) -> _BackendAuditState:
@@ -104,57 +105,38 @@ def _check_namespace_for_overrides(obj: object, label: str, errors: list[str]) -
                 )
 
 
-def _extract_idlist(callspec: object, backend: str) -> ParamRowKey | None:
-    """Return the full `tuple(callspec._idlist)` if it is a `list[str]` containing `backend`."""
-    raw_idlist = getattr(callspec, "_idlist", None)
-    if (
-        not isinstance(raw_idlist, list)
-        or not all(isinstance(part, str) for part in raw_idlist)
-        or backend not in raw_idlist
-    ):
+def _extract_generation_row(callspec: object) -> ParamRowKey | None:
+    """Return sorted `(argname, index)` pairs from `callspec.indices` excluding anyio fixtures."""
+    raw_indices = getattr(callspec, "indices", None)
+    if not isinstance(raw_indices, dict):
         return None
-    return tuple(raw_idlist)
+    pairs: list[tuple[str, int]] = []
+    for name, index in raw_indices.items():
+        if not isinstance(name, str) or isinstance(index, bool) or not isinstance(index, int):
+            return None
+        if name not in PROTECTED_FIXTURE_NAMES:
+            pairs.append((name, index))
+    pairs.sort()
+    return tuple(pairs)
 
 
-def _compare_backend_idlists(
-    asyncio_idlists: Counter[ParamRowKey],
-    trio_idlists: Counter[ParamRowKey],
-    label: str,
-) -> str | None:
-    """Find the unique backend id position across both backends and compare remaining rows.
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> Generator[None, object, object]:
+    """Snapshot each CallSpec's per-parameter row indices before pytest recomputes them.
 
-    A valid suite always has exactly one position where every item's id equals its own backend,
-    because a second such position would mean another parameter always equals the backend, which
-    is itself a skew.
+    During `pytest_generate_tests`, `Metafunc.parametrize` populates `callspec.indices` with the
+    true row index for every parameter name. Only after `pytest_generate_tests` returns does
+    pytest's `_recompute_direct_params_indices` overwrite direct parameter indices with the
+    overall call position. Retaining `(callspec, row)` keeps `callspec` alive so its `id`
+    cannot be reused before `_inspect_item`.
     """
-    lengths = {len(ids) for ids in asyncio_idlists} | {len(ids) for ids in trio_idlists}
-    if len(lengths) != 1:
-        return (
-            f"async test {label}: backend id position cannot be determined "
-            "so rows cannot be compared (inconsistent id lengths)"
-        )
-    width = next(iter(lengths))
-    positions = [
-        idx
-        for idx in range(width)
-        if all(ids[idx] == "asyncio" for ids in asyncio_idlists)
-        and all(ids[idx] == "trio" for ids in trio_idlists)
-    ]
-    if len(positions) != 1:
-        return (
-            f"async test {label}: backend id position cannot be determined "
-            f"so rows cannot be compared (candidate positions={positions})"
-        )
-    pos = positions[0]
-    asyncio_rows: Counter[ParamRowKey] = Counter()
-    for ids, count in asyncio_idlists.items():
-        asyncio_rows[ids[:pos] + ids[pos + 1 :]] += count
-    trio_rows: Counter[ParamRowKey] = Counter()
-    for ids, count in trio_idlists.items():
-        trio_rows[ids[:pos] + ids[pos + 1 :]] += count
-    if asyncio_rows != trio_rows:
-        return f"async test {label} has mismatched backend rows between asyncio and trio"
-    return None
+    result = yield
+    generated = metafunc.config.stash.setdefault(_GENERATED_ROWS_KEY, {})
+    for callspec in getattr(metafunc, "_calls", ()):
+        row = _extract_generation_row(callspec)
+        if row is not None:
+            generated[id(callspec)] = (callspec, row)
+    return result
 
 
 def _inspect_item(item: pytest.Item, state: _BackendAuditState) -> None:
@@ -177,19 +159,21 @@ def _inspect_item(item: pytest.Item, state: _BackendAuditState) -> None:
             f"{item.nodeid}: async test did not bind shared anyio_backend ({backend!r})"
         )
         return
-    idlist = _extract_idlist(callspec, backend)
-    if idlist is None:
+    generated = item.session.config.stash.get(_GENERATED_ROWS_KEY, {})
+    recorded = generated.get(id(callspec))
+    if recorded is None or recorded[0] is not callspec:
         state.errors.append(
-            f"{item.nodeid}: async test callspec._idlist is missing or lacks backend {backend!r}"
+            f"{item.nodeid}: async test has no parameter rows recorded at generation"
         )
         return
+    row = recorded[1]
     item_id = id(item)
     if item_id not in state.items_expected:
         state.retained_items.append(item)
         state.items_expected[item_id] = (item.nodeid, backend)
         parent_id = item.parent.nodeid if item.parent is not None else ""
-        by_backend = state.func_backend_idlists.setdefault((parent_id, item.originalname), {})
-        by_backend.setdefault(backend, Counter())[idlist] += 1
+        by_backend = state.func_backend_rows.setdefault((parent_id, item.originalname), {})
+        by_backend.setdefault(backend, Counter())[row] += 1
 
 
 def _collect_leaked_coroutines(errors: list[str]) -> None:
@@ -313,21 +297,21 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
                     f"async test {nodeid} did not execute on expected backend "
                     f"{expected_backend!r} (ran={actual_backend!r})"
                 )
-        for (parent_id, orig_name), by_backend in state.func_backend_idlists.items():
-            asyncio_idlists = by_backend.get("asyncio", Counter())
-            trio_idlists = by_backend.get("trio", Counter())
-            asyncio_count = sum(asyncio_idlists.values())
-            trio_count = sum(trio_idlists.values())
+        for (parent_id, orig_name), by_backend in state.func_backend_rows.items():
+            asyncio_rows = by_backend.get("asyncio", Counter())
+            trio_rows = by_backend.get("trio", Counter())
+            asyncio_count = sum(asyncio_rows.values())
+            trio_count = sum(trio_rows.values())
             label = f"{parent_id}::{orig_name}"
             if asyncio_count == 0 or trio_count == 0 or asyncio_count != trio_count:
                 errors.append(
                     f"async test {label} has unbalanced backend counts "
                     f"(asyncio={asyncio_count}, trio={trio_count})"
                 )
-            else:
-                row_error = _compare_backend_idlists(asyncio_idlists, trio_idlists, label)
-                if row_error is not None:
-                    errors.append(row_error)
+            elif asyncio_rows != trio_rows:
+                errors.append(
+                    f"async test {label} has mismatched backend rows between asyncio and trio"
+                )
         _collect_leaked_coroutines(errors)
 
     if errors:
