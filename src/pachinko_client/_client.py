@@ -112,9 +112,6 @@ def _validate_and_normalize_base_url(base_url: str) -> str:
         raise InvalidArgumentError(msg)
 
     normalized_raw_path = parsed.raw_path.rstrip(b"/")
-    if normalized_raw_path.startswith(b"//"):
-        msg = "base_url path prefix must not start with '//'."
-        raise InvalidArgumentError(msg)
     normalized = parsed.copy_with(
         scheme=parsed.scheme.lower(),
         raw_path=normalized_raw_path,

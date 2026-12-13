@@ -87,8 +87,6 @@ def test_base_url_normalization(raw_url: str, expected: str) -> None:
         "http://127.0.0.1:8080?",
         "http://127.0.0.1:8080#frag",
         "http://127.0.0.1:8080#",
-        "http://127.0.0.1:8080//x",
-        "http://127.0.0.1:8080//x/",
         123,
         None,
     ],
@@ -447,6 +445,8 @@ async def test_healthz_rejects_non_exact_ok_raw_bytes(
         ("/a%2541/", "/a%2541"),
         ("/x%3Fy/", "/x%3Fy"),
         ("/a%20b/", "/a%20b"),
+        ("//x", "//x"),
+        ("//x/", "//x"),
     ],
 )
 async def test_base_url_preserves_encoded_prefix_for_owned_and_supplied_clients(
@@ -454,10 +454,10 @@ async def test_base_url_preserves_encoded_prefix_for_owned_and_supplied_clients(
     raw_prefix: str,
     expected_prefix: str,
 ) -> None:
-    """Encoded path prefixes are preserved verbatim on base_url and sent raw_path."""
+    """Encoded and double-slash path prefixes are preserved verbatim on base_url and raw_path."""
     expected_base = f"{BASE_URL}{expected_prefix}"
     expected_raw_path = f"{expected_prefix}/readyz".encode("ascii")
-    route = respx2_router.get(f"{expected_base}/readyz").respond(HTTP_NO_CONTENT)
+    route = respx2_router.route(method="GET", host="pachinko.invalid").respond(HTTP_NO_CONTENT)
 
     async with PachinkoClient(f"{BASE_URL}{raw_prefix}") as owned_client:
         assert owned_client.base_url == expected_base
