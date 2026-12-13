@@ -278,6 +278,28 @@ def test_suite_handles_parametrized_async_tests_across_both_backends(tmp_path: P
     assert "trio" in proc_bad.stdout + proc_bad.stderr
 
 
+def test_suite_fails_when_equal_repr_parametrized_row_skips_one_backend(tmp_path: Path) -> None:
+    """Two parametrized rows with identical repr() keep distinct keys so skipping one fails."""
+    _write_proxy_conftest(tmp_path)
+    bad = tmp_path / "test_same_repr.py"
+    bad.write_text(
+        "import pytest\n\n"
+        "class SameRepr:\n"
+        "    def __init__(self, val: int) -> None:\n"
+        "        self.val = val\n"
+        "    def __repr__(self) -> str:\n"
+        "        return 'SAME'\n\n"
+        "@pytest.mark.parametrize('obj', [SameRepr(1), SameRepr(2)])\n"
+        "async def test_equal_repr(obj: SameRepr, anyio_backend_name: str) -> None:\n"
+        "    if obj.val == 2 and anyio_backend_name == 'trio':\n"
+        "        pytest.skip('skipping trio on second equal-repr row')\n",
+        encoding="utf-8",
+    )
+    proc = _run_pytest_on(bad)
+    assert proc.returncode != 0
+    assert "trio" in proc.stdout + proc.stderr
+
+
 @pytest.mark.parametrize(
     "backends",
     [

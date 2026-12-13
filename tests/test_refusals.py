@@ -250,6 +250,44 @@ async def test_client_rejects_invalid_utf8_refusal_even_with_latin1_charset(
     assert exc_info.value.body_excerpt == '{"error": "bad_request", "message": "bad\ufffd"}'
 
 
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "application/json; charset=hex",
+        "application/json; charset=zlib",
+        "application/json; charset=utf-16",
+    ],
+)
+async def test_client_refusal_ignores_hostile_charset_headers(
+    respx2_router: respx2.MockRouter,
+    content_type: str,
+) -> None:
+    """Hostile charset headers (hex, zlib, utf-16 no BOM) never raise raw codec errors."""
+    respx2_router.get(f"{BASE_URL}/healthz").mock(
+        side_effect=[
+            httpx2.Response(
+                HTTP_BAD_REQUEST,
+                content=b'{"error": "bad_request", "message": "x"}',
+                headers={"Content-Type": content_type},
+            ),
+            httpx2.Response(
+                HTTP_BAD_REQUEST,
+                content=b"\xff",
+                headers={"Content-Type": content_type},
+            ),
+        ]
+    )
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(BadRequestError) as refusal_err:
+            await client.healthz()
+        assert refusal_err.value.message == "x"
+
+        with pytest.raises(ProtocolError) as proto_err:
+            await client.healthz()
+        assert proto_err.value.status_code == HTTP_BAD_REQUEST
+        assert proto_err.value.body_excerpt == "\ufffd"
+
+
 async def test_client_maps_transport_errors_through_respx2(
     respx2_router: respx2.MockRouter,
 ) -> None:

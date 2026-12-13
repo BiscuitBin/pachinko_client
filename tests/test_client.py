@@ -87,6 +87,8 @@ def test_base_url_normalization(raw_url: str, expected: str) -> None:
         "http://127.0.0.1:8080?",
         "http://127.0.0.1:8080#frag",
         "http://127.0.0.1:8080#",
+        "http://127.0.0.1:8080//x",
+        "http://127.0.0.1:8080//x/",
         123,
         None,
     ],
@@ -416,6 +418,9 @@ async def test_healthz_accepts_exact_ok_bytes(respx2_router: respx2.MockRouter) 
         (b'{"ok": true}', "application/json"),
         ("ok".encode("utf-16"), "text/plain; charset=utf-16"),
         (b"\xef\xbb\xbfok", "text/plain; charset=utf-8-sig"),
+        (b"bad", "text/plain; charset=hex"),
+        (b"bad", "text/plain; charset=zlib"),
+        (b"x", "text/plain; charset=utf-16"),
     ],
 )
 async def test_healthz_rejects_non_exact_ok_raw_bytes(
@@ -423,7 +428,7 @@ async def test_healthz_rejects_non_exact_ok_raw_bytes(
     content: bytes,
     content_type: str,
 ) -> None:
-    """GET /healthz fails closed on any 200 raw bytes other than b'ok' (including UTF-16/BOM)."""
+    """GET /healthz fails closed on any 200 raw bytes other than b'ok' (including bad charsets)."""
     respx2_router.get(f"{BASE_URL}/healthz").respond(
         HTTP_OK,
         content=content,
@@ -433,6 +438,67 @@ async def test_healthz_rejects_non_exact_ok_raw_bytes(
         with pytest.raises(ProtocolError) as exc_info:
             await client.healthz()
     assert exc_info.value.status_code == HTTP_OK
+
+
+@pytest.mark.parametrize(
+    ("raw_prefix", "expected_prefix"),
+    [
+        ("/a%2Fb/", "/a%2Fb"),
+        ("/a%2541/", "/a%2541"),
+        ("/x%3Fy/", "/x%3Fy"),
+        ("/a%20b/", "/a%20b"),
+    ],
+)
+async def test_base_url_preserves_encoded_prefix_for_owned_and_supplied_clients(
+    respx2_router: respx2.MockRouter,
+    raw_prefix: str,
+    expected_prefix: str,
+) -> None:
+    """Encoded path prefixes are preserved verbatim on base_url and sent raw_path."""
+    expected_base = f"{BASE_URL}{expected_prefix}"
+    expected_raw_path = f"{expected_prefix}/readyz".encode("ascii")
+    route = respx2_router.get(f"{expected_base}/readyz").respond(HTTP_NO_CONTENT)
+
+    async with PachinkoClient(f"{BASE_URL}{raw_prefix}") as owned_client:
+        assert owned_client.base_url == expected_base
+        assert await owned_client.readyz() == ReadinessStatus(ready=True, message=None)
+
+    async with (
+        httpx2.AsyncClient() as supplied,
+        PachinkoClient(f"{BASE_URL}{raw_prefix}", http_client=supplied) as supplied_client,
+    ):
+        assert supplied_client.base_url == expected_base
+        assert await supplied_client.readyz() == ReadinessStatus(ready=True, message=None)
+
+    assert [call.request.url.raw_path for call in route.calls] == [
+        expected_raw_path,
+        expected_raw_path,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("content", "content_type"),
+    [
+        (b"bad", "text/plain; charset=hex"),
+        (b"bad", "text/plain; charset=zlib"),
+        (b"x", "text/plain; charset=utf-16"),
+    ],
+)
+async def test_readyz_non_empty_204_ignores_hostile_charset_headers(
+    respx2_router: respx2.MockRouter,
+    content: bytes,
+    content_type: str,
+) -> None:
+    """Non-empty 204 responses with hostile charsets fail closed with ProtocolError."""
+    respx2_router.get(f"{BASE_URL}/readyz").respond(
+        HTTP_NO_CONTENT,
+        content=content,
+        headers={"Content-Type": content_type},
+    )
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(ProtocolError) as exc_info:
+            await client.readyz()
+    assert exc_info.value.status_code == HTTP_NO_CONTENT
 
 
 async def test_readyz_maps_204_and_503_not_ready(respx2_router: respx2.MockRouter) -> None:

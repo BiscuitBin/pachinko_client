@@ -33,7 +33,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PACTS_DIR = REPO_ROOT / "pacts"
 CHECK_SCRIPT = REPO_ROOT / "scripts" / "check.py"
 EXPECTED_PACT_FILE = "pachinko-client-pachinko.json"
+CLI_NOT_READY_EXIT = 3
 CLI_TRANSPORT_ERROR_EXIT = 10
+CLI_BAD_REQUEST_EXIT = 20
 
 
 def _closed_loopback_port() -> int:
@@ -196,6 +198,92 @@ def test_cli_trust_env_and_no_trust_env_against_pact_proxy(
     assert direct.exit_code == 0, direct.output
     assert json.loads(direct.stdout) == {"ok": True}
     assert direct.stderr == ""
+
+
+async def test_pact_response_hook_raise_for_status_unread_body_maps_to_protocol_error(
+    tmp_path: Path,
+) -> None:
+    """A response hook calling raise_for_status before body read maps to ProtocolError."""
+
+    async def _raise_for_status(response: httpx2.Response) -> None:
+        response.raise_for_status()
+
+    with managed_pact_harness(tmp_path, should_publish=lambda: False) as harness:
+        (
+            harness.pact.upon_receiving("a readiness check request when starting")
+            .given("the service is starting")
+            .with_request("GET", "/readyz")
+            .will_respond_with(HTTPStatus.SERVICE_UNAVAILABLE)
+            .with_body({"error": "not_ready", "message": "starting"}, content_type="application/json")
+        )
+        base_url = harness.start()
+        async with (
+            httpx2.AsyncClient(
+                trust_env=False,
+                event_hooks={"response": [_raise_for_status]},
+            ) as supplied,
+            PachinkoClient(str(base_url), http_client=supplied) as client,
+        ):
+            with pytest.raises(ProtocolError) as exc_info:
+                await client.readyz()
+
+    assert exc_info.value.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+    assert exc_info.value.body_excerpt is None
+
+
+def test_cli_subprocess_emits_utf8_bytes_under_latin1_io_encoding(tmp_path: Path) -> None:
+    """Installed CLI writes strict UTF-8 JSON bytes even when PYTHONIOENCODING=latin-1."""
+    script = shutil.which("pachinko-client", path=str(Path(sys.executable).parent))
+    assert script is not None, f"no pachinko-client console script beside {sys.executable}"
+
+    env = os.environ.copy()
+    env.pop("PACHINKO_BASE_URL", None)
+    env["PYTHONIOENCODING"] = "latin-1"
+
+    with managed_pact_harness(tmp_path / "readyz", should_publish=lambda: False) as harness:
+        (
+            harness.pact.upon_receiving("a readiness check with chinese message")
+            .with_request("GET", "/readyz")
+            .will_respond_with(HTTPStatus.SERVICE_UNAVAILABLE)
+            .with_body(
+                {"error": "not_ready", "message": "启动中"},
+                content_type="application/json",
+            )
+        )
+        base_url = harness.start()
+        readyz_proc = subprocess.run(
+            [script, "--base-url", str(base_url), "readyz"],
+            env=env,
+            capture_output=True,
+            check=False,
+        )
+
+    assert readyz_proc.returncode == CLI_NOT_READY_EXIT, readyz_proc.stderr
+    assert readyz_proc.stderr == b""
+    assert readyz_proc.stdout == '{"ready": false, "message": "启动中"}\n'.encode()
+
+    with managed_pact_harness(tmp_path / "healthz", should_publish=lambda: False) as harness:
+        (
+            harness.pact.upon_receiving("a health check refusal with non-ascii message")
+            .with_request("GET", "/healthz")
+            .will_respond_with(HTTPStatus.BAD_REQUEST)
+            .with_body(
+                {"error": "bad_request", "message": "é启动中"},
+                content_type="application/json",
+            )
+        )
+        base_url = harness.start()
+        healthz_proc = subprocess.run(
+            [script, "--base-url", str(base_url), "healthz"],
+            env=env,
+            capture_output=True,
+            check=False,
+        )
+
+    assert healthz_proc.returncode == CLI_BAD_REQUEST_EXIT, healthz_proc.stderr
+    assert healthz_proc.stdout == b""
+    expected_stderr = '{"error": "bad_request", "status_code": 400, "message": "é启动中"}\n'.encode()
+    assert healthz_proc.stderr == expected_stderr
 
 
 async def test_pact_writes_contract_to_configured_directory(tmp_path: Path) -> None:
