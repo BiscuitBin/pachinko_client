@@ -477,14 +477,22 @@ surface WireRefusalMappingSurface {
         -- `ClientClosedError` (with the underlying transport exception chained
         -- as `__cause__`). Any other non-`httpx2` exception from a
         -- caller-supplied transport or hook propagates unchanged from direct
-        -- route calls. Extra unknown JSON fields on 200 or valid refusal JSON
-        -- objects are ignored for forward compatibility; missing required
-        -- fields, wrong JSON types (including booleans where integers are
-        -- required), negative `expires_at`, unknown enum literals, unexpected
-        -- HTTP statuses (including `3xx`, empty `404`, `414`, `500`, `201`),
-        -- unknown refusal codes, code/status mismatches, and non-JSON or
-        -- malformed refusal bodies fail closed with `ProtocolError` whose
-        -- `body_excerpt` is truncated to 256 UTF-8 characters.
+        -- route calls. Wire JSON responses are decoded strictly as UTF-8 from
+        -- raw response bytes regardless of any `Content-Type` `charset` header
+        -- (invalid UTF-8 fails closed with `ProtocolError`). Extra unknown
+        -- JSON fields on 200 or valid refusal JSON objects are ignored for
+        -- forward compatibility; missing required fields, wrong JSON types
+        -- (including booleans where integers are required), negative
+        -- `expires_at`, unknown enum literals, non-standard JSON constants
+        -- (`NaN`, `Infinity`, `-Infinity`), over-long integer literals,
+        -- over-deep JSON nesting, unexpected HTTP statuses (including `3xx`,
+        -- empty `404`, `414`, `500`, `201`), unknown refusal codes,
+        -- code/status mismatches, and non-JSON or malformed refusal bodies
+        -- fail closed with `ProtocolError`. `ProtocolError.body_excerpt`
+        -- decodes available raw response bytes as UTF-8 with replacement and
+        -- truncates to 256 UTF-8 characters, or is `null` when the body is
+        -- empty or was never read (for example when a caller response hook
+        -- raises `httpx2.HTTPStatusError` before the stream is read).
 }
 
 surface CliSurface {
