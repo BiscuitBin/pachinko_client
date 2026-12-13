@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
 
@@ -17,6 +18,13 @@ import pytest
 from pact.error import MismatchesError, MissingRequest, RequestNotFound
 
 from git_helpers import isolated_git_env, run_git
+from pachinko_client import (
+    HealthStatus,
+    PachinkoClient,
+    ProtocolError,
+    ReadinessStatus,
+    TransportError,
+)
 from pact_harness import PactHarness, managed_pact_harness
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -34,7 +42,7 @@ def _closed_loopback_port() -> int:
 
 
 async def test_pact_healthz_contract(pact_server: PactHarness) -> None:
-    """Pact mock server verifies GET /healthz on both anyio backends."""
+    """Pact mock server verifies GET /healthz through PachinkoClient on both anyio backends."""
     assert pact_server.pact.consumer == "pachinko-client"
     assert pact_server.pact.provider == "pachinko"
     (
@@ -45,22 +53,87 @@ async def test_pact_healthz_contract(pact_server: PactHarness) -> None:
     )
     base_url = pact_server.start()
 
-    async with httpx2.AsyncClient(base_url=str(base_url), trust_env=False) as client:
-        response = await client.get("/healthz")
+    async with PachinkoClient(str(base_url)) as client:
+        status = await client.healthz()
 
-    assert response.status_code == HTTPStatus.OK
-    assert response.text == "ok"
+    assert status == HealthStatus(ok=True)
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadyzContractCase:
+    provider_state: str
+    description: str
+    status_code: HTTPStatus
+    body: dict[str, str] | None
+    expected: ReadinessStatus
+
+
+READYZ_CONTRACT_CASES: list[_ReadyzContractCase] = [
+    _ReadyzContractCase(
+        provider_state="the service is serving",
+        description="a readiness check request when serving",
+        status_code=HTTPStatus.NO_CONTENT,
+        body=None,
+        expected=ReadinessStatus(ready=True, message=None),
+    ),
+    _ReadyzContractCase(
+        provider_state="the service is starting",
+        description="a readiness check request when starting",
+        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+        body={"error": "not_ready", "message": "starting"},
+        expected=ReadinessStatus(ready=False, message="starting"),
+    ),
+    _ReadyzContractCase(
+        provider_state="the service is stopping",
+        description="a readiness check request when stopping",
+        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+        body={"error": "not_ready", "message": "stopping"},
+        expected=ReadinessStatus(ready=False, message="stopping"),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "case",
+    READYZ_CONTRACT_CASES,
+    ids=[case.provider_state for case in READYZ_CONTRACT_CASES],
+)
+async def test_pact_readyz_contracts(
+    pact_server: PactHarness,
+    case: _ReadyzContractCase,
+) -> None:
+    """Pact mock server verifies all three GET /readyz provider states via PachinkoClient."""
+    interaction = (
+        pact_server.pact.upon_receiving(case.description)
+        .given(case.provider_state)
+        .with_request("GET", "/readyz")
+        .will_respond_with(case.status_code)
+    )
+    if case.body is not None:
+        interaction.with_body(case.body, content_type="application/json")
+    base_url = pact_server.start()
+
+    async with PachinkoClient(str(base_url)) as client:
+        status = await client.readyz()
+
+    assert status == case.expected
 
 
 async def test_pact_ignores_proxy_env_on_both_backends(
     pact_server: PactHarness,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pact clients disable trust_env so proxy env vars cannot intercept loopback."""
+    """Owned client honours trust_env=True and defaults to trust_env=False against proxies."""
     unreachable_proxy = f"http://127.0.0.1:{_closed_loopback_port()}"
-    monkeypatch.setenv("HTTP_PROXY", unreachable_proxy)
-    monkeypatch.setenv("HTTPS_PROXY", unreachable_proxy)
-    monkeypatch.setenv("ALL_PROXY", unreachable_proxy)
+    for env_var in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.setenv(env_var, unreachable_proxy)
     monkeypatch.delenv("NO_PROXY", raising=False)
     monkeypatch.delenv("no_proxy", raising=False)
 
@@ -72,15 +145,15 @@ async def test_pact_ignores_proxy_env_on_both_backends(
     )
     base_url = pact_server.start()
 
-    async with httpx2.AsyncClient(base_url=str(base_url)) as proxied_client:
-        with pytest.raises(httpx2.ConnectError):
-            await proxied_client.get("/healthz")
+    async with PachinkoClient(str(base_url), trust_env=True) as proxied_client:
+        with pytest.raises(TransportError) as exc_info:
+            await proxied_client.healthz()
+    assert isinstance(exc_info.value.__cause__, httpx2.ConnectError)
 
-    async with httpx2.AsyncClient(base_url=str(base_url), trust_env=False) as client:
-        response = await client.get("/healthz")
+    async with PachinkoClient(str(base_url)) as client:
+        status = await client.healthz()
 
-    assert response.status_code == HTTPStatus.OK
-    assert response.text == "ok"
+    assert status == HealthStatus(ok=True)
 
 
 async def test_pact_writes_contract_to_configured_directory(tmp_path: Path) -> None:
@@ -93,10 +166,9 @@ async def test_pact_writes_contract_to_configured_directory(tmp_path: Path) -> N
             .with_body("ok", content_type="text/plain")
         )
         base_url = harness.start()
-        async with httpx2.AsyncClient(base_url=str(base_url), trust_env=False) as client:
-            response = await client.get("/healthz")
-        assert response.status_code == HTTPStatus.OK
-        assert response.text == "ok"
+        async with PachinkoClient(str(base_url)) as client:
+            status = await client.healthz()
+        assert status == HealthStatus(ok=True)
 
     pact_file = tmp_path / EXPECTED_PACT_FILE
     assert pact_file.is_file()
@@ -117,10 +189,9 @@ async def test_pact_harness_skips_writing_when_should_publish_is_false(tmp_path:
             .with_body("ok", content_type="text/plain")
         )
         base_url = harness.start()
-        async with httpx2.AsyncClient(base_url=str(base_url), trust_env=False) as client:
-            response = await client.get("/healthz")
-        assert response.status_code == HTTPStatus.OK
-        assert response.text == "ok"
+        async with PachinkoClient(str(base_url)) as client:
+            status = await client.healthz()
+        assert status == HealthStatus(ok=True)
 
     assert not (tmp_path / EXPECTED_PACT_FILE).exists()
 
@@ -135,8 +206,7 @@ def test_pact_post_match_assertion_failure_writes_no_contract(tmp_path: Path) ->
     (tests_dir / "test_match_then_fail.py").write_text(
         """from http import HTTPStatus
 
-import httpx2
-
+from pachinko_client import HealthStatus, PachinkoClient
 from pact_harness import PactHarness
 
 
@@ -148,10 +218,10 @@ async def test_match_then_fail(pact_server: PactHarness) -> None:
         .with_body("ok", content_type="text/plain")
     )
     base_url = pact_server.start()
-    async with httpx2.AsyncClient(base_url=str(base_url), trust_env=False) as client:
-        response = await client.get("/healthz")
-    assert response.status_code == HTTPStatus.OK
-    assert response.text == "unexpected-body"
+    async with PachinkoClient(str(base_url)) as client:
+        status = await client.healthz()
+    assert status == HealthStatus(ok=True)
+    assert status != HealthStatus(ok=True)
 """,
         encoding="utf-8",
     )
@@ -181,13 +251,13 @@ async def _run_mismatched_healthz(output_dir: Path) -> None:
             .with_body("ok", content_type="text/plain")
         )
         base_url = harness.start()
-        async with httpx2.AsyncClient(base_url=str(base_url), trust_env=False) as client:
-            response = await client.get("/wrong-path")
-        assert response.status_code != HTTPStatus.OK
+        async with PachinkoClient(f"{base_url}/wrong") as client:
+            with pytest.raises(ProtocolError):
+                await client.healthz()
 
 
 async def test_pact_mismatch_raises_and_skips_writing_contract(tmp_path: Path) -> None:
-    """An unmatched request fails with RequestNotFound for GET /wrong-path and writes no file."""
+    """An unmatched request fails with RequestNotFound for /wrong/healthz and writes no file."""
     with pytest.raises(MismatchesError) as exc_info:
         await _run_mismatched_healthz(tmp_path)
 
@@ -195,7 +265,7 @@ async def test_pact_mismatch_raises_and_skips_writing_contract(tmp_path: Path) -
     assert any(
         isinstance(mismatch, RequestNotFound)
         and mismatch.method == "GET"
-        and mismatch.path == "/wrong-path"
+        and mismatch.path == "/wrong/healthz"
         for mismatch in mismatches
     ), mismatches
     assert any(
@@ -217,12 +287,10 @@ async def _run_connection_failure(output_dir: Path) -> None:
             .with_body("ok", content_type="text/plain")
         )
         harness.start()
-        async with httpx2.AsyncClient(
-            base_url=f"http://127.0.0.1:{closed_port}",
-            trust_env=False,
-        ) as client:
-            with pytest.raises(httpx2.ConnectError):
-                await client.get("/healthz")
+        async with PachinkoClient(f"http://127.0.0.1:{closed_port}") as client:
+            with pytest.raises(TransportError) as exc_info:
+                await client.healthz()
+        assert isinstance(exc_info.value.__cause__, httpx2.ConnectError)
 
 
 async def test_pact_connection_failure_does_not_report_request_not_found(
