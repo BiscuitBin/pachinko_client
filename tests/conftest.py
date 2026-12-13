@@ -33,7 +33,7 @@ _BACKEND_CLASS_NAMES: dict[str, str] = {
     "TrioBackend": "trio",
 }
 
-LogicalTestKey = tuple[str, str, tuple[tuple[str, str, str], ...]]
+LogicalTestKey = tuple[str, str, str]
 
 
 @dataclass
@@ -74,19 +74,36 @@ def _is_async_test_item(item: pytest.Item) -> bool:
     return inspect.iscoroutinefunction(target)
 
 
+def _strip_backend_from_callspec_id(callspec_id: str, backend_param: object) -> str:
+    """Remove the single `anyio_backend` segment from pytest's unique `callspec.id`."""
+    backend_id = (
+        str(backend_param[0])
+        if isinstance(backend_param, tuple) and backend_param
+        else str(backend_param)
+    )
+    if callspec_id == backend_id:
+        return ""
+    if callspec_id.startswith(f"{backend_id}-"):
+        return callspec_id.removeprefix(f"{backend_id}-")
+    if callspec_id.endswith(f"-{backend_id}"):
+        return callspec_id.removesuffix(f"-{backend_id}")
+    if f"-{backend_id}-" in callspec_id:
+        return callspec_id.replace(f"-{backend_id}-", "-", 1)
+    return callspec_id
+
+
 def _logical_key(item: pytest.Function) -> LogicalTestKey | None:
     callspec = getattr(item, "callspec", None)
     if callspec is None:
         return None
-    params_key = tuple(
-        sorted(
-            (name, type(val).__qualname__, repr(val))
-            for name, val in callspec.params.items()
-            if name not in PROTECTED_FIXTURE_NAMES
-        )
+    backend_param = callspec.params.get("anyio_backend")
+    param_id = (
+        _strip_backend_from_callspec_id(callspec.id, backend_param)
+        if backend_param is not None
+        else callspec.id
     )
     parent_id = item.parent.nodeid if item.parent is not None else ""
-    return (parent_id, item.originalname, params_key)
+    return (parent_id, item.originalname, param_id)
 
 
 def _check_namespace_for_overrides(obj: object, label: str, errors: list[str]) -> None:

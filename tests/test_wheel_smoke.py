@@ -4,6 +4,7 @@
 
 import base64
 import hashlib
+import importlib.util
 import io
 import os
 import shutil
@@ -12,13 +13,27 @@ import sys
 import tarfile
 import zipfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 from git_helpers import run_git
 
+if TYPE_CHECKING:
+    from types import ModuleType
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SMOKE_SCRIPT = REPO_ROOT / "scripts" / "wheel_smoke.py"
+
+
+def _load_wheel_smoke() -> "ModuleType":
+    """Load scripts/wheel_smoke.py by path without mutating sys.path."""
+    spec = importlib.util.spec_from_file_location("wheel_smoke", SMOKE_SCRIPT)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _uv_bin() -> str:
@@ -126,8 +141,16 @@ def _repack_wheel(
     return dest_wheel
 
 
-def _repack_sdist(source_sdist: Path, dest_sdist: Path, *, extra_files: dict[str, bytes]) -> Path:
-    """Copy a source distribution tarball and inject extra archive members."""
+def _repack_sdist(
+    source_sdist: Path,
+    dest_sdist: Path,
+    *,
+    extra_files: dict[str, bytes] | None = None,
+    remove: set[str] | None = None,
+) -> Path:
+    """Copy a source distribution tarball while adding or removing archive members."""
+    extra_files = extra_files or {}
+    remove = remove or set()
     with (
         tarfile.open(source_sdist, "r:gz") as src,
         tarfile.open(dest_sdist, "w:gz") as dst,
@@ -136,6 +159,9 @@ def _repack_sdist(source_sdist: Path, dest_sdist: Path, *, extra_files: dict[str
         assert members, f"empty sdist: {source_sdist}"
         root_prefix = members[0].name.split("/", 1)[0]
         for member in members:
+            rel_name = member.name.split("/", 1)[1] if "/" in member.name else ""
+            if rel_name in remove:
+                continue
             extracted = src.extractfile(member) if member.isfile() else None
             dst.addfile(member, extracted)
         for rel_path, content in sorted(extra_files.items()):
@@ -442,16 +468,36 @@ def test_smoke_fails_on_missing_py_typed(
     assert "py.typed" in result.stderr
 
 
+def test_required_file_lists_match_src_package_files_exactly() -> None:
+    """REQUIRED_PACKAGE_FILES and REQUIRED_SDIST_FILES match src/pachinko_client/ exactly."""
+    mod = _load_wheel_smoke()
+    pkg_root = REPO_ROOT / "src" / "pachinko_client"
+    expected_pkg_files = frozenset(
+        f"pachinko_client/{path.relative_to(pkg_root).as_posix()}"
+        for path in pkg_root.rglob("*")
+        if path.is_file()
+        and "__pycache__" not in path.parts
+        and (path.suffix in {".py", ".pyi"} or path.name == "py.typed")
+    )
+    expected_sdist_files = frozenset({"PKG-INFO", "pyproject.toml", "README.md", "LICENSE"}) | {
+        f"src/{rel}" for rel in expected_pkg_files
+    }
+    actual_pkg_files: object = mod.REQUIRED_PACKAGE_FILES
+    actual_sdist_files: object = mod.REQUIRED_SDIST_FILES
+    assert actual_pkg_files == expected_pkg_files
+    assert actual_sdist_files == expected_sdist_files
+
+
 @pytest.mark.parametrize(
     "missing_module",
-    ["pachinko_client/_client.py", "pachinko_client/_refusals.py"],
+    ["pachinko_client/cli.py", "pachinko_client/__main__.py"],
 )
 def test_smoke_fails_on_missing_required_module(
     built_dist: tuple[Path, Path, Path],
     tmp_path: Path,
     missing_module: str,
 ) -> None:
-    """A wheel missing a required internal module fails the smoke test."""
+    """A wheel missing a required package file fails the installed-files check itself."""
     _dist_dir, wheel, _sdist = built_dist
     broken = _repack_wheel(
         wheel,
@@ -460,7 +506,30 @@ def test_smoke_fails_on_missing_required_module(
     )
     result = _run_smoke("--wheel", str(broken))
     assert result.returncode != 0
-    assert missing_module in result.stderr or "import pachinko_client failed" in result.stderr
+    assert "wheel is missing required package files:" in result.stderr
+    assert missing_module in result.stderr
+
+
+@pytest.mark.parametrize(
+    "missing_sdist_file",
+    ["src/pachinko_client/_client.py", "src/pachinko_client/_refusals.py"],
+)
+def test_smoke_fails_on_sdist_missing_required_module(
+    built_dist: tuple[Path, Path, Path],
+    tmp_path: Path,
+    missing_sdist_file: str,
+) -> None:
+    """An sdist missing a required internal module fails naming that exact file."""
+    _dist_dir, wheel, sdist = built_dist
+    bad_sdist = _repack_sdist(
+        sdist,
+        tmp_path / sdist.name,
+        remove={missing_sdist_file},
+    )
+    result = _run_smoke("--wheel", str(wheel), "--sdist", str(bad_sdist))
+    assert result.returncode != 0
+    assert "sdist is missing required files:" in result.stderr
+    assert missing_sdist_file in result.stderr
 
 
 def test_smoke_fails_on_version_mismatch(
@@ -507,24 +576,52 @@ def test_smoke_fails_on_unexpected_public_all(
 
 def test_smoke_strips_hostile_proxy_env_vars_for_probe(
     built_dist: tuple[Path, Path, Path],
+    tmp_path: Path,
 ) -> None:
-    """Hostile upper/lower proxy vars and PACHINKO_BASE_URL cannot break the loopback probe."""
+    """Smoke strips every proxy var and PACHINKO_BASE_URL before running the CLI probe."""
     _dist_dir, wheel, _sdist = built_dist
-    result = _run_smoke(
-        "--wheel",
-        str(wheel),
-        extra_env={
-            "HTTP_PROXY": "http://127.0.0.1:1",
-            "HTTPS_PROXY": "http://127.0.0.1:1",
-            "ALL_PROXY": "http://127.0.0.1:1",
-            "NO_PROXY": "",
-            "http_proxy": "http://127.0.0.1:1",
-            "https_proxy": "http://127.0.0.1:1",
-            "all_proxy": "http://127.0.0.1:1",
-            "no_proxy": "",
-            "PACHINKO_BASE_URL": "http://ambient-shell.invalid",
-        },
+    hostile_vars = {
+        "HTTP_PROXY": "http://127.0.0.1:1",
+        "HTTPS_PROXY": "http://127.0.0.1:1",
+        "ALL_PROXY": "http://127.0.0.1:1",
+        "NO_PROXY": "127.0.0.1",
+        "http_proxy": "http://127.0.0.1:1",
+        "https_proxy": "http://127.0.0.1:1",
+        "all_proxy": "http://127.0.0.1:1",
+        "no_proxy": "127.0.0.1",
+        "PACHINKO_BASE_URL": "http://ambient-shell.invalid",
+    }
+    help_line = "--version --base-url --timeout --trust-env healthz readyz"
+    forbidden_tuple = repr(tuple(hostile_vars))
+    canary_cli = (
+        "import importlib.metadata\n"
+        "import os\n"
+        "import sys\n"
+        f"FORBIDDEN = {forbidden_tuple}\n"
+        "def app(*_args, **_kwargs):\n"
+        "    args = sys.argv[1:]\n"
+        '    ver = importlib.metadata.version("pachinko-client")\n'
+        '    if args in (["--version"], ["version"]):\n'
+        '        sys.stdout.write(f"pachinko-client {ver}\\n")\n'
+        "        raise SystemExit(0)\n"
+        '    if args == ["--help"]:\n'
+        f'        sys.stdout.write("{help_line}\\n")\n'
+        "        raise SystemExit(0)\n"
+        '    if "healthz" in args:\n'
+        "        leaked = [k for k in FORBIDDEN if k in os.environ]\n"
+        "        if leaked:\n"
+        '            sys.stderr.write(f"leaked env vars: {leaked}\\n")\n'
+        "            raise SystemExit(0)\n"
+        '        sys.stderr.write(\'{"error": "transport_error", "message": "ok"}\\n\')\n'
+        "        raise SystemExit(10)\n"
+        "    raise SystemExit(2)\n"
+    ).encode()
+    canary_wheel = _repack_wheel(
+        wheel,
+        tmp_path / wheel.name,
+        replace={"pachinko_client/cli.py": canary_cli},
     )
+    result = _run_smoke("--wheel", str(canary_wheel), extra_env=hostile_vars)
     assert result.returncode == 0, result.stdout + result.stderr
 
 

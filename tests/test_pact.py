@@ -214,7 +214,10 @@ async def test_pact_response_hook_raise_for_status_unread_body_maps_to_protocol_
             .given("the service is starting")
             .with_request("GET", "/readyz")
             .will_respond_with(HTTPStatus.SERVICE_UNAVAILABLE)
-            .with_body({"error": "not_ready", "message": "starting"}, content_type="application/json")
+            .with_body(
+                {"error": "not_ready", "message": "starting"},
+                content_type="application/json",
+            )
         )
         base_url = harness.start()
         async with (
@@ -282,7 +285,9 @@ def test_cli_subprocess_emits_utf8_bytes_under_latin1_io_encoding(tmp_path: Path
 
     assert healthz_proc.returncode == CLI_BAD_REQUEST_EXIT, healthz_proc.stderr
     assert healthz_proc.stdout == b""
-    expected_stderr = '{"error": "bad_request", "status_code": 400, "message": "é启动中"}\n'.encode()
+    expected_stderr = (
+        '{"error": "bad_request", "status_code": 400, "message": "é启动中"}\n'
+    ).encode()
     assert healthz_proc.stderr == expected_stderr
 
 

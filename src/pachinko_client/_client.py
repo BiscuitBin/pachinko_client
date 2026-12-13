@@ -15,7 +15,6 @@ import httpx2
 from pachinko_client._errors import (
     ClientClosedError,
     InvalidArgumentError,
-    NotReadyError,
     ProtocolError,
     RefusalError,
     TransportError,
@@ -112,10 +111,13 @@ def _validate_and_normalize_base_url(base_url: str) -> str:
         msg = "base_url must not contain userinfo, query string, or fragment."
         raise InvalidArgumentError(msg)
 
-    normalized_path = parsed.path.rstrip("/")
+    normalized_raw_path = parsed.raw_path.rstrip(b"/")
+    if normalized_raw_path.startswith(b"//"):
+        msg = "base_url path prefix must not start with '//'."
+        raise InvalidArgumentError(msg)
     normalized = parsed.copy_with(
         scheme=parsed.scheme.lower(),
-        path=normalized_path,
+        raw_path=normalized_raw_path,
         query=None,
         fragment=None,
     )
@@ -320,17 +322,14 @@ class PachinkoClient:
             return ReadinessStatus(ready=True, message=None)
         if response.status_code == HTTPStatus.SERVICE_UNAVAILABLE:
             refusal = decode_refusal(response.status_code, response.content)
-            if isinstance(refusal, NotReadyError):
-                return ReadinessStatus(ready=False, message=refusal.message)
-            msg = f"Unexpected HTTP 503 refusal {refusal.code!r} from GET /readyz."
-            raise ProtocolError(
-                msg,
-                status_code=response.status_code,
-                body_excerpt=_response_body_excerpt(response),
-            )
+            return ReadinessStatus(ready=False, message=refusal.message)
         raise self._decode_refusal(response)
 
 
 def _response_body_excerpt(response: httpx2.Response) -> str | None:
-    """Decode raw response bytes with UTF-8 replacement for bounded `ProtocolError` excerpts."""
-    return truncate_body_excerpt(response.content.decode("utf-8", errors="replace"))
+    """Decode raw response bytes with UTF-8 replacement, or None if unread."""
+    try:
+        raw = response.content
+    except httpx2.ResponseNotRead:
+        return None
+    return truncate_body_excerpt(raw.decode("utf-8", errors="replace"))

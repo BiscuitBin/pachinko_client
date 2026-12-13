@@ -86,24 +86,23 @@ class _ValidatedCliOptions:
     trust_env: bool
 
 
-def _dump_json_line(payload: Mapping[str, object]) -> str:
-    """Serialize `payload` to one valid UTF-8 JSON line, escaping lone surrogates if needed."""
+def _dump_json_line_bytes(payload: Mapping[str, object]) -> bytes:
+    """Serialize `payload` to one valid UTF-8 JSON line as raw `bytes`."""
     rendered = json.dumps(payload, ensure_ascii=False)
     try:
-        rendered.encode("utf-8", errors="strict")
+        return rendered.encode("utf-8", errors="strict")
     except UnicodeEncodeError:
-        rendered = json.dumps(payload, ensure_ascii=True)
-    return rendered
+        return json.dumps(payload, ensure_ascii=True).encode("utf-8", errors="strict")
 
 
 def _write_json_stdout(payload: Mapping[str, object]) -> None:
     """Write a single valid UTF-8 JSON object line to stdout."""
-    typer.echo(_dump_json_line(payload))
+    typer.echo(_dump_json_line_bytes(payload))
 
 
 def _write_json_stderr(payload: Mapping[str, object]) -> None:
     """Write a single valid UTF-8 JSON object line to stderr."""
-    typer.echo(_dump_json_line(payload), err=True)
+    typer.echo(_dump_json_line_bytes(payload), err=True)
 
 
 def _format_error_payload(exc: Exception) -> dict[str, object]:
