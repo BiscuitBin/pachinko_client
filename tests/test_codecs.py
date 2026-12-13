@@ -68,7 +68,8 @@ class _SampleEnum(StrEnum):
         ("a#b", "a%23b"),
         ("a+b", "a%2Bb"),
         ("hello world", "hello%20world"),
-        ("café", "caf%C3%A9"),
+        ("é", "%C3%A9"),
+        ("日本", "%E6%97%A5%E6%9C%AC"),
         ("k-\U0001f680", "k-%F0%9F%9A%80"),
         ("%2F", "%252F"),
         (".", "%2E"),
@@ -91,7 +92,7 @@ def test_encode_path_segment_rejects_invalid_values(bad: object) -> None:
 
 def test_validate_identifier_rules() -> None:
     """Identifiers require strict UTF-8 and obey allow_empty."""
-    assert validate_identifier("a/b café", field="pocket_key") == "a/b café"
+    assert validate_identifier("a/b 日本", field="pocket_key") == "a/b 日本"
     assert validate_identifier("", field="record_key", allow_empty=True) == ""
 
     with pytest.raises(InvalidArgumentError, match="pocket_key"):
@@ -147,7 +148,7 @@ def test_encode_payload_rejects_non_bytes(bad_payload: object) -> None:
         "YWJj\n",
         " YWJj",
         "YW Jj",
-        "café",
+        "日本",
         "AB==",
         "YWJ=",
         "-_==",
@@ -169,10 +170,20 @@ def test_validate_rank_accepts_signed_int64_bounds(valid_rank: int) -> None:
 
 @pytest.mark.parametrize(
     "bad_rank",
-    [MIN_RANK - 1, MAX_RANK + 1, True, False, 1.0, "1", None],
+    [
+        MIN_RANK - 1,
+        MAX_RANK + 1,
+        pytest.param(10**5000, id="huge-pos-int"),
+        pytest.param(-(10**5000), id="huge-neg-int"),
+        True,
+        False,
+        1.0,
+        "1",
+        None,
+    ],
 )
 def test_validate_rank_and_response_rank_reject_invalid(bad_rank: object) -> None:
-    """Out-of-range, bool, and non-int ranks fail with InvalidArgumentError / ProtocolError."""
+    """Out-of-range (including huge ints), bool, and non-int ranks fail cleanly."""
     with pytest.raises(InvalidArgumentError):
         validate_rank(cast("int", bad_rank))
     with pytest.raises(ProtocolError) as exc_info:
@@ -220,7 +231,7 @@ def test_lease_id_and_coerce_reject_invalid_shapes(bad_lease_id: object) -> None
 def test_strict_json_helpers_accept_valid_and_ignore_extra_fields() -> None:
     """Strict JSON helpers extract typed fields and ignore unknown additive keys."""
     body = '{"name": "ok", "count": 3, "expires_at": 0, "items": [1], "kind": "alpha", "extra": 9}'
-    parsed = parse_json_object(body, status_code=HTTP_OK)
+    parsed = parse_json_object(body.encode("utf-8"), status_code=HTTP_OK)
     assert require_str_field(parsed, "name", status_code=HTTP_OK, body_excerpt=body) == "ok"
     assert (
         require_int_field(parsed, "count", status_code=HTTP_OK, body_excerpt=body) == SAMPLE_COUNT
@@ -247,11 +258,29 @@ def test_strict_json_helpers_accept_valid_and_ignore_extra_fields() -> None:
 
 
 def test_strict_json_helpers_fail_closed_with_protocol_error() -> None:
-    """Malformed JSON, wrong types (including bool for int), and negative ints fail closed."""
+    """Malformed, non-UTF-8, oversized-int, and deeply nested JSON bodies fail closed."""
     with pytest.raises(ProtocolError):
-        parse_json_object("not-json", status_code=HTTP_OK)
+        parse_json_object(b"not-json", status_code=HTTP_OK)
     with pytest.raises(ProtocolError):
-        parse_json_object("[]", status_code=HTTP_OK)
+        parse_json_object(b"[]", status_code=HTTP_OK)
+
+    huge_int_body = b'{"n": ' + (b"9" * 5000) + b"}"
+    with pytest.raises(ProtocolError) as huge_err:
+        parse_json_object(huge_int_body, status_code=HTTP_OK)
+    assert huge_err.value.status_code == HTTP_OK
+    assert huge_err.value.body_excerpt is not None
+    assert len(huge_err.value.body_excerpt) == BODY_EXCERPT_MAX_CHARS
+
+    deeply_nested = (b"[" * 2000) + (b"]" * 2000)
+    with pytest.raises(ProtocolError) as nested_err:
+        parse_json_object(deeply_nested, status_code=HTTP_OK)
+    assert nested_err.value.status_code == HTTP_OK
+
+    invalid_utf8 = b'{"k": "bad\xff\xfe"}'
+    with pytest.raises(ProtocolError) as utf8_err:
+        parse_json_object(invalid_utf8, status_code=HTTP_OK)
+    assert utf8_err.value.status_code == HTTP_OK
+    assert utf8_err.value.body_excerpt == '{"k": "bad\ufffd\ufffd"}'
 
     obj: dict[str, object] = {
         "flag": True,
@@ -308,10 +337,23 @@ def test_client_timeout_and_probe_result_types() -> None:
 
 @pytest.mark.parametrize(
     "bad_phase",
-    [True, False, 0, -1, -0.5, float("nan"), float("inf"), float("-inf"), "5"],
+    [
+        True,
+        False,
+        0,
+        -1,
+        -0.5,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        pytest.param(10**400, id="overflow-int"),
+        pytest.param(10**5000, id="huge-pos-int"),
+        pytest.param(-(10**5000), id="huge-neg-int"),
+        "5",
+    ],
 )
 def test_client_timeout_rejects_invalid_phase_values(bad_phase: object) -> None:
-    """ClientTimeout rejects bool, non-numeric, non-finite, and non-positive phase timeouts."""
+    """ClientTimeout rejects bool, non-numeric, non-finite, huge-int, and non-positive values."""
     with pytest.raises(InvalidArgumentError):
         ClientTimeout(read=cast("float | None", bad_phase))
 

@@ -99,10 +99,24 @@ def test_base_url_rejects_invalid_values(bad_url: object) -> None:
 
 @pytest.mark.parametrize(
     "bad_timeout",
-    [None, True, False, 0, -1, -0.5, float("nan"), float("inf"), float("-inf"), "5"],
+    [
+        None,
+        True,
+        False,
+        0,
+        -1,
+        -0.5,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        pytest.param(10**400, id="overflow-int"),
+        pytest.param(10**5000, id="huge-pos-int"),
+        pytest.param(-(10**5000), id="huge-neg-int"),
+        "5",
+    ],
 )
 def test_client_rejects_invalid_timeout_values(bad_timeout: object) -> None:
-    """PachinkoClient refuses timeout=None, bools, non-positive, and non-finite timeouts."""
+    """PachinkoClient refuses timeout=None, bools, non-positive, huge-int, and non-finite values."""
     with pytest.raises(InvalidArgumentError):
         PachinkoClient(BASE_URL, timeout=cast("ClientTimeout | float", bad_timeout))
 

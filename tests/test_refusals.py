@@ -67,7 +67,7 @@ def test_decode_refusal_maps_every_documented_row(
     exc_cls: type[RefusalError],
 ) -> None:
     """Every (status_code, code) pair decodes to its exact RefusalError subclass."""
-    body = json.dumps({"error": code, "message": "verbatim text", "extra_field": 1})
+    body = json.dumps({"error": code, "message": "verbatim text", "extra_field": 1}).encode()
     err = decode_refusal(status_code, body)
     assert type(err) is exc_cls
     assert isinstance(err, RefusalError)
@@ -79,7 +79,7 @@ def test_decode_refusal_maps_every_documented_row(
 
 def test_decode_refusal_pull_timeout_path() -> None:
     """408 request_timeout with pull_consumer_id yields PullTimeoutError; other codes do not."""
-    body = json.dumps({"error": "request_timeout", "message": "owner busy"})
+    body = json.dumps({"error": "request_timeout", "message": "owner busy"}).encode()
     err = decode_refusal(HTTP_REQUEST_TIMEOUT, body, pull_consumer_id="consumer-1")
     assert type(err) is PullTimeoutError
     assert isinstance(err, RequestTimeoutError)
@@ -91,7 +91,7 @@ def test_decode_refusal_pull_timeout_path() -> None:
 
     other = decode_refusal(
         HTTP_BAD_REQUEST,
-        json.dumps({"error": "bad_request", "message": "invalid"}),
+        json.dumps({"error": "bad_request", "message": "invalid"}).encode(),
         pull_consumer_id="consumer-1",
     )
     assert type(other) is BadRequestError
@@ -101,7 +101,7 @@ def test_decode_refusal_unknown_code_fails_closed() -> None:
     """An unknown refusal code fails closed with ProtocolError."""
     body = json.dumps({"error": "future_refusal_code", "message": "not yet known"})
     with pytest.raises(ProtocolError) as exc_info:
-        decode_refusal(HTTP_BAD_REQUEST, body)
+        decode_refusal(HTTP_BAD_REQUEST, body.encode())
     assert exc_info.value.status_code == HTTP_BAD_REQUEST
     assert exc_info.value.body_excerpt == body
 
@@ -122,7 +122,7 @@ def test_decode_refusal_known_code_at_wrong_status_fails_closed(
     """A known refusal code returned at the wrong HTTP status fails closed with ProtocolError."""
     body = json.dumps({"error": code, "message": "wrong status"})
     with pytest.raises(ProtocolError) as exc_info:
-        decode_refusal(status_code, body)
+        decode_refusal(status_code, body.encode())
     assert exc_info.value.status_code == status_code
     assert exc_info.value.body_excerpt == body
 
@@ -130,30 +130,34 @@ def test_decode_refusal_known_code_at_wrong_status_fails_closed(
 @pytest.mark.parametrize(
     ("status_code", "body"),
     [
-        (HTTP_BAD_GATEWAY, "<html>502 Bad Gateway</html>"),
-        (HTTP_INTERNAL_SERVER_ERROR, ""),
-        (HTTP_BAD_REQUEST, "[]"),
-        (HTTP_BAD_REQUEST, '{"message": "missing error"}'),
-        (HTTP_BAD_REQUEST, '{"error": "bad_request"}'),
-        (HTTP_BAD_REQUEST, '{"error": 123, "message": "non-string code"}'),
-        (HTTP_BAD_REQUEST, '{"error": "bad_request", "message": 456}'),
+        (HTTP_BAD_GATEWAY, b"<html>502 Bad Gateway</html>"),
+        (HTTP_INTERNAL_SERVER_ERROR, b""),
+        (HTTP_BAD_REQUEST, b"[]"),
+        (HTTP_BAD_REQUEST, b'{"message": "missing error"}'),
+        (HTTP_BAD_REQUEST, b'{"error": "bad_request"}'),
+        (HTTP_BAD_REQUEST, b'{"error": 123, "message": "non-string code"}'),
+        (HTTP_BAD_REQUEST, b'{"error": "bad_request", "message": 456}'),
+        (HTTP_BAD_REQUEST, b'{"error": "bad_request", "message": "x", "n": ' + b"9" * 5000 + b"}"),
+        (HTTP_BAD_REQUEST, (b"[" * 2000) + (b"]" * 2000)),
+        (HTTP_BAD_REQUEST, b'{"error": "bad_request", "message": "\xff\xfe"}'),
     ],
 )
 def test_decode_refusal_malformed_or_non_json_body_fails_closed(
     status_code: int,
-    body: str,
+    body: bytes,
 ) -> None:
-    """Non-JSON, empty, or malformed refusal bodies fail closed with ProtocolError."""
+    """Non-JSON, invalid-UTF-8, oversized-int, deeply nested, or bad refusal bodies fail closed."""
     with pytest.raises(ProtocolError) as exc_info:
         decode_refusal(status_code, body)
     assert exc_info.value.status_code == status_code
-    expected_excerpt = body or None
+    decoded = body.decode("utf-8", errors="replace")
+    expected_excerpt = decoded[:BODY_EXCERPT_MAX_CHARS] or None
     assert exc_info.value.body_excerpt == expected_excerpt
 
 
 def test_decode_refusal_truncates_body_excerpt_at_256_chars() -> None:
     """Long malformed refusal bodies are truncated to 256 characters in body_excerpt."""
-    long_body = "z" * (BODY_EXCERPT_MAX_CHARS + 100)
+    long_body = b"z" * (BODY_EXCERPT_MAX_CHARS + 100)
     with pytest.raises(ProtocolError) as exc_info:
         decode_refusal(HTTP_SERVICE_UNAVAILABLE, long_body)
     assert exc_info.value.status_code == HTTP_SERVICE_UNAVAILABLE
@@ -227,6 +231,23 @@ async def test_client_fails_closed_on_protocol_violations_through_respx2(
             await client.healthz()
     assert exc_info.value.status_code == status_code
     assert route.call_count == 1
+
+
+async def test_client_rejects_invalid_utf8_refusal_even_with_latin1_charset(
+    respx2_router: respx2.MockRouter,
+) -> None:
+    """Raw refusal bytes are decoded as strict UTF-8 regardless of charset header."""
+    raw = b'{"error": "bad_request", "message": "bad\xe9"}'
+    respx2_router.get(f"{BASE_URL}/healthz").respond(
+        HTTP_BAD_REQUEST,
+        content=raw,
+        headers={"Content-Type": "application/json; charset=latin-1"},
+    )
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(ProtocolError) as exc_info:
+            await client.healthz()
+    assert exc_info.value.status_code == HTTP_BAD_REQUEST
+    assert exc_info.value.body_excerpt == '{"error": "bad_request", "message": "bad\ufffd"}'
 
 
 async def test_client_maps_transport_errors_through_respx2(
