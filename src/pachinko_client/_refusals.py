@@ -12,6 +12,7 @@ from pachinko_client._errors import (
     MarkConflictError,
     NotReadyError,
     PayloadTooLargeError,
+    ProtocolError,
     PullTimeoutError,
     RecordNotHeldError,
     RefusalError,
@@ -48,7 +49,10 @@ def decode_refusal(
     obj = parse_json_object(body_text, status_code=status_code)
     code = require_str_field(obj, "error", status_code=status_code, body_excerpt=excerpt)
     message = require_str_field(obj, "message", status_code=status_code, body_excerpt=excerpt)
-    exc_cls = REFUSAL_MAP[(status_code, code)]
+    exc_cls = REFUSAL_MAP.get((status_code, code))
+    if exc_cls is None:
+        msg = f"Unexpected refusal pair ({status_code}, {code!r}) from service."
+        raise ProtocolError(msg, status_code=status_code, body_excerpt=excerpt)
     if (
         status_code == _HTTP_REQUEST_TIMEOUT
         and code == "request_timeout"
