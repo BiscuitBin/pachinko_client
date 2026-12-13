@@ -1,0 +1,266 @@
+# Copyright 2026 Steven Cutting
+# SPDX-License-Identifier: Apache-2.0
+"""Shared wire codecs and strict JSON response helpers for pachinko_client."""
+
+import base64
+import binascii
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import TypeVar
+from urllib.parse import quote
+
+from pachinko_client._errors import (
+    InvalidArgumentError,
+    ProtocolError,
+    truncate_body_excerpt,
+)
+
+MIN_RANK: int = -(2**63)
+MAX_RANK: int = (2**63) - 1
+_BASE64_QUANTUM: int = 4
+_LEASE_ID_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+)
+
+_EnumT = TypeVar("_EnumT", bound=StrEnum)
+
+
+def validate_identifier(value: str, *, field: str, allow_empty: bool = False) -> str:
+    """Validate that `value` is a strict-UTF-8 string (and non-empty unless allowed)."""
+    raw: object = value
+    if not isinstance(raw, str):
+        msg = f"{field} must be a str."
+        raise InvalidArgumentError(msg)
+    if not allow_empty and raw == "":
+        msg = f"{field} must not be empty."
+        raise InvalidArgumentError(msg)
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        msg = f"{field} must be valid UTF-8 without lone surrogates."
+        raise InvalidArgumentError(msg) from exc
+    return raw
+
+
+def encode_path_segment(value: str) -> str:
+    """Percent-encode a non-empty strict-UTF-8 path segment, protecting `.` and `..`."""
+    validated = validate_identifier(value, field="path segment", allow_empty=False)
+    if validated == ".":
+        return "%2E"
+    if validated == "..":
+        return "%2E%2E"
+    return quote(validated, safe="", encoding="utf-8", errors="strict")
+
+
+def encode_payload(payload: bytes) -> str:
+    """Encode raw payload `bytes` as canonical padded RFC 4648 standard base64."""
+    raw: object = payload
+    if not isinstance(raw, bytes):
+        msg = "payload must be bytes."
+        raise InvalidArgumentError(msg)
+    return base64.b64encode(raw).decode("ascii")
+
+
+def decode_payload(encoded: str) -> bytes:
+    """Decode canonical padded RFC 4648 standard base64 into `bytes`, version-independently."""
+    raw: object = encoded
+    if not isinstance(raw, str) or not raw.isascii():
+        msg = "encoded payload must be an ASCII str."
+        raise InvalidArgumentError(msg)
+    if len(raw) % _BASE64_QUANTUM != 0:
+        msg = "encoded payload length must be a multiple of 4."
+        raise InvalidArgumentError(msg)
+    try:
+        decoded = base64.b64decode(raw.encode("ascii"), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        msg = "encoded payload is not valid standard base64."
+        raise InvalidArgumentError(msg) from exc
+    if base64.b64encode(decoded).decode("ascii") != raw:
+        msg = "encoded payload is not canonical padded RFC 4648 standard base64."
+        raise InvalidArgumentError(msg)
+    return decoded
+
+
+def validate_rank(rank: int) -> int:
+    """Validate that `rank` is a signed 64-bit integer (explicitly rejecting `bool`)."""
+    raw: object = rank
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        msg = "rank must be an int, not bool or another type."
+        raise InvalidArgumentError(msg)
+    if raw < MIN_RANK or raw > MAX_RANK:
+        msg = f"rank {raw} is outside signed 64-bit range [{MIN_RANK}, {MAX_RANK}]."
+        raise InvalidArgumentError(msg)
+    return raw
+
+
+@dataclass(frozen=True, slots=True)
+class LeaseId:
+    """Validated 36-character hyphenated lower-case UUID lease identifier."""
+
+    value: str
+
+    def __post_init__(self) -> None:
+        """Enforce the exact 8-4-4-4-12 lower-case hex UUID shape without version/variant check."""
+        raw: object = self.value
+        if not isinstance(raw, str) or _LEASE_ID_RE.fullmatch(raw) is None:
+            msg = "lease_id must be a 36-character hyphenated lower-case UUID."
+            raise InvalidArgumentError(msg)
+
+    def __str__(self) -> str:
+        """Return the underlying 36-character UUID string."""
+        return self.value
+
+
+def coerce_lease_id(lease_id: LeaseId | str) -> LeaseId:
+    """Accept an existing `LeaseId` or validate and wrap a UUID `str`."""
+    if isinstance(lease_id, LeaseId):
+        return lease_id
+    return LeaseId(lease_id)
+
+
+def parse_json_object(body_text: str, *, status_code: int) -> dict[str, object]:
+    """Parse `body_text` as a JSON object or fail closed with `ProtocolError`."""
+    excerpt = truncate_body_excerpt(body_text)
+    try:
+        parsed: object = json.loads(body_text)
+    except json.JSONDecodeError as exc:
+        msg = f"Expected JSON object in HTTP {status_code} response body."
+        raise ProtocolError(msg, status_code=status_code, body_excerpt=excerpt) from exc
+    if not isinstance(parsed, dict):
+        msg = f"Expected JSON object in HTTP {status_code} response body."
+        raise ProtocolError(msg, status_code=status_code, body_excerpt=excerpt)
+    return parsed
+
+
+def require_str_field(
+    obj: Mapping[str, object],
+    key: str,
+    *,
+    status_code: int,
+    body_excerpt: str | None,
+) -> str:
+    """Extract a required `str` field from a decoded JSON object or raise `ProtocolError`."""
+    value = obj.get(key)
+    if not isinstance(value, str):
+        msg = f"Expected string field {key!r} in HTTP {status_code} response."
+        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt)
+    return value
+
+
+def require_int_field(
+    obj: Mapping[str, object],
+    key: str,
+    *,
+    status_code: int,
+    body_excerpt: str | None,
+) -> int:
+    """Extract a required `int` field (rejecting `bool`) or raise `ProtocolError`."""
+    if key not in obj:
+        msg = f"Missing integer field {key!r} in HTTP {status_code} response."
+        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt)
+    value = obj[key]
+    if isinstance(value, bool) or not isinstance(value, int):
+        msg = f"Expected integer field {key!r} in HTTP {status_code} response."
+        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt)
+    return value
+
+
+def require_non_negative_int_field(
+    obj: Mapping[str, object],
+    key: str,
+    *,
+    status_code: int,
+    body_excerpt: str | None,
+) -> int:
+    """Extract a required non-negative `int` field (such as `expires_at`) or fail closed."""
+    value = require_int_field(obj, key, status_code=status_code, body_excerpt=body_excerpt)
+    if value < 0:
+        msg = f"Expected non-negative integer field {key!r} in HTTP {status_code} response."
+        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt)
+    return value
+
+
+def require_list_field(
+    obj: Mapping[str, object],
+    key: str,
+    *,
+    status_code: int,
+    body_excerpt: str | None,
+) -> list[object]:
+    """Extract a required JSON array field or raise `ProtocolError`."""
+    value = obj.get(key)
+    if not isinstance(value, list):
+        msg = f"Expected array field {key!r} in HTTP {status_code} response."
+        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt)
+    return value
+
+
+def require_enum_field(
+    obj: Mapping[str, object],
+    key: str,
+    enum_cls: type[_EnumT],
+    *,
+    status_code: int,
+    body_excerpt: str | None,
+) -> _EnumT:
+    """Extract a required `StrEnum` field or fail closed with `ProtocolError`."""
+    raw = require_str_field(obj, key, status_code=status_code, body_excerpt=body_excerpt)
+    try:
+        return enum_cls(raw)
+    except ValueError as exc:
+        msg = f"Unknown value {raw!r} for enum field {key!r} in HTTP {status_code} response."
+        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt) from exc
+
+
+def decode_response_rank(
+    raw: object,
+    *,
+    status_code: int,
+    field: str = "rank",
+    body_excerpt: str | None = None,
+) -> int:
+    """Validate a decoded response rank or fail closed with `ProtocolError`."""
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        msg = f"Expected signed 64-bit integer for {field!r} in HTTP {status_code} response."
+        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt)
+    try:
+        return validate_rank(raw)
+    except InvalidArgumentError as exc:
+        raise ProtocolError(str(exc), status_code=status_code, body_excerpt=body_excerpt) from exc
+
+
+def decode_response_payload(
+    raw: object,
+    *,
+    status_code: int,
+    field: str = "payload",
+    body_excerpt: str | None = None,
+) -> bytes:
+    """Decode a response base64 payload field or fail closed with `ProtocolError`."""
+    if not isinstance(raw, str):
+        msg = f"Expected base64 string for {field!r} in HTTP {status_code} response."
+        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt)
+    try:
+        return decode_payload(raw)
+    except InvalidArgumentError as exc:
+        raise ProtocolError(str(exc), status_code=status_code, body_excerpt=body_excerpt) from exc
+
+
+def decode_response_lease_id(
+    raw: object,
+    *,
+    status_code: int,
+    field: str = "lease_id",
+    body_excerpt: str | None = None,
+) -> LeaseId:
+    """Validate a response `lease_id` field or fail closed with `ProtocolError`."""
+    if not isinstance(raw, str):
+        msg = f"Expected UUID string for {field!r} in HTTP {status_code} response."
+        raise ProtocolError(msg, status_code=status_code, body_excerpt=body_excerpt)
+    try:
+        return LeaseId(raw)
+    except InvalidArgumentError as exc:
+        raise ProtocolError(str(exc), status_code=status_code, body_excerpt=body_excerpt) from exc

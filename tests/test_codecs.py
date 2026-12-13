@@ -222,10 +222,13 @@ def test_strict_json_helpers_accept_valid_and_ignore_extra_fields() -> None:
     assert (
         require_int_field(parsed, "count", status_code=HTTP_OK, body_excerpt=body) == SAMPLE_COUNT
     )
-    assert (
-        require_non_negative_int_field(parsed, "expires_at", status_code=HTTP_OK, body_excerpt=body)
-        == 0
+    expires_at = require_non_negative_int_field(
+        parsed,
+        "expires_at",
+        status_code=HTTP_OK,
+        body_excerpt=body,
     )
+    assert expires_at == 0
     assert require_list_field(parsed, "items", status_code=HTTP_OK, body_excerpt=body) == [1]
     assert (
         require_enum_field(
@@ -286,12 +289,13 @@ def test_truncate_body_excerpt_caps_at_256_chars() -> None:
 
 def test_client_timeout_and_probe_result_types() -> None:
     """DEFAULT_TIMEOUT, ClientTimeout validation, HealthStatus, and ReadinessStatus work."""
-    assert DEFAULT_TIMEOUT == ClientTimeout(
+    expected_default = ClientTimeout(
         connect=DEFAULT_CONNECT_TIMEOUT,
         read=DEFAULT_READ_TIMEOUT,
         write=DEFAULT_WRITE_TIMEOUT,
         pool=DEFAULT_POOL_TIMEOUT,
     )
+    assert expected_default == DEFAULT_TIMEOUT
     disabled = ClientTimeout(connect=None, read=None, write=None, pool=None)
     assert disabled.read is None
     assert HealthStatus().ok is True
