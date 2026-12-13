@@ -384,6 +384,35 @@ async def test_client_maps_invalid_url_http_status_hook_and_propagates_foreign_e
             await client.healthz()
 
 
+@pytest.mark.parametrize(
+    "hook_exc",
+    [
+        pytest.param(UnicodeError("label empty or too long"), id="plain-unicode-error"),
+        pytest.param(
+            UnicodeEncodeError("utf-8", "x", 0, 1, "hook encode boom"),
+            id="utf8-unicode-encode-error",
+        ),
+    ],
+)
+async def test_caller_hook_unicode_error_propagates_unchanged(
+    respx2_router: respx2.MockRouter,
+    hook_exc: UnicodeError,
+) -> None:
+    """A UnicodeError raised by a caller hook passes through unchanged (not mapped as IDNA)."""
+
+    async def _bad_unicode_hook(_response: httpx2.Response) -> None:
+        raise hook_exc
+
+    respx2_router.get(f"{BASE_URL}/healthz").respond(200, content=b"ok")
+    async with (
+        httpx2.AsyncClient(event_hooks={"response": [_bad_unicode_hook]}) as supplied,
+        PachinkoClient(BASE_URL, http_client=supplied) as client,
+    ):
+        with pytest.raises(type(hook_exc)) as exc_info:
+            await client.healthz()
+    assert exc_info.value is hook_exc
+
+
 async def test_no_automatic_retry_on_408_503_or_transport_failure(
     respx2_router: respx2.MockRouter,
 ) -> None:

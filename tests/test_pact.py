@@ -20,6 +20,7 @@ from typer.testing import CliRunner
 
 from git_helpers import isolated_git_env, run_git
 from pachinko_client import (
+    ClientClosedError,
     HealthStatus,
     PachinkoClient,
     ProtocolError,
@@ -232,6 +233,71 @@ async def test_pact_response_hook_raise_for_status_unread_body_maps_to_protocol_
 
     assert exc_info.value.status_code == HTTPStatus.SERVICE_UNAVAILABLE
     assert exc_info.value.body_excerpt is None
+
+
+@pytest.mark.parametrize("hook_action", ["read-content", "iterate", "close"])
+async def test_pact_response_hook_stream_errors_map_to_transport_error(
+    tmp_path: Path,
+    hook_action: str,
+) -> None:
+    """A response hook causing httpx2.StreamError maps to chained TransportError."""
+
+    async def _stream_hook(response: httpx2.Response) -> None:
+        if hook_action == "read-content":
+            _ = response.content
+        elif hook_action == "iterate":
+            async for _chunk in response.aiter_bytes():
+                pass
+        else:
+            await response.aclose()
+
+    with managed_pact_harness(tmp_path / hook_action, should_publish=lambda: False) as harness:
+        (
+            harness.pact.upon_receiving(f"a health check with stream hook {hook_action}")
+            .with_request("GET", "/healthz")
+            .will_respond_with(HTTPStatus.OK)
+            .with_body("ok", content_type="text/plain")
+        )
+        base_url = harness.start()
+        async with (
+            httpx2.AsyncClient(
+                trust_env=False,
+                event_hooks={"response": [_stream_hook]},
+            ) as supplied,
+            PachinkoClient(str(base_url), http_client=supplied) as client,
+        ):
+            with pytest.raises(TransportError) as exc_info:
+                await client.healthz()
+
+    assert isinstance(exc_info.value.__cause__, httpx2.StreamError)
+
+
+async def test_pact_response_hook_stream_error_with_closed_client_prefers_client_closed(
+    tmp_path: Path,
+) -> None:
+    """When a hook closes the supplied client and triggers StreamError, ClientClosedError wins."""
+    supplied = httpx2.AsyncClient(trust_env=False)
+
+    async def _close_client_and_response(response: httpx2.Response) -> None:
+        await supplied.aclose()
+        await response.aclose()
+
+    supplied.event_hooks["response"].append(_close_client_and_response)
+
+    with managed_pact_harness(tmp_path / "closed-stream", should_publish=lambda: False) as harness:
+        (
+            harness.pact.upon_receiving("a health check closing client and stream in hook")
+            .with_request("GET", "/healthz")
+            .will_respond_with(HTTPStatus.OK)
+            .with_body("ok", content_type="text/plain")
+        )
+        base_url = harness.start()
+        async with PachinkoClient(str(base_url), http_client=supplied) as client:
+            with pytest.raises(ClientClosedError) as exc_info:
+                await client.healthz()
+
+    assert isinstance(exc_info.value.__cause__, httpx2.StreamError)
+    assert "Supplied" in str(exc_info.value)
 
 
 def test_cli_subprocess_emits_utf8_bytes_under_latin1_io_encoding(tmp_path: Path) -> None:

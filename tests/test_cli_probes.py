@@ -289,6 +289,57 @@ def test_cli_transport_errors_map_to_exit_10_and_11(
     assert _parse_single_utf8_json_line(timeout_res.stderr)["error"] == "transport_timeout"
 
 
+@pytest.mark.parametrize(
+    ("env_var", "env_val"),
+    [
+        pytest.param("HTTP_PROXY", "http://127.0.0.1:abc", id="malformed-proxy-url"),
+        pytest.param("HTTP_PROXY", "ftp://127.0.0.1:8080", id="unsupported-proxy-scheme"),
+        pytest.param("HTTP_PROXY", "socks5://127.0.0.1:1080", id="socks-without-socksio"),
+        pytest.param("SSL_CERT_FILE", "/nonexistent/pachinko-ca.pem", id="missing-ssl-cert"),
+    ],
+)
+def test_cli_trust_env_invalid_proxy_or_cert_env_exits_two(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    env_val: str,
+) -> None:
+    """With `--trust-env`, bad proxy or CA env vars fail cleanly with exit 2."""
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "PACHINKO_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(env_var, env_val)
+
+    res = _runner().invoke(app, ["--base-url", BASE_URL, "--trust-env", "healthz"])
+    assert res.exit_code == EXIT_INVALID_ARGUMENT, res.output
+    assert res.stdout == ""
+    err = _parse_single_utf8_json_line(res.stderr)
+    assert err["error"] == "invalid_argument"
+    assert isinstance(err["message"], str)
+
+
+def test_cli_stream_error_exits_ten(
+    respx2_router: respx2.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An httpx2.StreamError out of a request maps to TransportError and CLI exit 10."""
+    monkeypatch.delenv("PACHINKO_BASE_URL", raising=False)
+    respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=httpx2.StreamClosed())
+
+    res = _runner().invoke(app, ["--base-url", BASE_URL, "healthz"])
+    assert res.exit_code == EXIT_TRANSPORT_ERROR, res.output
+    assert res.stdout == ""
+    assert _parse_single_utf8_json_line(res.stderr)["error"] == "transport_error"
+
+
 class _CliResult(Protocol):
     exit_code: int
 

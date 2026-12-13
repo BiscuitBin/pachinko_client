@@ -62,7 +62,12 @@ class PachinkoError(Exception):
 
 
 class ClientClosedError(PachinkoError):
-    """Raised when an unentered, closed, or externally closed client is used."""
+    """Raised when an unentered, closed, or externally closed client is used or closed in flight.
+
+    A `pull` interrupted by closing the client while a request is in flight may still have been
+    applied by the service and hold a lease; callers should check `get_lease` with a working
+    client before pulling again.
+    """
 
 
 class InvalidArgumentError(PachinkoError):

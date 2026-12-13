@@ -15,6 +15,7 @@ import httpx2
 from pachinko_client._errors import (
     ClientClosedError,
     InvalidArgumentError,
+    PachinkoError,
     ProtocolError,
     RefusalError,
     TransportError,
@@ -144,8 +145,75 @@ def _to_httpx_timeout(timeout: ClientTimeout) -> httpx2.Timeout:
     )
 
 
+def _closed_client_error(*, owns_client: bool) -> ClientClosedError:
+    """Build a `ClientClosedError` distinguishing owned vs supplied HTTP clients."""
+    msg = (
+        "PachinkoClient transport has been closed."
+        if owns_client
+        else "Supplied httpx2.AsyncClient has been closed."
+    )
+    return ClientClosedError(msg)
+
+
+def _is_idna_codec_error(exc: UnicodeError) -> bool:
+    """Return True iff `exc` (or its direct `UnicodeError` cause) came from `encodings.idna`."""
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while isinstance(current, UnicodeError) and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, UnicodeEncodeError) and current.encoding == "idna":
+            return True
+        tb = current.__traceback__
+        while tb is not None and tb.tb_next is not None:
+            tb = tb.tb_next
+        if tb is not None and tb.tb_frame.f_globals.get("__name__") == "encodings.idna":
+            return True
+        current = current.__cause__
+    return False
+
+
+def _map_request_exception(
+    exc: Exception,
+    *,
+    method: str,
+    route_path: str,
+    owns_client: bool,
+    client_is_closed: bool,
+) -> PachinkoError | None:
+    """Map an `httpx2` or IDNA codec exception to `PachinkoError`, or return `None` to re-raise."""
+    mapped: PachinkoError | None = None
+    if client_is_closed and isinstance(
+        exc,
+        (httpx2.RequestError, httpx2.StreamError, RuntimeError),
+    ):
+        mapped = _closed_client_error(owns_client=owns_client)
+    elif isinstance(exc, httpx2.TimeoutException):
+        mapped = TransportTimeoutError(
+            f"HTTP transport timeout during {method} {route_path}: {exc}",
+        )
+    elif isinstance(exc, (httpx2.RequestError, httpx2.StreamError)):
+        mapped = TransportError(f"HTTP transport error during {method} {route_path}: {exc}")
+    elif isinstance(exc, httpx2.InvalidURL):
+        mapped = InvalidArgumentError(f"Invalid request URL for {method} {route_path}: {exc}")
+    elif isinstance(exc, httpx2.HTTPStatusError):
+        status_code = exc.response.status_code
+        mapped = ProtocolError(
+            f"HTTP status error raised by response hook ({status_code}): {exc}",
+            status_code=status_code,
+            body_excerpt=_response_body_excerpt(exc.response),
+        )
+    elif isinstance(exc, UnicodeError) and _is_idna_codec_error(exc):
+        mapped = TransportError(f"HTTP transport error during {method} {route_path}: {exc}")
+    return mapped
+
+
 class PachinkoClient:
-    """Single-use async context manager for calling the pachinko HTTP/JSON work-queue service."""
+    """Single-use async context manager for calling the pachinko HTTP/JSON work-queue service.
+
+    If an owned or caller-supplied HTTP client is closed while a request is in flight, the call
+    raises `ClientClosedError`. A `pull` interrupted this way may still hold a lease on the
+    service, so callers should check `get_lease` with a working client before pulling again.
+    """
 
     def __init__(
         self,
@@ -202,12 +270,16 @@ class PachinkoClient:
                 msg = "Cannot enter PachinkoClient with a closed supplied httpx2.AsyncClient."
                 raise ClientClosedError(msg)
         else:
-            self._owned_client = httpx2.AsyncClient(
-                base_url=self._base_url,
-                timeout=self._httpx_timeout,
-                trust_env=bool(self._trust_env),
-                follow_redirects=False,
-            )
+            try:
+                self._owned_client = httpx2.AsyncClient(
+                    base_url=self._base_url,
+                    timeout=self._httpx_timeout,
+                    trust_env=bool(self._trust_env),
+                    follow_redirects=False,
+                )
+            except (httpx2.InvalidURL, ValueError, ImportError, OSError) as exc:
+                msg = f"Invalid HTTP client environment configuration: {exc}"
+                raise InvalidArgumentError(msg) from exc
 
         self._state = _ClientState.OPEN
         return self
@@ -234,12 +306,10 @@ class PachinkoClient:
             raise ClientClosedError(msg)
         if self._supplied_client is not None:
             if self._supplied_client.is_closed:
-                msg = "Supplied httpx2.AsyncClient has been closed."
-                raise ClientClosedError(msg)
+                raise _closed_client_error(owns_client=False)
             return self._supplied_client, False
         if self._owned_client is None or self._owned_client.is_closed:
-            msg = "PachinkoClient transport has been closed."
-            raise ClientClosedError(msg)
+            raise _closed_client_error(owns_client=True)
         return self._owned_client, True
 
     async def _request(
@@ -249,7 +319,12 @@ class PachinkoClient:
         *,
         json_body: Mapping[str, object] | None = None,
     ) -> httpx2.Response:
-        """Send one non-retried HTTP request and map `httpx2` errors to `PachinkoError`."""
+        """Send one non-retried HTTP request and map transport/hook errors to `PachinkoError`.
+
+        When a request fails because the owned or supplied HTTP client was closed while in flight,
+        raises `ClientClosedError`. A `pull` interrupted this way may still hold a lease on the
+        service, so the caller should check `get_lease` with a working client before pulling again.
+        """
         http_client, owns_client = self._active_http_client()
         target = route_path if owns_client else f"{self._base_url}{route_path}"
         try:
@@ -260,28 +335,16 @@ class PachinkoClient:
                 timeout=self._httpx_timeout,
                 follow_redirects=False,
             )
-        except httpx2.TimeoutException as exc:
-            msg = f"HTTP transport timeout during {method} {route_path}: {exc}"
-            raise TransportTimeoutError(msg) from exc
-        except httpx2.RequestError as exc:
-            msg = f"HTTP transport error during {method} {route_path}: {exc}"
-            raise TransportError(msg) from exc
-        except httpx2.InvalidURL as exc:
-            msg = f"Invalid request URL for {method} {route_path}: {exc}"
-            raise InvalidArgumentError(msg) from exc
-        except httpx2.HTTPStatusError as exc:
-            status_code = exc.response.status_code
-            excerpt = _response_body_excerpt(exc.response)
-            msg = f"HTTP status error raised by response hook ({status_code}): {exc}"
-            raise ProtocolError(msg, status_code=status_code, body_excerpt=excerpt) from exc
-        except RuntimeError as exc:
-            if http_client.is_closed:
-                msg = (
-                    "PachinkoClient transport has been closed."
-                    if owns_client
-                    else "Supplied httpx2.AsyncClient has been closed."
-                )
-                raise ClientClosedError(msg) from exc
+        except Exception as exc:
+            mapped = _map_request_exception(
+                exc,
+                method=method,
+                route_path=route_path,
+                owns_client=owns_client,
+                client_is_closed=http_client.is_closed,
+            )
+            if mapped is not None:
+                raise mapped from exc
             raise
 
     def _decode_refusal(

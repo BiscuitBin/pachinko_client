@@ -6,6 +6,7 @@ from http import HTTPStatus
 from typing import cast
 
 import anyio
+import anyio.abc
 import anyio.lowlevel
 import httpx2
 import pytest
@@ -21,6 +22,7 @@ from pachinko_client import (
     ProtocolError,
     ReadinessStatus,
     RequestTimeoutError,
+    TransportError,
 )
 from pachinko_client._client import _shielded_aclose
 
@@ -362,10 +364,8 @@ async def test_supplied_http_client_enforces_timeout_and_no_redirects(
     ]
 
 
-async def test_closed_supplied_http_client_raises_client_closed_error(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """A supplied client closed before entry, before request, or during request maps cleanly."""
+async def test_closed_supplied_http_client_raises_client_closed_error() -> None:
+    """A supplied client closed before entry or before a request raises ClientClosedError."""
     # 1. Closed before __aenter__
     closed_supplied = httpx2.AsyncClient()
     await closed_supplied.aclose()
@@ -378,37 +378,62 @@ async def test_closed_supplied_http_client_raises_client_closed_error(
     open_supplied = httpx2.AsyncClient()
     async with PachinkoClient(BASE_URL, http_client=open_supplied) as client:
         await open_supplied.aclose()
-        with pytest.raises(ClientClosedError):
+        with pytest.raises(ClientClosedError) as err:
             await client.healthz()
+    assert "Supplied" in str(err.value)
 
-    # 3. Closed mid-request (RuntimeError while is_closed is True)
-    mid_supplied = httpx2.AsyncClient()
 
-    async def _close_during_send(_request: httpx2.Request) -> httpx2.Response:
-        await mid_supplied.aclose()
-        msg = "Cannot send a request, as the client has been closed."
-        raise RuntimeError(msg)
+@pytest.mark.parametrize("owns_client", [False, True], ids=["supplied", "owned"])
+async def test_closing_client_while_request_in_flight_raises_client_closed_error(
+    *,
+    owns_client: bool,
+) -> None:
+    """Closing a supplied or owned client while a request is in flight raises ClientClosedError."""
+    accepted = anyio.Event()
+    release_socket = anyio.Event()
+    listener = await anyio.create_tcp_listener(local_host="127.0.0.1", local_port=0)
+    port = listener.extra_attributes[anyio.abc.SocketAttribute.local_port]()
 
-    respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=_close_during_send)
-    async with PachinkoClient(BASE_URL, http_client=mid_supplied) as client:
-        with pytest.raises(ClientClosedError) as supplied_closed_err:
-            await client.healthz()
-    assert "Supplied" in str(supplied_closed_err.value)
+    async def _hold_tcp_socket(stream: anyio.abc.SocketStream) -> None:
+        async with stream:
+            await stream.receive(4096)
+            accepted.set()
+            await release_socket.wait()
 
-    # 4. Owned client closed mid-request must not say "Supplied"
-    respx2_router.clear()
-    owned_client = PachinkoClient(BASE_URL)
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(listener.serve, _hold_tcp_socket)
+            target_url = f"http://127.0.0.1:{port}"
+            if owns_client:
+                owned_client = PachinkoClient(target_url)
 
-    async def _close_owned_during_send(_request: httpx2.Request) -> httpx2.Response:
-        await owned_client.__aexit__(None, None, None)
-        msg = "Cannot send a request, as the client has been closed."
-        raise RuntimeError(msg)
+                async def _close_owned() -> None:
+                    await accepted.wait()
+                    await owned_client.__aexit__(None, None, None)
 
-    respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=_close_owned_during_send)
-    async with owned_client:
-        with pytest.raises(ClientClosedError) as owned_closed_err:
-            await owned_client.healthz()
-    assert "Supplied" not in str(owned_closed_err.value)
+                tg.start_soon(_close_owned)
+                async with owned_client:
+                    with pytest.raises(ClientClosedError) as exc_info:
+                        await owned_client.healthz()
+                assert "Supplied" not in str(exc_info.value)
+            else:
+                supplied = httpx2.AsyncClient(trust_env=False)
+
+                async def _close_supplied() -> None:
+                    await accepted.wait()
+                    await supplied.aclose()
+
+                tg.start_soon(_close_supplied)
+                async with PachinkoClient(target_url, http_client=supplied) as client:
+                    with pytest.raises(ClientClosedError) as exc_info:
+                        await client.healthz()
+                assert "Supplied" in str(exc_info.value)
+
+            assert isinstance(exc_info.value.__cause__, httpx2.RequestError)
+            release_socket.set()
+            tg.cancel_scope.cancel()
+    finally:
+        await listener.aclose()
 
 
 async def test_healthz_accepts_exact_ok_bytes(respx2_router: respx2.MockRouter) -> None:
@@ -600,3 +625,75 @@ async def test_readyz_rejects_non_standard_json_constants(
             await client.readyz()
     assert exc_info.value.status_code == HTTP_SERVICE_UNAVAILABLE
     assert exc_info.value.body_excerpt == body.decode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("env_var", "env_val", "cause_type"),
+    [
+        pytest.param(
+            "HTTP_PROXY",
+            "http://127.0.0.1:abc",
+            httpx2.InvalidURL,
+            id="malformed-proxy",
+        ),
+        pytest.param("HTTP_PROXY", "ftp://127.0.0.1:8080", ValueError, id="unsupported-scheme"),
+        pytest.param("HTTP_PROXY", "socks5://127.0.0.1:1080", ImportError, id="socks-no-socksio"),
+        pytest.param(
+            "SSL_CERT_FILE",
+            "/nonexistent/pachinko-missing-ca.pem",
+            OSError,
+            id="missing-ssl-cert-file",
+        ),
+    ],
+)
+async def test_trust_env_invalid_proxy_or_cert_env_raises_invalid_argument_and_stays_unopened(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    env_val: str,
+    cause_type: type[Exception],
+) -> None:
+    """With trust_env=True, bad proxy/CA env vars fail __aenter__ with InvalidArgumentError."""
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(env_var, env_val)
+
+    client = PachinkoClient(BASE_URL, trust_env=True)
+    with pytest.raises(InvalidArgumentError) as exc_info:
+        async with client:
+            pytest.fail("bad trust_env config must fail __aenter__")
+    assert isinstance(exc_info.value.__cause__, cause_type)
+
+    # Client stayed unopened (NEW): route call raises ClientClosedError and re-entry works
+    # once the invalid environment variable is cleared.
+    with pytest.raises(ClientClosedError):
+        await client.healthz()
+    monkeypatch.delenv(env_var, raising=False)
+    async with client:
+        assert client.base_url == BASE_URL
+
+
+@pytest.mark.parametrize(
+    "bad_host_url",
+    [
+        pytest.param("http://a..b", id="empty-label"),
+        pytest.param("http://" + ("a" * 64) + ".invalid", id="overlong-label"),
+        pytest.param("http://.invalid", id="leading-dot-label"),
+    ],
+)
+async def test_unencodable_idna_host_raises_transport_error_on_both_backends(
+    bad_host_url: str,
+) -> None:
+    """A host that cannot be IDNA-encoded raises chained TransportError on asyncio and trio."""
+    async with PachinkoClient(bad_host_url) as client:
+        with pytest.raises(TransportError) as exc_info:
+            await client.healthz()
+    assert exc_info.value.__cause__ is not None
