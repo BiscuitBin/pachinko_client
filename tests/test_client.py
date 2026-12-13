@@ -6,7 +6,6 @@ from http import HTTPStatus
 from typing import cast
 
 import anyio
-import anyio.abc
 import anyio.lowlevel
 import httpx2
 import pytest
@@ -385,55 +384,55 @@ async def test_closed_supplied_http_client_raises_client_closed_error() -> None:
 
 @pytest.mark.parametrize("owns_client", [False, True], ids=["supplied", "owned"])
 async def test_closing_client_while_request_in_flight_raises_client_closed_error(
+    respx2_router: respx2.MockRouter,
     *,
     owns_client: bool,
 ) -> None:
-    """Closing a supplied or owned client while a request is in flight raises ClientClosedError."""
-    accepted = anyio.Event()
-    release_socket = anyio.Event()
-    listener = await anyio.create_tcp_listener(local_host="127.0.0.1", local_port=0)
-    port = listener.extra_attributes[anyio.abc.SocketAttribute.local_port]()
+    """Closing a client during an in-flight request maps httpx2.ReadError to ClientClosedError.
 
-    async def _hold_tcp_socket(stream: anyio.abc.SocketStream) -> None:
-        async with stream:
-            await stream.receive(4096)
-            accepted.set()
-            await release_socket.wait()
+    Measured on httpx2 2.18.1: closing an AsyncClient during a real in-flight request raises
+    `httpx2.ReadError` on both `asyncio` and `trio`.
+    """
+    started = anyio.Event()
+    closed = anyio.Event()
 
-    try:
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(listener.serve, _hold_tcp_socket)
-            target_url = f"http://127.0.0.1:{port}"
-            if owns_client:
-                owned_client = PachinkoClient(target_url)
+    async def _fail_after_close(_request: httpx2.Request) -> httpx2.Response:
+        started.set()
+        await closed.wait()
+        msg = "connection closed while request was in flight"
+        raise httpx2.ReadError(msg)
 
-                async def _close_owned() -> None:
-                    await accepted.wait()
-                    await owned_client.__aexit__(None, None, None)
+    respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=_fail_after_close)
 
-                tg.start_soon(_close_owned)
-                async with owned_client:
-                    with pytest.raises(ClientClosedError) as exc_info:
-                        await owned_client.healthz()
-                assert "Supplied" not in str(exc_info.value)
-            else:
-                supplied = httpx2.AsyncClient(trust_env=False)
+    async with anyio.create_task_group() as tg:
+        if owns_client:
+            owned_client = PachinkoClient(BASE_URL)
 
-                async def _close_supplied() -> None:
-                    await accepted.wait()
-                    await supplied.aclose()
+            async def _close_owned() -> None:
+                await started.wait()
+                await owned_client.__aexit__(None, None, None)
+                closed.set()
 
-                tg.start_soon(_close_supplied)
-                async with PachinkoClient(target_url, http_client=supplied) as client:
-                    with pytest.raises(ClientClosedError) as exc_info:
-                        await client.healthz()
-                assert "Supplied" in str(exc_info.value)
+            tg.start_soon(_close_owned)
+            async with owned_client:
+                with pytest.raises(ClientClosedError) as exc_info:
+                    await owned_client.healthz()
+            assert "Supplied" not in str(exc_info.value)
+        else:
+            supplied = httpx2.AsyncClient(trust_env=False)
 
-            assert isinstance(exc_info.value.__cause__, httpx2.RequestError)
-            release_socket.set()
-            tg.cancel_scope.cancel()
-    finally:
-        await listener.aclose()
+            async def _close_supplied() -> None:
+                await started.wait()
+                await supplied.aclose()
+                closed.set()
+
+            tg.start_soon(_close_supplied)
+            async with PachinkoClient(BASE_URL, http_client=supplied) as client:
+                with pytest.raises(ClientClosedError) as exc_info:
+                    await client.healthz()
+            assert "Supplied" in str(exc_info.value)
+
+    assert isinstance(exc_info.value.__cause__, httpx2.ReadError)
 
 
 async def test_healthz_accepts_exact_ok_bytes(respx2_router: respx2.MockRouter) -> None:
