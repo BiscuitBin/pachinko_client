@@ -33,63 +33,63 @@ Every refusal on every route has the body `{"error": code, "message": text}`, an
 
 ## Library
 
-- [ ] The client is an async context manager that owns one `httpx2.AsyncClient`, with the base URL, timeouts and `trust_env` that decision 0018 chose. Tests prove that:
+- [x] The client is an async context manager that owns one `httpx2.AsyncClient`, with the base URL, timeouts and `trust_env` that decision 0018 chose. Tests prove that:
   - leaving the context closes the transport, including when the body raises or is cancelled;
   - using the client after it is closed fails as 0018 says.
-- [ ] Health and readiness methods return the types 0018 names. `healthz` checks for 200 and the text `ok`. `readyz` maps 204 to ready, and 503 `not_ready` to not-ready with its message, as 0018 says.
-- [ ] The refusal decoder covers every code in the "Errors" table at the pin, and turns each into an error or a value as 0018's error model says. It is tested table-driven through respx2, one case per code and status. It also handles each of these as 0018 decided, with a test for each:
+- [x] Health and readiness methods return the types 0018 names. `healthz` checks for 200 and the text `ok`. `readyz` maps 204 to ready, and 503 `not_ready` to not-ready with its message, as 0018 says.
+- [x] The refusal decoder covers every code in the "Errors" table at the pin, and turns each into an error or a value as 0018's error model says. It is tested table-driven through respx2, one case per code and status. It also handles each of these as 0018 decided, with a test for each:
   - an unknown code;
   - a known code at the wrong status;
   - a body that is not JSON;
   - JSON without `error`;
   - an unexpected status with no error body.
-- [ ] Transport errors are mapped as 0018 says and tested through respx2: connect error, read timeout and a closed connection.
-- [ ] 408 `request_timeout` and 503 `not_ready` are never retried automatically. A respx2 test asserts the route was called exactly once.
-- [ ] One shared path-segment encoder builds every path the client sends. It percent-encodes keys, consumer ids and lease ids as 0018 says. Tickets 04–07 use it and do not write their own.
+- [x] Transport errors are mapped as 0018 says and tested through respx2: connect error, read timeout and a closed connection.
+- [x] 408 `request_timeout` and 503 `not_ready` are never retried automatically. A respx2 test asserts the route was called exactly once.
+- [x] One shared path-segment encoder builds every path the client sends. It percent-encodes keys, consumer ids and lease ids as 0018 says. Tickets 04–07 use it and do not write their own.
   - Table-driven tests cover a plain value and values with `/`, `%`, `?`, `#`, a space and non-ASCII text, and assert the exact encoded segment.
   - `.` and `..` are unreserved, so a plain percent-encoder leaves them as they are, and URL normalization then removes them, sending `/consumers/../pull` as `/pull`. The encoder encodes them as `%2E` and `%2E%2E`, or refuses them, as 0018 decided. A test asserts the exact path sent for each, through respx2.
-- [ ] The other shared wire codecs exist and are unit-tested here: payload bytes to padded standard base64 and back, the signed 64-bit rank range, the key and consumer-id validation 0018 chose (for values in a path and in a JSON body), and the lease-id type 0018 chose. Tickets 04–08 use them. 04 and 05 run in parallel, so neither may write its own.
+- [x] The other shared wire codecs exist and are unit-tested here: payload bytes to padded standard base64 and back, the signed 64-bit rank range, the key and consumer-id validation 0018 chose (for values in a path and in a JSON body), and the lease-id type 0018 chose. Tickets 04–08 use them. 04 and 05 run in parallel, so neither may write its own.
 
 ## CLI
 
-- [ ] The probe command or commands that 0018 names exist. Each prints JSON on stdout as 0018 says, and exits with 0018's code for each outcome. Tests cover healthy, a `healthz` body that is not `ok`, ready, not ready, transport failure and a missing base URL.
-- [ ] The shared CLI options that 0018 chose, such as the base URL, live in one place that later commands reuse.
-- [ ] The exit-code mapping is one table from each error class and data outcome to its exit code, as 0018 decided. This ticket fills in the rows for what exists after it: every refusal code, transport failures, a missing base URL, healthy and ready. Each later slice adds the rows for its own data outcomes, such as `no_pocket`. A table-driven test covers every row, so a later slice adds rows, not branches.
-- [ ] `cli.py` is the only caller of `anyio.run`, through one entry helper that later commands reuse. `tests/test_structured_concurrency.py` still passes unchanged, or is tightened.
-- [ ] `--help` lists the new commands. The existing version and help guarantees, and their tests, still pass.
+- [x] The probe command or commands that 0018 names exist. Each prints JSON on stdout as 0018 says, and exits with 0018's code for each outcome. Tests cover healthy, a `healthz` body that is not `ok`, ready, not ready, transport failure and a missing base URL.
+- [x] The shared CLI options that 0018 chose, such as the base URL, live in one place that later commands reuse.
+- [x] The exit-code mapping is one table from each error class and data outcome to its exit code, as 0018 decided. This ticket fills in the rows for what exists after it: every refusal code, transport failures, a missing base URL, healthy and ready. Each later slice adds the rows for its own data outcomes, such as `no_pocket`. A table-driven test covers every row, so a later slice adds rows, not branches.
+- [x] `cli.py` is the only caller of `anyio.run`, through one entry helper that later commands reuse. `tests/test_structured_concurrency.py` still passes unchanged, or is tightened.
+- [x] `--help` lists the new commands. The existing version and help guarantees, and their tests, still pass.
 
 ## Tests and harnesses
 
-- [ ] The placeholder Pact healthz interaction in `tests/test_pact.py` is replaced by interactions driven through the real client. There is one for `healthz` and one each for `readyz` serving, starting and stopping.
+- [x] The placeholder Pact healthz interaction in `tests/test_pact.py` is replaced by interactions driven through the real client. There is one for `healthz` and one each for `readyz` serving, starting and stopping.
   - Keep the harness tests (mismatch, no-write and proxy-environment) and point them at the real client where they can.
-- [ ] The placeholder respx2 healthz test in `tests/test_respx2.py` becomes a real client test. The unmatched-request control and `test_httpx_package_is_not_installed` are kept.
-- [ ] Every new async test runs on asyncio and trio, through the shared `anyio_backend` fixture with no local parametrization.
+- [x] The placeholder respx2 healthz test in `tests/test_respx2.py` becomes a real client test. The unmatched-request control and `test_httpx_package_is_not_installed` are kept.
+- [x] Every new async test runs on asyncio and trio, through the shared `anyio_backend` fixture with no local parametrization.
 
 ## Gates that pinned "version only"
 
 Each of these was a positive control for a version-only surface. Each one moves to the new public surface without losing strength.
 
-- [ ] **`tach.toml`:** `[[interfaces]] expose` lists exactly the public names the CLI imports, in the same change as the code. A public name that only library callers use goes in `__all__` and not in `expose`.
+- [x] **`tach.toml`:** `[[interfaces]] expose` lists exactly the public names the CLI imports, in the same change as the code. A public name that only library callers use goes in `__all__` and not in `expose`.
   - Several controls find `expose = ["__version__"]` by its literal text: `tests/test_boundaries.py` (about lines 239, 418, 618 and 619) and `scripts/check_boundaries.py` (about line 291). Change each one to read and rewrite the `expose` array through the parsed TOML, or a pattern that matches the array whatever it holds, so later slices can grow `expose` without touching the controls. `taplo` may wrap the array across lines. Each control must still rewrite the array and still fail.
   - The control in `scripts/check_boundaries.py`, which drops the exposed name and expects `tach check` to fail naming it, must still drop a name the CLI really imports and must still fail.
   - The private-symbol control is kept.
-- [ ] **`unused_external_dependencies`:** flip it to `"error"`. Decision 0017 assigns this to the first wire ticket.
+- [x] **`unused_external_dependencies`:** flip it to `"error"`. Decision 0017 assigns this to the first wire ticket.
   - Update the exact-config assertion and its rule-weakening controls in `tests/test_boundaries.py`, about lines 230–250 and 610–630, so that setting it back to `"off"` or `"warn"` fails.
   - Add the positive control that the rule needs, because none exists yet. In `scripts/check_boundaries.py`, on a throwaway copy, declare a runtime dependency that nothing imports, and expect `tach check-external` to fail. `tests/test_boundaries.py`'s weakening test then proves that setting the rule back to `"off"` or `"warn"` makes the control fail.
   - Rename and rewrite `test_throwaway_declared_runtime_deps_pass_even_while_unused_off` (about line 550), because its premise no longer holds.
   - If a declared runtime dependency is still unused, stop and report. Do not drop the dependency to make the flip pass.
-- [ ] **`tests/test_boundaries.py`:** the assertion that the CLI imports exactly `__version__` from the library (about line 412) becomes an exact list of the CLI's imports, not a subset check. The no-expose control still fails on the real CLI.
-- [ ] **The stated-exactly `tach.toml`:** `test_tach_toml_matches_ticket_13_configuration` (about line 249) compares `tach.toml` byte for byte with the configuration block in bootstrap ticket 13. That ticket is closed and must not be edited.
+- [x] **`tests/test_boundaries.py`:** the assertion that the CLI imports exactly `__version__` from the library (about line 412) becomes an exact list of the CLI's imports, not a subset check. The no-expose control still fails on the real CLI.
+- [x] **The stated-exactly `tach.toml`:** `test_tach_toml_matches_ticket_13_configuration` (about line 249) compares `tach.toml` byte for byte with the configuration block in bootstrap ticket 13. That ticket is closed and must not be edited.
   - Move the stated-exactly block to a document every later ticket may edit, and point the test at it. Use a plain document such as `docs/boundaries.md`, not a decision record, because accepted records are not edited. The comparison stays byte for byte.
   - Later tickets update that block in the same change as `tach.toml`.
-- [ ] **`tests/test_api.py`:** `test_public_api_exports_only_version` (about line 64) becomes an exact comparison with the new `__all__`, renamed to match.
-- [ ] **`scripts/wheel_smoke.py`:** the `__all__ == ["__version__"]` assertion (about line 384) becomes an exact comparison with the new `__all__`.
+- [x] **`tests/test_api.py`:** `test_public_api_exports_only_version` (about line 64) becomes an exact comparison with the new `__all__`, renamed to match.
+- [x] **`scripts/wheel_smoke.py`:** the `__all__ == ["__version__"]` assertion (about line 384) becomes an exact comparison with the new `__all__`.
   - It also runs the probe command from the installed wheel against `http://127.0.0.1:<port>`, a loopback port that nothing listens on (as in `tests/test_pact.py`), and asserts the transport-failure exit code.
   - It strips the proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and their lower-case forms), so the request never leaves the machine. Never use a `.invalid` host: resolving it can reach DNS or a proxy.
-- [ ] **Throwaway controls that stub the package:** many controls overwrite `__init__.py` on a throwaway copy with `__version__ = '0.0.0'` plus one bad line. They are in `tests/test_boundaries.py` (about lines 339 and 514–605) and `scripts/check_boundaries.py` (about lines 239, 363, 382 and 394). Once the package has more modules and the CLI imports more names, check that each control still fails for the reason it names, and not for an unrelated reason such as a missing name. Adjust the stub where needed, without weakening the control.
-- [ ] **Package file lists in `scripts/wheel_smoke.py`:** `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES` list the files a wheel and an sdist must contain. Add every new module, so a build that drops one fails. Later slices do the same for their modules.
-- [ ] **Decision 0017:** not edited, because the flip carries out what it decided. The hand-back says the flip that 0017 assigned to the first wire ticket is done.
-- [ ] **Docs:** the "no wire behaviour" sentences in `AGENTS.md` and `README.md` now say what the client does today and that the other routes follow in `.scratch/mvp-client/`.
+- [x] **Throwaway controls that stub the package:** many controls overwrite `__init__.py` on a throwaway copy with `__version__ = '0.0.0'` plus one bad line. They are in `tests/test_boundaries.py` (about lines 339 and 514–605) and `scripts/check_boundaries.py` (about lines 239, 363, 382 and 394). Once the package has more modules and the CLI imports more names, check that each control still fails for the reason it names, and not for an unrelated reason such as a missing name. Adjust the stub where needed, without weakening the control.
+- [x] **Package file lists in `scripts/wheel_smoke.py`:** `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES` list the files a wheel and an sdist must contain. Add every new module, so a build that drops one fails. Later slices do the same for their modules.
+- [x] **Decision 0017:** not edited, because the flip carries out what it decided. The hand-back says the flip that 0017 assigned to the first wire ticket is done.
+- [x] **Docs:** the "no wire behaviour" sentences in `AGENTS.md` and `README.md` now say what the client does today and that the other routes follow in `.scratch/mvp-client/`.
 
 ## Done
 
@@ -267,7 +267,58 @@ Every async test uses the shared `anyio_backend` fixture with no local parametri
 | M1 | Manager | design | Clear `PACHINKO_BASE_URL` in missing-base-URL tests and in the wheel-smoke environment so an ambient shell variable cannot mask the case. | fixed in `440660f` (added `"PACHINKO_BASE_URL"` to `STRIPPED_ENV_VARS` in `scripts/wheel_smoke.py` and `_clean_env` in `tests/test_wheel_smoke.py`, and explicit `monkeypatch.delenv("PACHINKO_BASE_URL", raising=False)` in missing-base-URL and version-without-base-URL tests) |
 | M2 | Manager | design | Placing `decode_refusal` in `_errors.py` while `_codecs.py` imports `_errors.py` would create a circular import; name the acyclic import direction and update module / wheel / sdist file lists. | fixed in `440660f` (strict acyclic DAG `_errors <- _types, _codecs <- _refusals <- _client <- __init__ <- cli <- __main__`; `_errors.py` holds classes only, `decode_refusal` moves to `_refusals.py`, and `_refusals.py` added to `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES`) |
 | M3 | Manager | design | `healthz` should compare raw body bytes strictly with `b"ok"` so charset decoding cannot alter the answer, with a test case proving it. | fixed in `440660f` (`healthz()` compares `response.content == b"ok"`, and `tests/test_client.py` tests UTF-16 and UTF-8-BOM `"ok"` responses raising `ProtocolError(status_code=200)`) |
+| M4 | Manager | implementation | `parse_json_object` caught only `json.JSONDecodeError`; a 5000-digit integer raises `ValueError` and deeply nested JSON raises `RecursionError`, escaping `parse_json_object` and `decode_refusal`. | fixed in `a1408bd` (red tests) and `e7b1eb8` (`parse_json_object` catches `(ValueError, RecursionError)` and fails closed with `ProtocolError`) |
+| M5 | Manager | implementation | `validate_rank(10**5000)` raised `ValueError` while formatting `raw` into the error message. | fixed in `a1408bd` (red tests) and `e7b1eb8` (`validate_rank` omits `raw` from its error message) |
+| M6 | Manager | implementation | `ClientTimeout(read=10**400)` and `PachinkoClient(..., timeout=10**400)` raised `OverflowError` from `math.isfinite`. | fixed in `a1408bd` (red tests) and `e7b1eb8` (`_validate_timeout_phase` catches `OverflowError`, omits huge-int formatting, and raises `InvalidArgumentError`) |
+| M7 | Manager | implementation | `parse_json_object` and `decode_refusal` took `response.text`, which obeys charset headers and silently replaces invalid bytes; invalid UTF-8 must fail closed with `ProtocolError` from raw bytes with `errors="replace"` excerpt. | fixed in `a1408bd` (red tests) and `e7b1eb8` (`parse_json_object` and `decode_refusal` accept raw `bytes`, decode strictly as UTF-8, build bounded excerpts with `errors="replace"`, and `_client.py` passes `response.content`) |
+| M8 | Manager | implementation | A refusal or not-ready message containing a lone surrogate (`\ud800`) would crash CLI UTF-8 output; JSON output must stay one valid UTF-8 line and preserve the mapped exit code. | fixed in `ddea663` (red tests) and `1771f4f` (`cli.py` falls back to `ensure_ascii=True` on `UnicodeEncodeError`, verified for both `healthz` refusal and `readyz` not-ready) |
+| M9 | Manager | implementation | A response hook calling `raise_for_status()` before the body is read raises raw `httpx2.ResponseNotRead` when reading `exc.response.content`. | fixed in `df9d524` (red Pact unread-stream test) and `9cfa9dc` (`_response_body_excerpt` catches `httpx2.ResponseNotRead` and returns `None`, raising `ProtocolError` with `status_code` and `body_excerpt=None`) |
+| M10 | Manager | implementation | `response.text` trusts hostile charset headers (`charset=hex`, `charset=zlib`, `charset=utf-16` without BOM), raising raw `AssertionError` or `UnicodeDecodeError`. | fixed in `e7b1eb8` (all `.text` usage removed in favour of `_response_body_excerpt` and raw `response.content`); hostile `charset=hex`, `charset=zlib`, and `charset=utf-16` (no BOM) tests added on `healthz`, `readyz`, and refusals in `df9d524` |
+| M11 | Manager | implementation | `_validate_and_normalize_base_url` rebuilt from percent-decoded `parsed.path` (corrupting `/a%2Fb`, `/a%2541`, crashing `/x%3Fy` with `InvalidURL`); originally also flagged `//x` diverging between owned and supplied clients. | raw encoded prefix fixed in `df9d524` (red tests) and `9cfa9dc` (strips trailing `b"/"` from `parsed.raw_path` without decoding); `//x` divergence part withdrawn by manager (probe artefact: Python `http.server` collapses leading slashes), `//x` refusal removed and `respx2` preservation test for owned and supplied clients added in `d08a9e5` |
+| M12 | Manager | implementation | `tests/conftest.py` `_logical_key` used `repr(val)` of params, so two parametrized async rows with equal `repr()` shared one key and skipping `trio` on one row passed the session. | fixed in `df9d524` (red equal-`repr()` test in `tests/test_structured_concurrency.py`) and `9cfa9dc` (`_logical_key` keys by pytest's unique `callspec.id` minus the single `anyio_backend` segment) |
+| M13 | Manager | implementation | Unreachable non-`NotReadyError` branch on HTTP `503` in `readyz()` because `(503, "not_ready")` is the only 503 entry in `REFUSAL_MAP`. | fixed in `9cfa9dc` (removed unreachable branch and unused `NotReadyError` import in `_client.py`) |
+| M14 | Manager | implementation | CLI JSON followed `PYTHONIOENCODING` (`latin-1`), crashing `readyz` with `UnicodeEncodeError` on Chinese text and emitting non-UTF-8 bytes on `healthz` stderr. | fixed in `df9d524` (red subprocess `PYTHONIOENCODING=latin-1` Pact test) and `9cfa9dc` (`cli.py` encodes JSON lines to strict UTF-8 `bytes` passed to `typer.echo` for both stdout and stderr) |
+| M15 | Manager | implementation | `test_smoke_strips_hostile_proxy_env_vars_for_probe` still passed when proxy vars and `PACHINKO_BASE_URL` were deleted from `STRIPPED_ENV_VARS` because CLI defaults to `trust_env=False`. | fixed in `9cfa9dc` (repacks wheel with canary fake CLI whose `healthz` exits `0` if any of the 9 stripped vars leaks into `os.environ`, failing smoke immediately) |
+| M16 | Manager | implementation | Deleting all 5 new modules from `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES` left all wheel-smoke tests passing because the missing-module test accepted import errors. | fixed in `9cfa9dc` (added exact equality test comparing both lists against `src/pachinko_client/`, exact `"wheel is missing required package files:"` assertion, and sdist missing-module test asserting `"sdist is missing required files:"`) |
+
+Note: the `typos` gate finding at `0384eac` (a non-ASCII test literal in `tests/test_codecs.py` whose ASCII prefix triggered `typos`) was fixed in `a1408bd` by switching to `"é"` -> `"%C3%A9"` and `"日本"` -> `"%E6%97%A5%E6%9C%AC"` without adding any `_typos.toml` exception.
 
 ### Spec divergence
 
-- **`docs/specs/wire.allium` (amended first in `06e3871`):** `WireCodecs.coerce_lease_id` previously declared `(raw_lease_id: String) -> LeaseId`, diverging from decision 0018 Section 4 (`coerce_lease_id(lease_id: LeaseId | str) -> LeaseId`). Added modelling-only `value LeaseIdInput` (`from_lease_id | from_string`), changed the signature to `coerce_lease_id: (lease_id: LeaseIdInput) -> LeaseId`, and updated `@invariant LeaseIdShapeCheck`. `just spec-gate`: `MANAGER TO RUN`.
+- **`docs/specs/wire.allium` (amended first in `06e3871`):** `WireCodecs.coerce_lease_id` previously declared `(raw_lease_id: String) -> LeaseId`, diverging from decision 0018 Section 4 (`coerce_lease_id(lease_id: LeaseId | str) -> LeaseId`). Added modelling-only `value LeaseIdInput` (`from_lease_id | from_string`), changed the signature to `coerce_lease_id: (lease_id: LeaseIdInput) -> LeaseId`, and updated `@invariant LeaseIdShapeCheck`. `just spec-gate` passed at `e3015c1` (`0 errors, 0 warnings, 0 findings`, run by manager) and local `scripts/spec_gate.py` passed (`8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`).
+
+### Decision 0017 follow-up and changed controls
+
+- **Decision 0017 flip completed:** `tach.toml` `rules.unused_external_dependencies` is now `"error"` (`b0bde06`), carrying out the flip that [decision 0017](../../../docs/decisions/0017-module-boundaries-with-tach.md) assigned to the first wire ticket without editing 0017. All three declared runtime dependencies (`anyio`, `httpx2`, `typer`) are imported under `src/pachinko_client/`, and `tach check-external` plus `scripts/check_boundaries.py`'s new `_control_unused_external` positive control pass.
+- **Changed test control (`tests/conftest.py` `_logical_key`):** Pytest 9.2 assigns globally incrementing `callspec.indices` across the outer product of `anyio_backend` and `@pytest.mark.parametrize`, causing the original index-based key to report false misses on parametrized async tests. Updated `_logical_key` (`9cde7c7`, strengthened in `9cfa9dc` per M12) to key each logical async test row by `(parent_id, item.originalname, param_id)` where `param_id` strips the single `anyio_backend` segment from pytest's unique `callspec.id`. Added regression controls in `tests/test_structured_concurrency.py` (`test_suite_handles_parametrized_async_tests_across_both_backends` and `test_suite_fails_when_equal_repr_parametrized_row_skips_one_backend`) proving parametrized rows (including rows with identical `repr()`) fail the session if one backend is skipped.
+
+### Wire facts
+
+All wire behaviour is pinned to `BiscuitBin/pachinko` branch `quint-spec` commit `2df967e4149c31a71b515d55093835d84905494e` (T51 landed; decision 0018 Section 1):
+
+- **`GET /healthz` (`http-api.md`, "Routes" and "`GET /healthz`"):** Answers HTTP `200` with exact raw body bytes `b"ok"` (`text/plain`). Not bounded by `--request-timeout-ms`. Has no documented refusal; any non-`b"ok"` `200` body fails closed with `ProtocolError`, and any non-`200` reply goes through the uniform 11-row refusal decoder (never `PullTimeoutError`).
+- **`GET /readyz` (`http-api.md`, "Routes" and "`GET /readyz`"):** Answers HTTP `204` with empty body when serving (`ReadinessStatus(ready=True, message=None)`), or HTTP `503` with `{"error": "not_ready", "message": "starting"}` / `"stopping"` when starting or stopping (`ReadinessStatus(ready=False, message=...)` as data, not `NotReadyError`). Not bounded by `--request-timeout-ms`. Non-empty `204` bodies, non-`not_ready` `503` replies, or `not_ready` at any other status fail closed with `ProtocolError`.
+- **Refusal envelope and 11-row table (`http-api.md`, "Errors"):** Every service refusal is UTF-8 JSON `{"error": code, "message": text}` with one exact `(status_code, code)` table: `(400, "bad_request")`, `(403, "lease_not_yours")`, `(404, "record_not_held")`, `(408, "request_timeout")`, `(409, "equal_rank")`, `(409, "lease_not_active")`, `(409, "mark_conflict")`, `(413, "too_many_rows")`, `(413, "payload_too_large")`, `(413, "body_too_large")`, `(503, "not_ready")`. No route answers `500`. Unknown codes, status/code mismatches, invalid UTF-8, malformed/oversized/deeply-nested JSON, and missing/non-string fields fail closed with `ProtocolError`.
+- **Request timeout and shutdown (`http-api.md`, "Request timeout" and "Shutdown"):** Default `--request-timeout-ms` is `30,000` ms (`DEFAULT_TIMEOUT.read = 35.0` s gives a 5 s margin so `408 request_timeout` arrives cleanly); `408` and `503` are never retried automatically.
+- **Shared wire codecs (`http-api.md`, "Identifiers", "Payloads", "Ranks", "Leases"; decision 0018 Section 4):** Strict UTF-8 percent-encoded path segments with `.` -> `%2E` and `..` -> `%2E%2E`; canonical padded RFC 4648 standard base64 payloads; signed 64-bit integer ranks (`[-2^63, 2^63 - 1]`); exact 36-char lower-case hyphenated UUID `LeaseId` (`coerce_lease_id(LeaseId | str)`).
+
+### Verification and fail-then-pass evidence
+
+- **Builder local checks (run in sandbox lacking `just` and `prek`):**
+  - `.venv/bin/ruff check .`, `.venv/bin/ruff format --check .`, `.venv/bin/python scripts/check_py_lint.py`: passed (`43 files already formatted`).
+  - `.venv/bin/mypy`, `.venv/bin/python scripts/check_py_typecheck.py`: passed (`no issues found in 43 source files`).
+  - `.venv/bin/python scripts/check_lockfile.py`, `.venv/bin/python scripts/check_toml.py`: passed.
+  - `.venv/bin/tach check`, `.venv/bin/tach check-external`, `.venv/bin/python scripts/check_boundaries.py`: passed (`All modules validated!`, `All external dependencies validated!`).
+  - `.venv/bin/python scripts/spec_gate.py`: passed (`8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`).
+  - `.venv/bin/python scripts/wheel_smoke.py`: passed (`sdist`, `api`, and `cli` including offline loopback `healthz` probe).
+  - `.venv/bin/coverage run --rcfile=.coveragerc -m pytest tests/test_api.py tests/test_cli.py tests/test_cli_probes.py tests/test_client.py tests/test_codecs.py tests/test_pact.py tests/test_refusals.py tests/test_respx2.py`: `345 passed`, combined line + branch coverage **97.05%** (`fail_under = 95.00`).
+  - `.venv/bin/pytest tests/test_structured_concurrency.py` + `tests/test_boundaries.py` (excluding the 2 `just`-invoking tests) + `tests/test_wheel_smoke.py`: passed.
+- **Red-then-green commit pairs on this branch:**
+  - Unknown refusal code fail-closed: `7e43b5b` (red: `test_decode_refusal_unknown_code_fails_closed` failed with `KeyError`) -> `0384eac` (green: `ProtocolError`).
+  - Shared codecs & types: `630352a` (red) -> `e3c275b` (green).
+  - `PachinkoClient`, probes, and 28-symbol `__all__`: `0de598a` (red) -> `9cde7c7` (green).
+  - M4–M7 edge cases & `typos` fix: `a1408bd` (red) -> `e7b1eb8` (green).
+  - CLI runner, root options, unified `ERROR_EXIT_CODES`, probes, and M8: `ddea663` (red) -> `1771f4f` (green).
+  - Boundaries, `docs/boundaries.md`, wheel smoke, and docs: `95c4014` (red) -> `b0bde06` (green).
+  - M9–M16 fixes: `df9d524` (red) -> `9cfa9dc` (green) and `d08a9e5` (M11 `//x` update).
+- **Full `just check`, `main` merge, `handback` review, code review, and required fail-then-pass quotes (Pact wrong-path `/wrong/healthz`, refusal unknown-code quote, and every moved control weakened then restored):** `MANAGER TO RUN`.
