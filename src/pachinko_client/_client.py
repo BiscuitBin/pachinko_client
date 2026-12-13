@@ -97,28 +97,30 @@ def _validate_and_normalize_base_url(base_url: str) -> str:
 
     try:
         parsed = httpx2.URL(raw)
+        if not parsed.host:
+            msg = "base_url must include a non-empty host."
+            raise InvalidArgumentError(msg)
+        if parsed.port is not None and not (_MIN_PORT <= parsed.port <= _MAX_PORT):
+            msg = f"base_url port must be in {_MIN_PORT}..{_MAX_PORT}."
+            raise InvalidArgumentError(msg)
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            msg = "base_url must not contain userinfo, query string, or fragment."
+            raise InvalidArgumentError(msg)
+
+        normalized_raw_path = parsed.raw_path.rstrip(b"/")
+        normalized = parsed.copy_with(
+            scheme=parsed.scheme.lower(),
+            raw_path=normalized_raw_path,
+            query=None,
+            fragment=None,
+        )
+        normalized_str = str(normalized)
+        httpx2.URL(normalized_str)
     except httpx2.InvalidURL as exc:
         msg = f"Invalid base_url: {exc}"
         raise InvalidArgumentError(msg) from exc
 
-    if not parsed.host:
-        msg = "base_url must include a non-empty host."
-        raise InvalidArgumentError(msg)
-    if parsed.port is not None and not (_MIN_PORT <= parsed.port <= _MAX_PORT):
-        msg = f"base_url port must be in {_MIN_PORT}..{_MAX_PORT}."
-        raise InvalidArgumentError(msg)
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
-        msg = "base_url must not contain userinfo, query string, or fragment."
-        raise InvalidArgumentError(msg)
-
-    normalized_raw_path = parsed.raw_path.rstrip(b"/")
-    normalized = parsed.copy_with(
-        scheme=parsed.scheme.lower(),
-        raw_path=normalized_raw_path,
-        query=None,
-        fragment=None,
-    )
-    return str(normalized)
+    return normalized_str
 
 
 def _coerce_timeout(timeout: ClientTimeout | float) -> ClientTimeout:
@@ -274,7 +276,11 @@ class PachinkoClient:
             raise ProtocolError(msg, status_code=status_code, body_excerpt=excerpt) from exc
         except RuntimeError as exc:
             if http_client.is_closed:
-                msg = "Supplied httpx2.AsyncClient has been closed."
+                msg = (
+                    "PachinkoClient transport has been closed."
+                    if owns_client
+                    else "Supplied httpx2.AsyncClient has been closed."
+                )
                 raise ClientClosedError(msg) from exc
             raise
 

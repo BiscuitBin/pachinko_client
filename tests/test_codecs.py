@@ -12,6 +12,7 @@ import pytest
 import respx2
 
 import pachinko_client._codecs as codecs_mod
+from pachinko_client import PachinkoClient
 from pachinko_client._codecs import (
     MAX_RANK,
     MIN_RANK,
@@ -417,6 +418,13 @@ def test_client_timeout_rejects_invalid_phase_values(bad_phase: object) -> None:
         ClientTimeout(read=cast("float | None", bad_phase))
 
 
+class _RouteProbeClient(PachinkoClient):
+    """Test subclass exposing `_request` to verify `PachinkoClient` URL merging on the wire."""
+
+    async def probe_route(self, method: str, route_path: str) -> httpx2.Response:
+        return await self._request(method, route_path)
+
+
 @pytest.mark.parametrize(
     ("base_url", "segment", "expected_raw_path"),
     [
@@ -432,17 +440,26 @@ async def test_dot_segments_survive_url_normalization_over_respx2(
     segment: str,
     expected_raw_path: bytes,
 ) -> None:
-    """`.` and `..` encoded as `%2E` and `%2E%2E` arrive intact on the wire through respx2."""
-    normalized_base_url = base_url.rstrip("/")
+    """`.` and `..` encoded as `%2E` and `%2E%2E` survive PachinkoClient owned and supplied."""
     encoded = encode_path_segment(segment)
     route_path = f"/consumers/{encoded}/pull"
-    full_url = f"{normalized_base_url}{route_path}"
-    route = respx2_router.post(full_url).respond(HTTPStatus.OK, json={})
+    route = respx2_router.route(method="POST", host="pachinko.invalid").respond(
+        HTTPStatus.OK,
+        json={},
+    )
 
-    async with httpx2.AsyncClient() as http_client:
-        response = await http_client.post(full_url)
+    async with _RouteProbeClient(base_url) as owned_client:
+        owned_response = await owned_client.probe_route("POST", route_path)
+    assert owned_response.status_code == HTTPStatus.OK
 
-    assert response.status_code == HTTPStatus.OK
-    assert route.call_count == 1
-    sent_request: httpx2.Request = route.calls[0].request
-    assert sent_request.url.raw_path == expected_raw_path
+    async with (
+        httpx2.AsyncClient() as supplied,
+        _RouteProbeClient(base_url, http_client=supplied) as supplied_client,
+    ):
+        supplied_response = await supplied_client.probe_route("POST", route_path)
+    assert supplied_response.status_code == HTTPStatus.OK
+
+    assert [call.request.url.raw_path for call in route.calls] == [
+        expected_raw_path,
+        expected_raw_path,
+    ]

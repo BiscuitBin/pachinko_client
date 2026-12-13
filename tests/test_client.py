@@ -87,12 +87,14 @@ def test_base_url_normalization(raw_url: str, expected: str) -> None:
         "http://127.0.0.1:8080?",
         "http://127.0.0.1:8080#frag",
         "http://127.0.0.1:8080#",
+        pytest.param("http://example.com/" + ("é" * 10922), id="encoded-url-10922"),
+        pytest.param("http://example.com/" + ("é" * 10923), id="encoded-url-10923"),
         123,
         None,
     ],
 )
 def test_base_url_rejects_invalid_values(bad_url: object) -> None:
-    """Invalid, non-http(s), credentialed, query, or fragment URLs fail fast."""
+    """Invalid, non-http(s), credentialed, query, fragment, or overlong URLs fail fast."""
     with pytest.raises(InvalidArgumentError):
         PachinkoClient(cast("str", bad_url))
 
@@ -389,8 +391,24 @@ async def test_closed_supplied_http_client_raises_client_closed_error(
 
     respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=_close_during_send)
     async with PachinkoClient(BASE_URL, http_client=mid_supplied) as client:
-        with pytest.raises(ClientClosedError):
+        with pytest.raises(ClientClosedError) as supplied_closed_err:
             await client.healthz()
+    assert "Supplied" in str(supplied_closed_err.value)
+
+    # 4. Owned client closed mid-request must not say "Supplied"
+    respx2_router.clear()
+    owned_client = PachinkoClient(BASE_URL)
+
+    async def _close_owned_during_send(_request: httpx2.Request) -> httpx2.Response:
+        await owned_client.__aexit__(None, None, None)
+        msg = "Cannot send a request, as the client has been closed."
+        raise RuntimeError(msg)
+
+    respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=_close_owned_during_send)
+    async with owned_client:
+        with pytest.raises(ClientClosedError) as owned_closed_err:
+            await owned_client.healthz()
+    assert "Supplied" not in str(owned_closed_err.value)
 
 
 async def test_healthz_accepts_exact_ok_bytes(respx2_router: respx2.MockRouter) -> None:
