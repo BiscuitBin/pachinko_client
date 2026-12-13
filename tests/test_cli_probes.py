@@ -3,8 +3,10 @@
 """CLI tests for shared root options, probe commands, JSON output, and unified exit codes."""
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
+from typing import Protocol
 
 import httpx2
 import pytest
@@ -287,114 +289,18 @@ def test_cli_transport_errors_map_to_exit_10_and_11(
     assert _parse_single_utf8_json_line(timeout_res.stderr)["error"] == "transport_timeout"
 
 
-@dataclass(frozen=True, slots=True)
-class _ExitCodeCase:
-    key: type[PachinkoError] | _DataOutcome | None
-    expected_code: int
-    stream: str
-    expected_error: str | None
-    trigger_kind: str
-    status_code: int | None = None
-    refusal_code: str | None = None
+class _CliResult(Protocol):
+    exit_code: int
+
+    @property
+    def stdout(self) -> str: ...
+    @property
+    def stderr(self) -> str: ...
+    @property
+    def output(self) -> str: ...
 
 
-UNIFIED_EXIT_CODE_CASES: list[_ExitCodeCase] = [
-    _ExitCodeCase(_DataOutcome.OK, 0, "stdout", None, "readyz_204"),
-    _ExitCodeCase(InvalidArgumentError, 2, "stderr", "invalid_argument", "missing_base_url"),
-    _ExitCodeCase(_DataOutcome.NOT_READY, 3, "stdout", None, "readyz_503"),
-    _ExitCodeCase(TransportError, 10, "stderr", "transport_error", "connect_error"),
-    _ExitCodeCase(TransportTimeoutError, 11, "stderr", "transport_timeout", "read_timeout"),
-    _ExitCodeCase(ProtocolError, 12, "stderr", "protocol_error", "bad_healthz", 200),
-    _ExitCodeCase(BadRequestError, 20, "stderr", "bad_request", "refusal", 400, "bad_request"),
-    _ExitCodeCase(EqualRankError, 21, "stderr", "equal_rank", "refusal", 409, "equal_rank"),
-    _ExitCodeCase(
-        LeaseNotActiveError,
-        22,
-        "stderr",
-        "lease_not_active",
-        "refusal",
-        409,
-        "lease_not_active",
-    ),
-    _ExitCodeCase(
-        LeaseNotYoursError,
-        23,
-        "stderr",
-        "lease_not_yours",
-        "refusal",
-        403,
-        "lease_not_yours",
-    ),
-    _ExitCodeCase(
-        RecordNotHeldError,
-        24,
-        "stderr",
-        "record_not_held",
-        "refusal",
-        404,
-        "record_not_held",
-    ),
-    _ExitCodeCase(
-        MarkConflictError,
-        25,
-        "stderr",
-        "mark_conflict",
-        "refusal",
-        409,
-        "mark_conflict",
-    ),
-    _ExitCodeCase(
-        TooManyRowsError,
-        26,
-        "stderr",
-        "too_many_rows",
-        "refusal",
-        413,
-        "too_many_rows",
-    ),
-    _ExitCodeCase(
-        PayloadTooLargeError,
-        27,
-        "stderr",
-        "payload_too_large",
-        "refusal",
-        413,
-        "payload_too_large",
-    ),
-    _ExitCodeCase(
-        BodyTooLargeError,
-        28,
-        "stderr",
-        "body_too_large",
-        "refusal",
-        413,
-        "body_too_large",
-    ),
-    _ExitCodeCase(NotReadyError, 29, "stderr", "not_ready", "refusal", 503, "not_ready"),
-    _ExitCodeCase(
-        RequestTimeoutError,
-        30,
-        "stderr",
-        "request_timeout",
-        "refusal",
-        408,
-        "request_timeout",
-    ),
-    _ExitCodeCase(
-        PullTimeoutError,
-        31,
-        "stderr",
-        "request_timeout",
-        "pull_timeout",
-        408,
-        "request_timeout",
-    ),
-    _ExitCodeCase(None, EXIT_INTERNAL_ERROR, "stderr", "internal_error", "client_closed"),
-    _ExitCodeCase(None, EXIT_INTERNAL_ERROR, "stderr", "internal_error", "runtime_error"),
-]
-
-
-def _invoke_runner_raising(exc: Exception) -> object:
+def _invoke_runner_raising(exc: Exception) -> _CliResult:
     """Invoke a minimal Typer app backed by `_run_client_command` raising `exc`."""
     test_app = typer.Typer(add_completion=False)
     test_app.callback()(main)
@@ -407,6 +313,233 @@ def _invoke_runner_raising(exc: Exception) -> object:
         _run_client_command(ctx, _op)
 
     return _runner().invoke(test_app, ["--base-url", BASE_URL, "probe"])
+
+
+def _trigger_readyz_204(router: respx2.MockRouter) -> _CliResult:
+    router.get(f"{BASE_URL}/readyz").respond(HTTPStatus.NO_CONTENT)
+    return _runner().invoke(app, ["--base-url", BASE_URL, "readyz"])
+
+
+def _trigger_readyz_503(router: respx2.MockRouter) -> _CliResult:
+    router.get(f"{BASE_URL}/readyz").respond(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        json={"error": "not_ready", "message": "starting"},
+    )
+    return _runner().invoke(app, ["--base-url", BASE_URL, "readyz"])
+
+
+def _trigger_missing_base_url(_router: respx2.MockRouter) -> _CliResult:
+    return _runner().invoke(app, ["healthz"])
+
+
+def _trigger_healthz_side_effect(effect: Exception) -> Callable[[respx2.MockRouter], _CliResult]:
+    def _run(router: respx2.MockRouter) -> _CliResult:
+        router.get(f"{BASE_URL}/healthz").mock(side_effect=effect)
+        return _runner().invoke(app, ["--base-url", BASE_URL, "healthz"])
+
+    return _run
+
+
+def _trigger_bad_healthz(router: respx2.MockRouter) -> _CliResult:
+    router.get(f"{BASE_URL}/healthz").respond(HTTPStatus.OK, content=b"nope")
+    return _runner().invoke(app, ["--base-url", BASE_URL, "healthz"])
+
+
+def _trigger_refusal(
+    status_code: int,
+    refusal_code: str,
+) -> Callable[[respx2.MockRouter], _CliResult]:
+    def _run(router: respx2.MockRouter) -> _CliResult:
+        router.get(f"{BASE_URL}/healthz").respond(
+            status_code,
+            json={"error": refusal_code, "message": "wire detail"},
+        )
+        return _runner().invoke(app, ["--base-url", BASE_URL, "healthz"])
+
+    return _run
+
+
+def _trigger_direct_exception(exc: Exception) -> Callable[[respx2.MockRouter], _CliResult]:
+    def _run(_router: respx2.MockRouter) -> _CliResult:
+        return _invoke_runner_raising(exc)
+
+    return _run
+
+
+@dataclass(frozen=True, slots=True)
+class _ExitCodeCase:
+    key: type[PachinkoError] | _DataOutcome | None
+    expected_code: int
+    stream: str
+    expected_error: str | None
+    trigger: Callable[[respx2.MockRouter], _CliResult]
+    status_code: int | None = None
+
+
+UNIFIED_EXIT_CODE_CASES: list[_ExitCodeCase] = [
+    _ExitCodeCase(_DataOutcome.OK, 0, "stdout", None, _trigger_readyz_204),
+    _ExitCodeCase(
+        InvalidArgumentError,
+        2,
+        "stderr",
+        "invalid_argument",
+        _trigger_missing_base_url,
+    ),
+    _ExitCodeCase(_DataOutcome.NOT_READY, 3, "stdout", None, _trigger_readyz_503),
+    _ExitCodeCase(
+        TransportError,
+        10,
+        "stderr",
+        "transport_error",
+        _trigger_healthz_side_effect(httpx2.ConnectError("down")),
+    ),
+    _ExitCodeCase(
+        TransportTimeoutError,
+        11,
+        "stderr",
+        "transport_timeout",
+        _trigger_healthz_side_effect(httpx2.ReadTimeout("slow")),
+    ),
+    _ExitCodeCase(ProtocolError, 12, "stderr", "protocol_error", _trigger_bad_healthz, 200),
+    _ExitCodeCase(
+        BadRequestError,
+        20,
+        "stderr",
+        "bad_request",
+        _trigger_refusal(400, "bad_request"),
+        400,
+    ),
+    _ExitCodeCase(
+        EqualRankError,
+        21,
+        "stderr",
+        "equal_rank",
+        _trigger_refusal(409, "equal_rank"),
+        409,
+    ),
+    _ExitCodeCase(
+        LeaseNotActiveError,
+        22,
+        "stderr",
+        "lease_not_active",
+        _trigger_refusal(409, "lease_not_active"),
+        409,
+    ),
+    _ExitCodeCase(
+        LeaseNotYoursError,
+        23,
+        "stderr",
+        "lease_not_yours",
+        _trigger_refusal(403, "lease_not_yours"),
+        403,
+    ),
+    _ExitCodeCase(
+        RecordNotHeldError,
+        24,
+        "stderr",
+        "record_not_held",
+        _trigger_refusal(404, "record_not_held"),
+        404,
+    ),
+    _ExitCodeCase(
+        MarkConflictError,
+        25,
+        "stderr",
+        "mark_conflict",
+        _trigger_refusal(409, "mark_conflict"),
+        409,
+    ),
+    _ExitCodeCase(
+        TooManyRowsError,
+        26,
+        "stderr",
+        "too_many_rows",
+        _trigger_refusal(413, "too_many_rows"),
+        413,
+    ),
+    _ExitCodeCase(
+        PayloadTooLargeError,
+        27,
+        "stderr",
+        "payload_too_large",
+        _trigger_refusal(413, "payload_too_large"),
+        413,
+    ),
+    _ExitCodeCase(
+        BodyTooLargeError,
+        28,
+        "stderr",
+        "body_too_large",
+        _trigger_refusal(413, "body_too_large"),
+        413,
+    ),
+    _ExitCodeCase(
+        NotReadyError,
+        29,
+        "stderr",
+        "not_ready",
+        _trigger_refusal(503, "not_ready"),
+        503,
+    ),
+    _ExitCodeCase(
+        RequestTimeoutError,
+        30,
+        "stderr",
+        "request_timeout",
+        _trigger_refusal(408, "request_timeout"),
+        408,
+    ),
+    _ExitCodeCase(
+        PullTimeoutError,
+        31,
+        "stderr",
+        "request_timeout",
+        _trigger_direct_exception(
+            PullTimeoutError(
+                status_code=HTTPStatus.REQUEST_TIMEOUT,
+                code="request_timeout",
+                message="busy",
+                consumer_id="worker-7",
+            )
+        ),
+        408,
+    ),
+    _ExitCodeCase(
+        None,
+        EXIT_INTERNAL_ERROR,
+        "stderr",
+        "internal_error",
+        _trigger_direct_exception(ClientClosedError("closed")),
+    ),
+    _ExitCodeCase(
+        None,
+        EXIT_INTERNAL_ERROR,
+        "stderr",
+        "internal_error",
+        _trigger_healthz_side_effect(RuntimeError("unexpected")),
+    ),
+]
+
+
+def _assert_case_output(case: _ExitCodeCase, result: _CliResult) -> None:
+    assert result.exit_code == case.expected_code, (case, result.output)
+    if case.stream == "stdout":
+        assert result.stderr == ""
+        payload = _parse_single_utf8_json_line(result.stdout)
+        expected = (
+            {"ready": True}
+            if case.key is _DataOutcome.OK
+            else {"ready": False, "message": "starting"}
+        )
+        assert payload == expected
+        return
+    assert result.stdout == ""
+    payload = _parse_single_utf8_json_line(result.stderr)
+    assert payload["error"] == case.expected_error
+    if case.status_code is not None:
+        assert payload["status_code"] == case.status_code
+    if case.key is PullTimeoutError:
+        assert payload["consumer_id"] == "worker-7"
 
 
 def test_unified_error_exit_codes_table_and_all_outcomes(
@@ -423,66 +556,5 @@ def test_unified_error_exit_codes_table_and_all_outcomes(
 
     for case in UNIFIED_EXIT_CODE_CASES:
         respx2_router.clear()
-        if case.trigger_kind == "readyz_204":
-            respx2_router.get(f"{BASE_URL}/readyz").respond(HTTPStatus.NO_CONTENT)
-            result = _runner().invoke(app, ["--base-url", BASE_URL, "readyz"])
-        elif case.trigger_kind == "readyz_503":
-            respx2_router.get(f"{BASE_URL}/readyz").respond(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                json={"error": "not_ready", "message": "starting"},
-            )
-            result = _runner().invoke(app, ["--base-url", BASE_URL, "readyz"])
-        elif case.trigger_kind == "missing_base_url":
-            result = _runner().invoke(app, ["healthz"])
-        elif case.trigger_kind == "connect_error":
-            respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=httpx2.ConnectError("down"))
-            result = _runner().invoke(app, ["--base-url", BASE_URL, "healthz"])
-        elif case.trigger_kind == "read_timeout":
-            respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=httpx2.ReadTimeout("slow"))
-            result = _runner().invoke(app, ["--base-url", BASE_URL, "healthz"])
-        elif case.trigger_kind == "bad_healthz":
-            respx2_router.get(f"{BASE_URL}/healthz").respond(HTTPStatus.OK, content=b"nope")
-            result = _runner().invoke(app, ["--base-url", BASE_URL, "healthz"])
-        elif case.trigger_kind == "refusal":
-            assert case.status_code is not None
-            assert case.refusal_code is not None
-            respx2_router.get(f"{BASE_URL}/healthz").respond(
-                case.status_code,
-                json={"error": case.refusal_code, "message": "wire detail"},
-            )
-            result = _runner().invoke(app, ["--base-url", BASE_URL, "healthz"])
-        elif case.trigger_kind == "pull_timeout":
-            raw_result = _invoke_runner_raising(
-                PullTimeoutError(
-                    status_code=HTTPStatus.REQUEST_TIMEOUT,
-                    code="request_timeout",
-                    message="busy",
-                    consumer_id="worker-7",
-                )
-            )
-            assert hasattr(raw_result, "exit_code")
-            result = raw_result
-        elif case.trigger_kind == "client_closed":
-            raw_result = _invoke_runner_raising(ClientClosedError("closed"))
-            assert hasattr(raw_result, "exit_code")
-            result = raw_result
-        else:
-            respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=RuntimeError("unexpected"))
-            result = _runner().invoke(app, ["--base-url", BASE_URL, "healthz"])
-
-        assert result.exit_code == case.expected_code, (case, result.output)
-        if case.stream == "stdout":
-            assert result.stderr == ""
-            payload = _parse_single_utf8_json_line(result.stdout)
-            if case.key is _DataOutcome.OK:
-                assert payload == {"ready": True}
-            else:
-                assert payload == {"ready": False, "message": "starting"}
-        else:
-            assert result.stdout == ""
-            payload = _parse_single_utf8_json_line(result.stderr)
-            assert payload["error"] == case.expected_error
-            if case.status_code is not None:
-                assert payload["status_code"] == case.status_code
-            if case.key is PullTimeoutError:
-                assert payload["consumer_id"] == "worker-7"
+        result = case.trigger(respx2_router)
+        _assert_case_output(case, result)
