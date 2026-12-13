@@ -733,6 +733,85 @@ def test_module_pytest_generate_tests_valid_passes_and_skewed_fails(tmp_path: Pa
     assert "mismatched backend rows" in proc_skewed.stdout + proc_skewed.stderr
 
 
+def test_separate_generations_with_keep_duplicates_are_balanced_independently(
+    tmp_path: Path,
+) -> None:
+    """Duplicate collections of one file balance each pytest_generate_tests generation alone."""
+    dup_source = (
+        "import itertools\n"
+        "import pytest\n\n"
+        "_COUNTER = itertools.count(1)\n\n"
+        "def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:\n"
+        "    if 'value' in metafunc.fixturenames:\n"
+        "        metafunc.parametrize('value', [next(_COUNTER)])\n\n"
+        "async def test_gen_counter(value: int) -> None:\n"
+        "    assert value >= 1\n"
+    )
+
+    valid_dir = tmp_path / "dup_valid"
+    valid_dir.mkdir()
+    _write_proxy_conftest(valid_dir)
+    valid_file = valid_dir / "test_dup.py"
+    valid_file.write_text(dup_source, encoding="utf-8")
+    proc_valid = _run_pytest_on(valid_file, "--keep-duplicates", str(valid_file))
+    assert proc_valid.returncode == 0, f"{proc_valid.stdout}\n{proc_valid.stderr}"
+    assert "4 passed" in proc_valid.stdout
+
+    skewed_dir = tmp_path / "dup_skewed"
+    skewed_dir.mkdir()
+    _write_proxy_conftest(skewed_dir)
+    skewed_conftest = skewed_dir / "conftest.py"
+    skewed_conftest.write_text(
+        skewed_conftest.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    keep = {('asyncio', 1), ('trio', 2)}\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if (\n"
+        + "            it.callspec.params['anyio_backend'],\n"
+        + "            it.callspec.params['value'],\n"
+        + "        ) in keep\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    skewed_file = skewed_dir / "test_dup.py"
+    skewed_file.write_text(dup_source, encoding="utf-8")
+    proc_skewed = _run_pytest_on(skewed_file, "--keep-duplicates", str(skewed_file))
+    assert proc_skewed.returncode != 0, f"{proc_skewed.stdout}\n{proc_skewed.stderr}"
+    assert "unbalanced backend counts" in proc_skewed.stdout + proc_skewed.stderr
+
+
+def test_metafunc_parametrize_anyio_backend_name_skew_fails_mismatched_rows(
+    tmp_path: Path,
+) -> None:
+    """Parametrizing anyio_backend_name indirectly cannot hide a backend row skew."""
+    _write_proxy_conftest(tmp_path)
+    conftest_path = tmp_path / "conftest.py"
+    conftest_path.write_text(
+        conftest_path.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if it.nodeid.endswith('[a-asyncio]') or it.nodeid.endswith('[b-trio]')\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_backend_name_param.py").write_text(
+        "import pytest\n\n"
+        "def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:\n"
+        "    if 'anyio_backend_name' in metafunc.fixturenames:\n"
+        "        metafunc.parametrize('anyio_backend_name', ['a', 'b'], indirect=True)\n\n"
+        "async def test_uses_name(anyio_backend_name: str) -> None:\n"
+        "    assert anyio_backend_name in {'asyncio', 'trio'}\n",
+        encoding="utf-8",
+    )
+    proc = _run_pytest_on(tmp_path)
+    assert proc.returncode != 0, f"{proc.stdout}\n{proc.stderr}"
+    assert "mismatched backend rows" in proc.stdout + proc.stderr
+
+
 @pytest.mark.parametrize(
     "backends",
     [

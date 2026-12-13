@@ -34,7 +34,7 @@ _BACKEND_CLASS_NAMES: dict[str, str] = {
     "TrioBackend": "trio",
 }
 
-AsyncFuncKey = tuple[str, str]
+AsyncFuncKey = tuple[str, str, int]
 ParamRowKey = tuple[tuple[str, int], ...]
 
 
@@ -52,7 +52,9 @@ class _BackendAuditState:
 
 
 _AUDIT_KEY: pytest.StashKey[_BackendAuditState] = pytest.StashKey()
-_GENERATED_ROWS_KEY: pytest.StashKey[dict[int, tuple[object, ParamRowKey]]] = pytest.StashKey()
+_GENERATED_ROWS_KEY: pytest.StashKey[dict[int, tuple[object, int, ParamRowKey]]] = (
+    pytest.StashKey()
+)
 
 
 def _state(session: pytest.Session) -> _BackendAuditState:
@@ -106,7 +108,7 @@ def _check_namespace_for_overrides(obj: object, label: str, errors: list[str]) -
 
 
 def _extract_generation_row(callspec: object) -> ParamRowKey | None:
-    """Return sorted `(argname, index)` pairs from `callspec.indices` excluding anyio fixtures."""
+    """Return sorted `(argname, index)` pairs from `callspec.indices` excluding `anyio_backend`."""
     raw_indices = getattr(callspec, "indices", None)
     if not isinstance(raw_indices, dict):
         return None
@@ -114,7 +116,7 @@ def _extract_generation_row(callspec: object) -> ParamRowKey | None:
     for name, index in raw_indices.items():
         if not isinstance(name, str) or isinstance(index, bool) or not isinstance(index, int):
             return None
-        if name not in PROTECTED_FIXTURE_NAMES:
+        if name != "anyio_backend":
             pairs.append((name, index))
     pairs.sort()
     return tuple(pairs)
@@ -127,15 +129,17 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> Generator[None, object, 
     During `pytest_generate_tests`, `Metafunc.parametrize` populates `callspec.indices` with the
     true row index for every parameter name. Only after `pytest_generate_tests` returns does
     pytest's `_recompute_direct_params_indices` overwrite direct parameter indices with the
-    overall call position. Retaining `(callspec, row)` keeps `callspec` alive so its `id`
-    cannot be reused before `_inspect_item`.
+    overall call position. Each generation is tagged with its own generation id so duplicate
+    collections of a function are balanced on their own. Retaining `(callspec, generation, row)`
+    keeps `callspec` alive so its `id` cannot be reused before `_inspect_item`.
     """
     result = yield
     generated = metafunc.config.stash.setdefault(_GENERATED_ROWS_KEY, {})
+    generation = len(generated)
     for callspec in getattr(metafunc, "_calls", ()):
         row = _extract_generation_row(callspec)
         if row is not None:
-            generated[id(callspec)] = (callspec, row)
+            generated[id(callspec)] = (callspec, generation, row)
     return result
 
 
@@ -166,13 +170,15 @@ def _inspect_item(item: pytest.Item, state: _BackendAuditState) -> None:
             f"{item.nodeid}: async test has no parameter rows recorded at generation"
         )
         return
-    row = recorded[1]
+    _, generation, row = recorded
     item_id = id(item)
     if item_id not in state.items_expected:
         state.retained_items.append(item)
         state.items_expected[item_id] = (item.nodeid, backend)
         parent_id = item.parent.nodeid if item.parent is not None else ""
-        by_backend = state.func_backend_rows.setdefault((parent_id, item.originalname), {})
+        by_backend = state.func_backend_rows.setdefault(
+            (parent_id, item.originalname, generation), {}
+        )
         by_backend.setdefault(backend, Counter())[row] += 1
 
 
@@ -297,7 +303,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
                     f"async test {nodeid} did not execute on expected backend "
                     f"{expected_backend!r} (ran={actual_backend!r})"
                 )
-        for (parent_id, orig_name), by_backend in state.func_backend_rows.items():
+        for (parent_id, orig_name, _generation), by_backend in state.func_backend_rows.items():
             asyncio_rows = by_backend.get("asyncio", Counter())
             trio_rows = by_backend.get("trio", Counter())
             asyncio_count = sum(asyncio_rows.values())
