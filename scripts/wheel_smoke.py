@@ -579,6 +579,7 @@ def _run_cli_checks(venv_dir: Path, repo_root: Path) -> str:
         "--timeout",
         "--trust-env",
         "healthz",
+        "publish",
         "readyz",
     )
     missing_tokens = [tok for tok in required_help_tokens if tok not in help_proc.stdout]
