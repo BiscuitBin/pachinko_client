@@ -17,6 +17,7 @@ from pathlib import Path
 import httpx2
 import pytest
 import respx2
+from typer import rich_utils
 from typer.testing import CliRunner
 
 from pachinko_client import InvalidArgumentError
@@ -122,9 +123,14 @@ def _parse_single_utf8_json_line(stream: str | bytes) -> dict[str, object]:
     return parsed
 
 
-def test_cli_publish_help_matches_spec_metavars(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture(autouse=True)
+def plain_help_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Force plain text help output regardless of terminal or CI color settings."""
+    monkeypatch.setattr(rich_utils, "FORCE_TERMINAL", False)
+
+
+def test_cli_publish_help_matches_spec_metavars() -> None:
     """`publish --help` shows `POCKET_KEY`, `RECORD_KEY`, `--rank INT`, `--payload-file PATH`."""
-    monkeypatch.setattr("typer.rich_utils.FORCE_TERMINAL", False)
     result = _runner().invoke(app, ["publish", "--help"], prog_name="pachinko-client")
 
     assert result.exit_code == EXIT_OK, result.output
