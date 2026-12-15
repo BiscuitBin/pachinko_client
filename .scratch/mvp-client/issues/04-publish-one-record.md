@@ -37,23 +37,23 @@ Upstream T60 is ruled but not landed (`.scratch/mvp-client/README.md`, "Ruled, n
 
 ## Library
 
-- [ ] The publish method exists with the name and result type 0018 gives. It sends the request above and decodes every outcome and refusal.
-- [ ] Keys are percent-encoded with ticket 03's shared path-segment encoder. Tests cover a plain key, and keys with `/`, `%`, a space and non-ASCII text, in each of the pocket key and the record key. A key that 0018's key checks allow is sent, and the test asserts its exact path on the wire: a `/` is sent as `%2F`, which the pinned service decodes. A key that 0018's checks refuse is refused before sending, and the respx2 router records no call.
-- [ ] An empty pocket key, an empty record key and a URL too long for `httpx2` are handled as 0018 says, with a test for each: refused on the client, or sent and mapped from the answer (the router's 404 for an empty record key), or for the long URL, mapped from `httpx2.InvalidURL`.
-- [ ] The request body holds exactly `rank` and `payload`. A test asserts the decoded body equals that two-key object, so that no extra field, which the pin refuses, is ever sent.
-- [ ] A rank at each end of the signed 64-bit range round-trips. A rank outside the range is handled as 0018 says, and is never sent silently truncated.
-- [ ] Payloads round-trip as bytes, including empty and non-UTF-8 bytes.
-- [ ] `equal_rank` reaches the caller as 0018's error model says.
+- [x] The publish method exists with the name and result type 0018 gives. It sends the request above and decodes every outcome and refusal.
+- [x] Keys are percent-encoded with ticket 03's shared path-segment encoder. Tests cover a plain key, and keys with `/`, `%`, a space and non-ASCII text, in each of the pocket key and the record key. A key that 0018's key checks allow is sent, and the test asserts its exact path on the wire: a `/` is sent as `%2F`, which the pinned service decodes. A key that 0018's checks refuse is refused before sending, and the respx2 router records no call.
+- [x] An empty pocket key, an empty record key and a URL too long for `httpx2` are handled as 0018 says, with a test for each: refused on the client, or sent and mapped from the answer (the router's 404 for an empty record key), or for the long URL, mapped from `httpx2.InvalidURL`.
+- [x] The request body holds exactly `rank` and `payload`. A test asserts the decoded body equals that two-key object, so that no extra field, which the pin refuses, is ever sent.
+- [x] A rank at each end of the signed 64-bit range round-trips. A rank outside the range is handled as 0018 says, and is never sent silently truncated.
+- [x] Payloads round-trip as bytes, including empty and non-UTF-8 bytes.
+- [x] `equal_rank` reaches the caller as 0018's error model says.
 
 ## Contract and client tests
 
-- [ ] A Pact interaction for each outcome (`created`, `new_key`, `superseded`, `stale`) and for each refusal that a provider state can provoke from a well-formed request at a reasonable size: `equal_rank` and `payload_too_large`. Each is driven through the real client.
+- [x] A Pact interaction for each outcome (`created`, `new_key`, `superseded`, `stale`) and for each refusal that a provider state can provoke from a well-formed request at a reasonable size: `equal_rank` and `payload_too_large`. Each is driven through the real client.
   - Test these through respx2 instead of Pact, and name each one with its reason in the hand-back:
     - `body_too_large`: provoking it needs a body over the service's 16 MiB default, which would bloat every pact file. Ticket 08 does the same.
     - `bad_request`: the real client never sends a malformed body.
     - 408: it depends on timing that no provider state fixes.
     - 503 `not_ready`: it depends on the service shutting down.
-- [ ] respx2 tests cover client-side behaviour:
+- [x] respx2 tests cover client-side behaviour:
   - each unknown outcome;
   - a refusal at an unexpected status;
   - a 408 that is not retried;
@@ -61,9 +61,9 @@ Upstream T60 is ruled but not landed (`.scratch/mvp-client/README.md`, "Ruled, n
 
 ## CLI
 
-- [ ] The publish command reads its payload from an argument, a file or `-` for stdin, as 0018 says, and is binary-safe: a non-UTF-8 payload from stdin is published byte for byte.
-- [ ] Output and exit codes follow 0018 for each outcome and each refusal class. Tests cover each.
-- [ ] The interface controls are updated in the same change, and each stays an exact list:
+- [x] The publish command reads its payload from an argument, a file or `-` for stdin, as 0018 says, and is binary-safe: a non-UTF-8 payload from stdin is published byte for byte.
+- [x] Output and exit codes follow 0018 for each outcome and each refusal class. Tests cover each.
+- [x] The interface controls are updated in the same change, and each stays an exact list:
   - `__all__`, and the exact `__all__` assertions in `tests/test_api.py` and `scripts/wheel_smoke.py`;
   - for each new name the CLI imports, `tach.toml` `expose`, its stated-exactly block (ticket 03), and the exact-imports assertion in `tests/test_boundaries.py`. A name only library callers use stays out of `expose`.
   - every new module in `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES` in `scripts/wheel_smoke.py`.
@@ -71,12 +71,12 @@ Upstream T60 is ruled but not landed (`.scratch/mvp-client/README.md`, "Ruled, n
 ## Done
 
 - [ ] `just check` passes
-- [ ] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
+- [x] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
 - [ ] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Re-run `just check`, then run the `handback` review, and fix or rebut each finding.
-- [ ] Fail-then-pass evidence in the hand-back:
+- [x] Fail-then-pass evidence in the hand-back:
   - the Pact `created` interaction failing when the client sends an unencoded key or an unpadded payload, then passing;
   - the binary-stdin CLI test failing on a text-mode read, then passing.
-- [ ] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections. The router edges above are listed as risks, with their T60 sections, because `http-api.md` does not state them.
+- [x] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections. The router edges above are listed as risks, with their T60 sections, because `http-api.md` does not state them.
 
 ## Test plan
 
@@ -191,3 +191,89 @@ HTTP test doubles are Pact and `respx2` only (no monkeypatched `httpx2.AsyncClie
    - Implement `_read_payload_bytes` and `publish_command` in `src/pachinko_client/cli.py` and update implemented-routes sentences in `README.md` and `AGENTS.md` (line 3); run `pytest tests/test_cli_publish.py tests/test_cli.py`, `mypy`, and `ruff`; capture binary-stdin fail-then-pass evidence; commit and push.
 4. **Full suite verification and hand-back draft (commit & push):**
    - Run full `pytest`, `mypy`, `ruff`, `tach`, `spec-gate`, and `wheel_smoke.py`; tick completed ticket checkboxes; append `## Hand-back` with the DA1–DA3 / DN1–DN6 review table, fail-then-pass evidence, wire facts with `http-api.md` sections at `2df967e4149c31a71b515d55093835d84905494e`, router-edge risks with T60 sections, the four `respx2`-only refusals with reasons, checkboxes read through 0018, the line 23 correction, and spec divergence for (a) and (b); commit and push.
+
+## Hand-back
+
+### Review table
+
+| ID | Reviewer | Moment | Finding | Disposition and commit |
+| --- | --- | --- | --- | --- |
+| DA1 | Astra | `design` | Reading a closed stdin buffer raises `ValueError` (not `OSError`) outside `_run_client_command`, escaping with a traceback instead of emitting `invalid_argument` JSON and exit `2`. | Fixed (`9d0a7b5`, `1e19445`, `e02dd77`): `_read_payload_bytes` catches `(OSError, ValueError)` and `publish_command` catches `InvalidArgumentError` to emit stderr JSON and exit `2`; covered by closed-buffer `ValueError` unit test and closed/write-only stdin subprocess tests. |
+| DA2 | Astra | `design` | Missing strict-wire tests (`200` invalid UTF-8 under `latin-1`, `NaN`/`Infinity`/`-Infinity`, `204`, `307` no-redirect) on both owned and supplied `follow_redirects=True` clients, plus the five remaining refusal rows (`403`, `404`, `409` x2, `413 too_many_rows`) on library and CLI. | Fixed (`9d0a7b5`, `1131c7a`, `1e19445`): added all strict-wire cases for owned and supplied `follow_redirects=True` clients and all 11 refusal rows to `tests/test_publish.py` (asserting `.status_code`, `.code`, verbatim `.message`) and `tests/test_cli_publish.py` (exits `20`–`30`). |
+| DA3 | Astra | `design` | Missing CLI tests for Typer syntax errors (missing `--rank`, unknown `--payload`, third positional arg), empty payloads from file/default stdin/explicit `-`, empty and non-UTF-8 keys in both positions, and max rank `2**63 - 1`. | Fixed (`9d0a7b5`, `1e19445`): added all cases to `tests/test_cli_publish.py`. |
+| DN1 | Neon | `design` | Closed/write-only stdin `ValueError`/`OSError` outside `_run_client_command`; also flagged a `sys.stdin` object lacking `.buffer`. | Partially fixed (`9d0a7b5`, `1e19445`, `e02dd77`): closed/write-only stdin and closed-buffer `ValueError` fixed and tested as in DA1. Rebutted `sys.stdin` lacking `.buffer`: in the console script `sys.stdin` is either a `TextIOWrapper` with `.buffer` or `None` across every fd 0 state (open, closed, write-only, `/dev/null`), so no handling is added for it. |
+| DN2 | Neon | `design` | Missing-base-URL ordering test is vacuous under `CliRunner`, whose stdin is empty and never blocks; prove in a subprocess with stdin closed across omitted `--base-url`, `--base-url ""`, and `PACHINKO_BASE_URL=""` with default and explicit `"-"`. | Fixed (`9d0a7b5`, `1e19445`, `e02dd77`): added 6-case closed-stdin subprocess test asserting the missing-base-URL message (not the stdin message) in `tests/test_cli_publish.py`. |
+| DN3 | Neon | `design` | Same as DA2: strict-wire cases on owned and supplied `follow_redirects=True` clients, and all five remaining refusal rows on library and CLI with exact JSON and exit codes `22`–`26`. | Fixed (`9d0a7b5`, `1131c7a`, `1e19445`). |
+| DN4 | Neon | `design` | Type `payload_file` as `str` (not `Path`) and preserve the exact path as given in error messages; test `"./missing//file.bin"` and `""` alongside missing file and directory. | Fixed (`9d0a7b5`, `1e19445`, `e02dd77`): `payload_file: str` preserves input verbatim, tested with missing file, `"./missing//file.bin"`, `""`, and directory. |
+| DN5 | Neon | `design` | Same as DA3: Typer usage errors, empty payloads across all three sources, empty and non-UTF-8 keys in both positions, and rank `2**63 - 1`. | Fixed (`9d0a7b5`, `1e19445`). |
+| DN6 | Neon | `design` | Prove unlanded T60 key rules are not enforced: NUL (`%00`), CR (`%0D`), LF (`%0A`), and a 1,025-byte key sent in both `pocket_key` and `record_key` positions. | Fixed (`9d0a7b5`, `1131c7a`): added both-position NUL/CR/LF and 1,025-byte key tests in `tests/test_publish.py`. |
+| M1 | Manager | `implementation` | `invalid-utf8-latin1` placed `\xff` inside `"outcome"`, so a decoder trusting `charset=latin-1` (`response.text.encode()`) still failed as an unknown outcome. | Fixed (`af09be2`): changed content to `b'{"outcome": "created", "extra": "\xe9"}'` under `charset=latin-1` so a charset-trusting decoder wrongly succeeds while strict UTF-8 raw-byte decoding raises `ProtocolError`. |
+| M2 | Manager | `implementation` | `PachinkoClient.publish` docstring omitted retry safety, no-automatic-retry, `STALE`/`EqualRankError` ambiguity on retry, and `409 equal_rank -> EqualRankError` whatever the payload. | Fixed (`af09be2`): documented all four points on `PachinkoClient.publish` per decision 0018 Section 4 and upstream `http-api.md` ("Request timeout"). |
+| M3 | Manager | `implementation` | `publish --help` showed `{pocket_key} {record_key}` and `<int>`/`<str>` instead of the spec/0018 metavars `POCKET_KEY`, `RECORD_KEY`, `INT`, `PATH`. | Fixed (`af09be2`): set explicit `metavar` values on `publish_command` and added `test_cli_publish_help_matches_spec_metavars` in `tests/test_cli_publish.py`. |
+| — | Astra & Neon | `handback` | `MANAGER TO RUN` | Pending `handback` review. |
+
+### Fail-then-pass evidence
+
+Run by the manager in a scratch clone with its own environment (quoted verbatim per commit):
+
+1. **Pact `created` — unencoded key (at `6c40538`, manager run):**
+   With `publish`'s `encode_path_segment` calls replaced by `str`, `pytest tests/test_publish_pact.py -k created`:
+   `2 failed, 2 errors`, `"Request not found: PUT /pockets/orders/2026/records/item/1"` and `"Missing request: PUT /pockets/orders%2F2026/records/item%2F1"`.
+   Restored: `2 passed`.
+2. **Pact `created` — unpadded base64 payload (at `6c40538`, manager run):**
+   With the payload sent as `encode_payload(payload).rstrip("=")`, `pytest tests/test_publish_pact.py -k created`:
+   `2 failed, 2 errors`, `"Body mismatch: Expected 'aGVsbG8' (String) to be equal to 'aGVsbG8=' (String)"`.
+   Restored: `2 passed`.
+3. **Binary-stdin CLI test — text-mode read (at `e02dd77`, manager run):**
+   With `stdin.buffer.read()` replaced by `stdin.read().encode("utf-8")`, `pytest tests/test_cli_publish.py -k binary`:
+   `3 failed, 1 passed, 2 errors`, `"'utf-8' codec can't decode byte 0xff in position 0: invalid start byte"`.
+   Restored: `4 passed`.
+4. **Base-URL-before-read ordering (at `e02dd77`, manager run):**
+   With the payload read before `_require_cli_options`:
+   `6 failed, 44 passed` in `tests/test_cli_publish.py`.
+5. **Red-first commit history (at `1131c7a` and `1e19445`, manager and builder runs):**
+   At `1131c7a`, `tests/test_publish.py` fails at collection (`ImportError: cannot import name 'PublishOutcome' from 'pachinko_client'`) and `test_public_api_exports_expected_surface` fails (`PublishOutcome` absent from `__all__`). At `1e19445`, `tests/test_cli_publish.py` fails at collection (`ImportError: cannot import name '_read_payload_bytes' from 'pachinko_client.cli'`).
+6. **Full gate (`just check`):**
+   Manager confirmed `just check` passed at `6c40538` (895 tests) and `e02dd77` (945 tests). Builder verified `mypy`, `ruff check`, `ruff format --check`, `tach check`, `tach check-external`, `scripts/spec_gate.py`, `scripts/wheel_smoke.py`, `scripts/secret_scan.py`, `scripts/check_lockfile.py`, `scripts/check_toml.py`, and 284 targeted tests (plus 98.80% combined coverage across `src/pachinko_client/`, 100% on added lines/branches) at `af09be2`. Final `just check` on the hand-back commit: `MANAGER TO RUN`.
+
+### Wire facts relied on
+
+Authoritative pin: `BiscuitBin/pachinko`, branch `quint-spec`, commit `2df967e4149c31a71b515d55093835d84905494e` (decision 0018 Section 1; T51 landed, overriding `.scratch/mvp-client/README.md`'s `6778e9b`). Single publish (`PUT /pockets/{pocket_key}/records/{record_key}`) did not change between `6778e9b` and `2df967e4149c31a71b515d55093835d84905494e`, and T60 remains unlanded at the pin.
+
+| Wire fact | Upstream `docs/reference/http-api.md` section at `2df967e4149c31a71b515d55093835d84905494e` |
+| --- | --- |
+| Method and path `PUT /pockets/{pocket_key}/records/{record_key}` with keys percent-encoded in path segments | "Routes" |
+| Exact JSON request body `{"rank": <int>, "payload": "<base64>"}`, signed 64-bit integer `rank`, canonical padded standard base64 `payload` | "Routes" |
+| Unknown request JSON fields refused with `400 bad_request` naming the field and nothing applied (T54) | "Routes" and "Errors" |
+| Success `200 {"outcome": "created" \| "new_key" \| "superseded" \| "stale"}` | "Routes" |
+| Refusal body `{"error": "<code>", "message": "<text>"}` and fixed 11-row status map (`409 equal_rank` regardless of payload, `400 bad_request`, `413 payload_too_large` [single `PUT` counts as row 1], `413 body_too_large`, `408 request_timeout`, `503 not_ready`, plus the five lease/batch codes handled uniformly by the shared decoder) | "Errors" |
+| Retrying single publish after `408 request_timeout` (or a disconnect during shutdown) is safe; a timed-out publish may still have applied, and a retry answering `stale` or `409 equal_rank` shows that rank or higher is stored rather than proving the first attempt landed | "Request timeout" and "Shutdown" |
+
+### Router-edge risks (not stated in `http-api.md`)
+
+Because only `http-api.md` owns the wire, the following facts from upstream `tickets/T60-record-names-and-put-route.md` (read at upstream `504de39`) are tracked as risks:
+
+- **Encoded `/` in path segments (`T60`, "What exists today"):** `/` travels as `%2F` and the pinned service decodes each segment after routing. If a proxy or future router normalizes or rejects `%2F`, single-publish keys containing `/` will fail until T60's route change lands.
+- **Empty keys (`T60`, "What exists today"):** On the pinned router, an empty `record_key` produces an empty HTTP `404` with no JSON body while an empty `pocket_key` is accepted. Per decision 0018 Section 4, this client refuses both empty `pocket_key` and empty `record_key` before sending (`InvalidArgumentError`), and maps any empty `404` from the wire to `ProtocolError`.
+- **Encoded request target length (`T60`, "Context"):** The pinned router rejects encoded HTTP/1.1 request targets over 65,534 bytes with `414 URI Too Long` (empty body). The client does not hard-code 65,534; any `414` received fails closed with `ProtocolError(status_code=414)`.
+- **Unlanded T60 (`T60`, "The ruling this ticket lands"):** Moving single publish to `PUT /records/{*name}`, enforcing T60 key rules (no `/` in `record_key`, 1,024-byte full-name limit, no NUL/CR/LF or `.`/`..` segments), and handling `InvalidRecordName` are intentionally deferred to a future re-pin ticket; tests verify those unlanded rules are not enforced at `2df967e4149c31a71b515d55093835d84905494e`.
+
+### Refusals tested through `respx2` instead of Pact
+
+1. **`413 body_too_large` (`BodyTooLargeError`):** Provoking it against the service requires a request body larger than the 16 MiB default, which would bloat every generated pact file (ticket 08 does the same).
+2. **`400 bad_request` (`BadRequestError`):** The real client validates inputs and serializes exact two-key JSON, so it never sends a malformed body.
+3. **`408 request_timeout` (`RequestTimeoutError`):** Depends on owner-queue timing that no provider state fixes deterministically.
+4. **`503 not_ready` (`NotReadyError`):** Depends on the service starting up or shutting down (already covered in Pact on `GET /readyz`, not on single `PUT`).
+
+### Checkboxes read through decision 0018 and ticket line 23 correction
+
+- **CLI checkbox 1 (ticket lines 6 and 64):** Ticked under decision 0018 Section 9 — one binary-safe option `--payload-file PATH` (default `"-"` for binary stdin), with no positional payload argument and no inline-text flag.
+- **CLI checkbox 3 (ticket lines 68–69):** Ticked under decision 0018 Section 7 — `PublishOutcome` (`StrEnum` in existing `src/pachinko_client/_types.py`) is added only to `pachinko_client.__all__` (and its exact assertions in `tests/test_api.py` and `scripts/wheel_smoke.py`). `cli.py` adds no new `pachinko_client` import, so `tach.toml` `expose`, `docs/boundaries.md`, and `tests/test_boundaries.py` are unchanged; no new module is added, so `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES` in `scripts/wheel_smoke.py` are unchanged.
+- **Ticket line 23 correction (`httpx2.InvalidURL` boundary):** Line 23 states `httpx2` raises `InvalidURL` "for a full URL over 65,536 characters". Measured on `httpx2 2.18.1` (matching decision 0018 Section 4), `httpx2` limits each URL string it parses to 65,536 characters — the relative `route_path` on an owned `httpx2.AsyncClient(base_url=...)`, and the absolute URL `f"{self._base_url}{route_path}"` on a caller-supplied `http_client`. Because `respx2` itself re-parses the absolute URL, an owned-client request under `respx2` whose `route_path <= 65,536` while the absolute URL `> 65,536` also raises `httpx2.InvalidURL` even though the real wire carries it. `tests/test_publish.py` therefore tests owned-client overflow at a 65,537-character route path and tests the exact 65,536 (sent) / 65,537 (refused) absolute-URL boundary on a caller-supplied client.
+
+### Spec divergence
+
+Two single-publish CLI guarantees were amended first in [`docs/specs/publish.allium`](../../../docs/specs/publish.allium) (`@guarantee PublishCliCommand`, commits `da61367` and `9d0a7b5`) before implementation. Decision 0018 is silent on both, and read literally would route a closed stdin (`sys.stdin is None` or closed-buffer `ValueError`) to the exit `1` `internal_error` fallback. Both were evaluated in the `design` review by Astra and Neon, who found neither contradicts decision 0018:
+
+- **(a) Base URL checked before payload read:** `publish` runs `_require_cli_options(ctx)` before reading `--payload-file` / stdin so a missing or empty `--base-url` / `PACHINKO_BASE_URL` exits `2` with `invalid_argument` JSON on stderr without waiting on stdin.
+- **(b) Closed or unreadable stdin treated as unreadable `PATH`:** When `--payload-file` is `"-"` (default or explicit) and stdin is closed (`sys.stdin is None`) or unreadable (`OSError` or closed-buffer `ValueError`), `publish` writes `{"error": "invalid_argument", "message": "<detail>"}` naming `"-"` and the reason to stderr (empty stdout), sends zero requests, and exits `2`.
