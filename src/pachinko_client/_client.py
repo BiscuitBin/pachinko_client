@@ -1,10 +1,11 @@
 # Copyright 2026 Steven Cutting
 # SPDX-License-Identifier: Apache-2.0
-"""Async HTTP client lifecycle, transport error mapping, and probe methods."""
+"""Async HTTP client lifecycle, transport error mapping, and route methods."""
 
+import json
 import socket
 from collections.abc import Mapping
-from enum import Enum
+from enum import Enum, StrEnum
 from http import HTTPStatus
 from types import TracebackType
 from typing import Protocol, Self
@@ -13,6 +14,12 @@ import anyio
 import anyio.lowlevel
 import httpx2
 
+from pachinko_client._codecs import (
+    JsonObjectReader,
+    encode_path_segment,
+    parse_json_object,
+    validate_identifier,
+)
 from pachinko_client._errors import (
     ClientClosedError,
     InvalidArgumentError,
@@ -26,8 +33,15 @@ from pachinko_client._errors import (
 from pachinko_client._refusals import decode_refusal
 from pachinko_client._types import (
     DEFAULT_TIMEOUT,
+    Batch,
     ClientTimeout,
     HealthStatus,
+    HeldRecord,
+    Lease,
+    Mark,
+    NoPocket,
+    PulledRecord,
+    PullResult,
     ReadinessStatus,
 )
 
@@ -41,6 +55,82 @@ class _ClientState(Enum):
     NEW = "new"
     OPEN = "open"
     CLOSED = "closed"
+
+
+class _PullOutcome(StrEnum):
+    BATCH = "batch"
+    NO_POCKET = "no_pocket"
+
+
+def _validate_pull_limit(limit: int) -> int:
+    """Validate that `limit` is a JSON-serializable non-negative integer (rejecting `bool`)."""
+    raw: object = limit
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        msg = "limit must be a non-negative int, not bool or another type."
+        raise InvalidArgumentError(msg)
+    if raw < 0:
+        msg = "limit must be >= 0."
+        raise InvalidArgumentError(msg)
+    try:
+        json.dumps({"limit": raw})
+    except ValueError as exc:
+        msg = f"limit cannot be serialized to JSON: {exc}"
+        raise InvalidArgumentError(msg) from exc
+    return raw
+
+
+def _decode_pulled_record(reader: JsonObjectReader) -> PulledRecord:
+    """Decode one pulled record from a pull batch response."""
+    return PulledRecord(
+        record_key=reader.require_str("record_key"),
+        rank=reader.require_rank("rank"),
+        payload=reader.require_payload("payload"),
+    )
+
+
+def _decode_pull_response(response: httpx2.Response) -> PullResult:
+    """Decode an HTTP 200 pull response into `Batch` or `NoPocket`, or fail closed."""
+    reader = parse_json_object(response.content, status_code=response.status_code)
+    outcome = reader.require_enum("outcome", _PullOutcome)
+    if outcome is _PullOutcome.NO_POCKET:
+        return NoPocket()
+    lease_id = reader.require_lease_id("lease_id")
+    pocket_key = reader.require_str("pocket_key")
+    expires_at = reader.require_non_negative_int("expires_at")
+    record_readers = reader.require_object_list("records")
+    records = tuple(_decode_pulled_record(item) for item in record_readers)
+    return Batch(
+        lease_id=lease_id,
+        pocket_key=pocket_key,
+        expires_at=expires_at,
+        records=records,
+    )
+
+
+def _decode_held_record(reader: JsonObjectReader) -> HeldRecord:
+    """Decode one held record from a lease-read response."""
+    return HeldRecord(
+        record_key=reader.require_str("record_key"),
+        rank=reader.require_rank("rank"),
+        payload=reader.require_payload("payload"),
+        mark=reader.require_enum("mark", Mark),
+    )
+
+
+def _decode_lease_response(response: httpx2.Response) -> Lease:
+    """Decode an HTTP 200 lease-read response into `Lease`, or fail closed."""
+    reader = parse_json_object(response.content, status_code=response.status_code)
+    lease_id = reader.require_lease_id("lease_id")
+    pocket_key = reader.require_str("pocket_key")
+    expires_at = reader.require_non_negative_int("expires_at")
+    record_readers = reader.require_object_list("records")
+    records = tuple(_decode_held_record(item) for item in record_readers)
+    return Lease(
+        lease_id=lease_id,
+        pocket_key=pocket_key,
+        expires_at=expires_at,
+        records=records,
+    )
 
 
 class _AsyncCloseable(Protocol):
@@ -399,6 +489,75 @@ class PachinkoClient:
         if response.status_code == HTTPStatus.SERVICE_UNAVAILABLE:
             refusal = decode_refusal(response.status_code, response.content)
             return ReadinessStatus(ready=False, message=refusal.message)
+        raise self._decode_refusal(response)
+
+    async def pull(self, consumer_id: str, limit: int) -> PullResult:
+        """Call `POST /consumers/{consumer_id}/pull` and return `Batch` or `NoPocket`.
+
+        Recover-first rule: `pull` is never retried automatically and is not safe to retry
+        blindly. `PullTimeoutError` (`408`), any `TransportError` or `TransportTimeoutError`,
+        `ProtocolError` (such as a proxy `502`/`504` after the service applied the pull or a
+        malformed `200` batch body), and `ClientClosedError` (when the HTTP client is closed
+        while `pull` is in flight) may each hide an already-granted lease and held records
+        that will not be handed out again under that lease.
+
+        Call `get_lease(consumer_id)` with a working client before pulling again. `get_lease`
+        returns `lease_id` and the held records but does not extend the lease, so renew or
+        settle the lease before it lapses. Calling `pull` with `limit=0` is the secondary
+        recovery path: under an active lease it extends the lease and returns `lease_id` with
+        no held records, but before upstream T46 lands it claims a queued pocket if no lease
+        is held (once T46 lands, `limit < 1` with no lease will answer `nothing_claimed`
+        without claiming a pocket).
+
+        Two callers sending the same `consumer_id` share one lease. `Batch.expires_at` is
+        milliseconds since the Unix epoch on the service's anchored monotonic clock and is
+        not comparable with local wall time.
+        """
+        self._active_http_client()
+        validated_consumer_id = validate_identifier(
+            consumer_id,
+            field="consumer_id",
+            allow_empty=False,
+        )
+        encoded_consumer_id = encode_path_segment(validated_consumer_id)
+        validated_limit = _validate_pull_limit(limit)
+
+        response = await self._request(
+            "POST",
+            f"/consumers/{encoded_consumer_id}/pull",
+            json_body={"limit": validated_limit},
+        )
+        if response.status_code == HTTPStatus.OK:
+            return _decode_pull_response(response)
+        raise self._decode_refusal(response, pull_consumer_id=validated_consumer_id)
+
+    async def get_lease(self, consumer_id: str) -> Lease | None:
+        """Call `GET /consumers/{consumer_id}/lease` and return `Lease` or `None` on 204.
+
+        Reading a lease is read-only and does not extend the lease or mutate service state.
+        `Lease.expires_at` is milliseconds since the Unix epoch on the service's anchored
+        monotonic clock and is not comparable with local wall time.
+        """
+        self._active_http_client()
+        validated_consumer_id = validate_identifier(
+            consumer_id,
+            field="consumer_id",
+            allow_empty=False,
+        )
+        encoded_consumer_id = encode_path_segment(validated_consumer_id)
+
+        response = await self._request("GET", f"/consumers/{encoded_consumer_id}/lease")
+        if response.status_code == HTTPStatus.NO_CONTENT:
+            if response.content:
+                msg = "Expected empty body on HTTP 204 from GET /consumers/{consumer_id}/lease."
+                raise ProtocolError(
+                    msg,
+                    status_code=response.status_code,
+                    body_excerpt=_response_body_excerpt(response),
+                )
+            return None
+        if response.status_code == HTTPStatus.OK:
+            return _decode_lease_response(response)
         raise self._decode_refusal(response)
 
 
