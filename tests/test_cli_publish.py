@@ -3,7 +3,6 @@
 """CLI tests for `pachinko-client publish` (CliRunner, respx2, Pact, and subprocesses)."""
 
 import base64
-import contextlib
 import io
 import json
 import os
@@ -11,7 +10,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import time
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
@@ -23,7 +21,8 @@ from typer import rich_utils
 from typer.testing import CliRunner
 
 from pachinko_client import InvalidArgumentError
-from pachinko_client.cli import _read_payload_bytes, app
+from pachinko_client import cli as cli_module
+from pachinko_client.cli import _read_payload_bytes, _wait_until_readable, app
 from pact_harness import managed_pact_harness
 
 BASE_URL = "http://pachinko.invalid"
@@ -36,10 +35,6 @@ EXIT_TRANSPORT_TIMEOUT = 11
 EXIT_PROTOCOL_ERROR = 12
 BINARY_PAYLOAD = b"\xff\x00\xfe\r\nabc"
 BINARY_PAYLOAD_B64 = base64.b64encode(BINARY_PAYLOAD).decode("ascii")
-NONBLOCKING_PAYLOAD = b"part1part2"
-NONBLOCKING_PAYLOAD_B64 = base64.b64encode(NONBLOCKING_PAYLOAD).decode("ascii")
-PIPE_POLL_INTERVAL_S = 0.01
-PIPE_DEADLINE_S = 30.0
 MISSING_BASE_URL_MSG = "Missing required --base-url option or PACHINKO_BASE_URL."
 
 
@@ -372,79 +367,75 @@ def test_cli_publish_subprocess_binary_stdin_round_trips_byte_for_byte_against_p
     assert proc.stderr == b""
 
 
-def test_cli_publish_subprocess_nonblocking_pipe_reads_full_payload_against_pact(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "first_chunk",
+    [b"part1", b""],
+    ids=["partial-then-gap", "empty-then-gap"],
+)
+def test_read_payload_bytes_nonblocking_pipe_waits_without_changing_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    first_chunk: bytes,
 ) -> None:
-    """Non-blocking stdin pipe is switched to blocking so split writes are not truncated."""
+    """Non-blocking stdin pipe is read across gaps via readiness wait without mutating flags."""
     if sys.platform == "win32":
-        pytest.skip("os.set_blocking pipe test requires POSIX")
-    script = _console_script()
+        pytest.skip("POSIX non-blocking pipe test requires os.set_blocking")
     read_fd, write_fd = os.pipe()
-    read_closed = False
     write_closed = False
-    proc: subprocess.Popen[bytes] | None = None
+    read_fd_owned = True
+    raw_stream: io.BufferedReader | None = None
+    wrapper: io.TextIOWrapper | None = None
     try:
         os.set_blocking(read_fd, False)
-        with managed_pact_harness(tmp_path, should_publish=lambda: False) as harness:
-            (
-                harness.pact.upon_receiving(
-                    "a CLI subprocess non-blocking pipe single publish request"
-                )
-                .given("no pocket exists for orders/pipe")
-                .with_request("PUT", "/pockets/orders%2Fpipe/records/pipe-1")
-                .with_body(
-                    {"rank": 1, "payload": NONBLOCKING_PAYLOAD_B64},
-                    content_type="application/json",
-                )
-                .will_respond_with(HTTPStatus.OK)
-                .with_body({"outcome": "created"}, content_type="application/json")
-            )
-            base_url = harness.start()
+        if first_chunk:
+            os.write(write_fd, first_chunk)
 
-            os.write(write_fd, b"part1")
-            proc = subprocess.Popen(
-                [
-                    script,
-                    "--base-url",
-                    str(base_url),
-                    "publish",
-                    "orders/pipe",
-                    "pipe-1",
-                    "--rank",
-                    "1",
-                ],
-                stdin=read_fd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=_subprocess_env(),
-            )
+        waited_fds: list[int] = []
 
-            deadline = time.monotonic() + PIPE_DEADLINE_S
-            while time.monotonic() < deadline:
-                if proc.poll() is not None or os.get_blocking(read_fd):
-                    break
-                time.sleep(PIPE_POLL_INTERVAL_S)
-
-            with contextlib.suppress(BrokenPipeError):
-                os.write(write_fd, b"part2")
+        def _fake_wait(fd: int) -> None:
+            nonlocal write_closed
+            waited_fds.append(fd)
+            os.write(write_fd, b"part2")
             os.close(write_fd)
             write_closed = True
 
-            stdout, stderr = proc.communicate(timeout=PIPE_DEADLINE_S)
-            os.close(read_fd)
-            read_closed = True
+        def _forbid_set_blocking(*_args: object) -> None:
+            pytest.fail("changed the shared blocking flag")
+
+        monkeypatch.setattr(cli_module, "_wait_until_readable", _fake_wait)
+        monkeypatch.setattr(os, "set_blocking", _forbid_set_blocking)
+
+        raw_stream = os.fdopen(read_fd, "rb")
+        read_fd_owned = False
+        wrapper = io.TextIOWrapper(raw_stream)
+        monkeypatch.setattr(sys, "stdin", wrapper)
+
+        payload = _read_payload_bytes("-")
+
+        assert payload == first_chunk + b"part2"
+        assert waited_fds == [read_fd]
+        assert os.get_blocking(read_fd) is False
     finally:
         if not write_closed:
             os.close(write_fd)
-        if not read_closed:
+        if wrapper is not None:
+            wrapper.close()
+        elif raw_stream is not None:
+            raw_stream.close()
+        elif read_fd_owned:
             os.close(read_fd)
-        if proc is not None and proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=PIPE_DEADLINE_S)
 
-    assert proc.returncode == EXIT_OK, stderr.decode("utf-8", errors="replace")
-    assert _parse_single_utf8_json_line(stdout) == {"outcome": "created"}
-    assert stderr == b""
+
+def test_wait_until_readable_returns_when_pipe_has_data() -> None:
+    """`_wait_until_readable` returns immediately when bytes are buffered on a pipe."""
+    if sys.platform == "win32":
+        pytest.skip("POSIX pipe readiness test")
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, b"x")
+        _wait_until_readable(read_fd)
+    finally:
+        os.close(write_fd)
+        os.close(read_fd)
 
 
 @pytest.mark.parametrize(
