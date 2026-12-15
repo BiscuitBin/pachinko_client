@@ -200,12 +200,15 @@ surface LeaseLibrarySurface {
 
     @guarantee PullRecoverFirstRule
         -- `pull` is not safe to retry blindly: `PullTimeoutError` (`408`), any
-        -- `TransportError` or `TransportTimeoutError`, and `ProtocolError`
-        -- (such as a proxy `502`/`504` after the service applied the pull, or a
-        -- malformed `200` batch body) may hide an already-granted lease and
-        -- held records that are not handed out again under that lease. Callers
-        -- must call `get_lease(consumer_id)` first before pulling again. Two
-        -- callers sending the same `consumer_id` share one lease.
+        -- `TransportError` or `TransportTimeoutError`, `ProtocolError` (such as
+        -- a proxy `502`/`504` after the service applied the pull, or a
+        -- malformed `200` batch body), and `ClientClosedError` (when an owned
+        -- or caller-supplied HTTP client is closed while `pull` is in flight,
+        -- per maintainer ruling R1 of 2026-12-12) may each hide an
+        -- already-granted lease and held records that are not handed out again
+        -- under that lease. Callers must call `get_lease(consumer_id)` with a
+        -- working client before pulling again. Two callers sending the same
+        -- `consumer_id` share one lease.
 
     @guarantee GetLeaseWireContract
         -- `PachinkoClient.get_lease(consumer_id) -> Lease | None` sends
