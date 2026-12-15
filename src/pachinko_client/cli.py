@@ -2,16 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Command-line interface for pachinko-client."""
 
-import contextlib
 import io
 import json
 import os
+import select
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, BinaryIO
 
 import anyio
 import typer
@@ -270,6 +270,39 @@ def readyz_command(ctx: typer.Context) -> None:
     _run_client_command(ctx, _op)
 
 
+_STDIN_CHUNK_BYTES: int = 64 * 1024
+
+
+def _wait_until_readable(fd: int) -> None:
+    """Block until file descriptor `fd` becomes readable."""
+    select.select([fd], [], [])
+
+
+def _read_stdin_bytes(buffer: BinaryIO) -> bytes:
+    """Read all bytes from binary stdin without mutating shared fd flags.
+
+    `buffer.read()` stops at the first gap on a non-blocking stream, and the non-blocking flag is
+    shared across processes holding the same pipe or terminal; waiting on readiness with `select`
+    reads until EOF without calling `os.set_blocking`.
+    """
+    try:
+        fd = buffer.fileno()
+    except io.UnsupportedOperation:
+        return buffer.read()
+    if sys.platform == "win32":
+        return buffer.read()
+    chunks: list[bytes] = []
+    while True:
+        try:
+            chunk = os.read(fd, _STDIN_CHUNK_BYTES)
+        except BlockingIOError:
+            _wait_until_readable(fd)
+            continue
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+
+
 def _read_payload_bytes(payload_file: str) -> bytes:
     """Read raw payload bytes from `payload_file`, or binary stdin when `payload_file == '-'`."""
     stdin = sys.stdin if payload_file == "-" else None
@@ -278,11 +311,7 @@ def _read_payload_bytes(payload_file: str) -> bytes:
         raise InvalidArgumentError(msg)
     try:
         if stdin is not None:
-            if sys.platform != "win32":
-                # Windows lacks os.set_blocking before Python 3.12; CliRunner stdin has no fileno.
-                with contextlib.suppress(io.UnsupportedOperation):
-                    os.set_blocking(stdin.buffer.fileno(), True)
-            return stdin.buffer.read()
+            return _read_stdin_bytes(stdin.buffer)
         return Path(payload_file).read_bytes()
     except (OSError, ValueError) as exc:
         reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
@@ -313,16 +342,20 @@ def publish_command(
             metavar="PATH",
             help=(
                 "File path to read raw payload bytes from, or '-' for binary stdin. "
-                "Large payloads on slow links may need a larger --timeout (sets every phase, "
-                "including the whole-upload write timeout)."
+                "For large payloads on slow links, pass the root --timeout option before the "
+                "command (e.g. `pachinko-client --timeout 60 publish ...`): it sets every HTTP "
+                "phase, including the whole-upload write timeout, and a value below 35 also "
+                "lowers the 35 s read timeout sitting above the service's 30 s request timeout."
             ),
         ),
     ] = "-",
 ) -> None:
     """Publish one record to a pocket.
 
-    The default write timeout (10 s) covers the whole JSON upload, not an idle stall; pass a
-    larger root `--timeout` (which sets every HTTP phase) for large payloads on slow links.
+    The default write timeout (10 s) covers the whole JSON upload, not an idle stall. For large
+    payloads on slow links, pass the root `--timeout` option before the command (for example
+    `pachinko-client --timeout 60 publish ...`); it sets every HTTP phase, and a value below 35 s
+    also lowers the 35 s read timeout sitting above the service's default 30 s request timeout.
     """
     _require_cli_options(ctx)
     try:
