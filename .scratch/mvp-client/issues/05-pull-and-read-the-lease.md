@@ -39,26 +39,26 @@ One ruled change has not landed (`.scratch/mvp-client/README.md`, "Ruled, not la
 
 ## Library
 
-- [ ] The pull method returns the batch type or the no-pocket type that 0018 names. A batch carries its lease id as 0018 says: opaque, or shape-checked.
-- [ ] The lease-read method returns the lease type with its lease id, held as the batch's is, and each record's mark, or none on 204. A 200 with an empty body, and a 204 with a body, are handled as 0018 says.
-- [ ] Records decode their payload from base64 to bytes, and rank as a signed 64-bit integer. An unknown `outcome` or `mark` value is handled as 0018 says.
-- [ ] The consumer id is percent-encoded with ticket 03's shared path-segment encoder, with a test on the exact path. A consumer id that makes the URL too long for `httpx2` is handled as 0018 says, with a test.
-- [ ] A negative `limit` is handled as 0018 decided. `limit: 0` is always sent, never refused on the client, because recovery may depend on it. The test or the docstring names T46's `nothing_claimed` for `limit` below 1 with no lease.
-- [ ] The pull request body is exactly `{"limit": <int>}`, with a test that asserts the decoded body, so that no extra field, which the pin refuses, is ever sent.
-- [ ] The lost-batch recovery is documented in the pull method's docstring (ticket 10 carries it into the user docs), as 0018 decided, with a test for each path:
+- [x] The pull method returns the batch type or the no-pocket type that 0018 names. A batch carries its lease id as 0018 says: opaque, or shape-checked.
+- [x] The lease-read method returns the lease type with its lease id, held as the batch's is, and each record's mark, or none on 204. A 200 with an empty body, and a 204 with a body, are handled as 0018 says.
+- [x] Records decode their payload from base64 to bytes, and rank as a signed 64-bit integer. An unknown `outcome` or `mark` value is handled as 0018 says.
+- [x] The consumer id is percent-encoded with ticket 03's shared path-segment encoder, with a test on the exact path. A consumer id that makes the URL too long for `httpx2` is handled as 0018 says, with a test.
+- [x] A negative `limit` is handled as 0018 decided. `limit: 0` is always sent, never refused on the client, because recovery may depend on it. The test or the docstring names T46's `nothing_claimed` for `limit` below 1 with no lease.
+- [x] The pull request body is exactly `{"limit": <int>}`, with a test that asserts the decoded body, so that no extra field, which the pin refuses, is ever sent.
+- [x] The lost-batch recovery is documented in the pull method's docstring (ticket 10 carries it into the user docs), as 0018 decided, with a test for each path:
   - the lease read returning the `lease_id` and the held records after a pull was lost;
   - the `limit: 0` call returning a batch with no records and a lease id.
 
 ## Contract and client tests
 
-- [ ] Pact interactions through the real client:
+- [x] Pact interactions through the real client:
   - a batch with records;
   - an empty batch (`limit: 0`) under a lease;
   - `limit: 0` with no lease, answering `no_pocket` when nothing is queued;
   - `no_pocket`;
   - a lease read with records under each mark;
   - a lease read answering 204.
-- [ ] respx2 tests cover:
+- [x] respx2 tests cover:
   - a lease read missing `lease_id`, an unknown `mark`, a 200 with an empty body and a 204 with a body, each handled as 0018 says;
   - an unknown outcome;
   - a batch whose lease id has the wrong shape (or a test that the id is passed through opaquely, as 0018 decided);
@@ -67,8 +67,8 @@ One ruled change has not landed (`.scratch/mvp-client/README.md`, "Ruled, not la
 
 ## CLI
 
-- [ ] The pull and lease commands print JSON as 0018 says. Payloads are printed as 0018 decided. The exit codes for a batch, no pocket, no lease and each refusal class follow 0018, with a test for each.
-- [ ] The interface controls are updated in the same change, and each stays an exact list:
+- [x] The pull and lease commands print JSON as 0018 says. Payloads are printed as 0018 decided. The exit codes for a batch, no pocket, no lease and each refusal class follow 0018, with a test for each.
+- [x] The interface controls are updated in the same change, and each stays an exact list:
   - `__all__`, and the exact `__all__` assertions in `tests/test_api.py` and `scripts/wheel_smoke.py`;
   - for each new name the CLI imports, `tach.toml` `expose`, its stated-exactly block (ticket 03), and the exact-imports assertion in `tests/test_boundaries.py`. A name only library callers use stays out of `expose`.
   - every new module in `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES` in `scripts/wheel_smoke.py`.
@@ -76,12 +76,12 @@ One ruled change has not landed (`.scratch/mvp-client/README.md`, "Ruled, not la
 ## Done
 
 - [ ] `just check` passes
-- [ ] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
+- [x] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
 - [ ] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Re-run `just check`, then run the `handback` review, and fix or rebut each finding.
 - [ ] Fail-then-pass evidence in the hand-back:
   - the lease-read Pact interaction failing when the client drops or ignores `lease_id`, so that the lease type does not carry it, then passing;
   - the 204 test failing when the client tries to decode a body, then passing.
-- [ ] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections. It also names every item in the README's "Ruled, not landed" table that this ticket will have to absorb at the next re-pin.
+- [x] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections. It also names every item in the README's "Ruled, not landed" table that this ticket will have to absorb at the next re-pin.
 
 ## Test plan
 
@@ -264,3 +264,72 @@ All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2`,
      2. Run `just spec-gate` and `just check` (worktree unchanged).
      3. Run and quote both fail-then-pass proofs: (a) lease-read Pact interaction failing when `lease_id` is dropped/ignored, then passing; (b) 204 test failing when the client tries to decode a body, then passing.
      4. Run the `handback` adversarial review (Astra + Neon) and code review; builder fixes or rebuts every finding and records every disposition in `## Hand-back`.
+
+## Hand-back
+
+### Review table
+
+| ID | Reviewer | Moment | Finding | Disposition |
+| --- | --- | --- | --- | --- |
+| DA1 | Astra | design | Check `limit` serializability with `json.dumps` only, never `str()`, because an `int` subclass or `int` `Enum` can override `__str__` while `json.dumps` still raises `ValueError`. Add test cases for an `int` `Enum` member of `10**5000` and an `int` subclass whose `__str__` returns `"1"` with value `10**5000`. | fixed in `43aab30` (test plan) and `96f41fb` (`_validate_pull_limit` in `src/pachinko_client/_client.py` calls `json.dumps({"limit": raw})` only; `tests/test_pull.py` covers plain `10**5000`, `_HugeLimitEnum.HUGE`, and `_LyingInt(10**5000)`) |
+| DN1 | Neon | design | Same fault as DA1 (`str()` can pass on `int` subclass / `int` `Enum` while `json.dumps` raises `ValueError`). | fixed in `43aab30` and `96f41fb` (same fix as DA1) |
+| DN2 | Neon | design | `pull` docstring must also state that `get_lease` returns the held records but does not extend the lease (so renew or settle before it lapses), and that `pull` with `limit=0` extends the lease but returns no held records. | fixed in `43aab30` (test plan) and `96f41fb` (`PachinkoClient.pull` docstring in `src/pachinko_client/_client.py` and `test_pull_docstring_documents_recover_first_and_clock_rules` in `tests/test_pull.py`) |
+| DN3 | Neon | design | Add a non-timeout disconnect (`httpx2.ReadError` -> `TransportError`) to the lost-batch recovery cases. | fixed in `43aab30` (test plan) and `96f41fb` (`non-timeout-disconnect` case in `test_lost_batch_recovery_via_get_lease_after_ambiguous_pull_failure`) |
+| DN4 | Neon | design | List facts not stated in `http-api.md` as Risks naming each upstream file and section (`0026`, `T60`, `terminology.md`); state that ticket 05 absorbs only T46 at the next re-pin, explain why T48/T52/T60 change nothing on `pull` and `get_lease`, and state that T51 landed. | fixed in `43aab30` (test plan) and this hand-back commit (`Wire facts and risks` and `Ruled, not landed` sections below) |
+| DN5 | Neon | design | Pull request body assertions must also check `type(decoded["limit"]) is int`, because `True == 1` and `1.0 == 1` in Python. | fixed in `43aab30` (test plan), `96f41fb` (`_assert_pull_body` in `tests/test_pull.py`), and `19152fa` (`_assert_pull_body` in `tests/test_cli_pull.py`) |
+| DN6 | Neon | design | Run overlong consumer-id tests on both an owned and a caller-supplied client, for both `pull` and `get_lease`. | fixed in `43aab30` (test plan) and `96f41fb` (`owns_client` parametrization on overlong-id tests in `tests/test_pull.py` and `tests/test_lease.py`) |
+| DN7 | Neon | design | Add to `pull`: HTTP `204` -> `ProtocolError(204)` and `200` with hostile `Content-Type` charset decoding as UTF-8. Add to `get_lease`: missing/non-`str` `pocket_key` and `record_key`, missing `expires_at`, missing `records`, hostile charset on `200`, and `NaN`/`Infinity`. | fixed in `43aab30` (test plan) and `96f41fb` (`tests/test_pull.py` and `tests/test_lease.py`) |
+| DN8 | Neon | design | Do not use `"worker"` in new ids or text (`docs/terminology.md` says `consumer`); use `"consumer/1 %"`. | fixed in `43aab30` (test plan), `96f41fb` (`tests/test_pull.py`), and `19152fa` (`tests/test_cli_pull.py`) |
+| G1 | Gate (`typos`) | gate | `typos` flagged the percent-encoded `"café"` non-ASCII parameter as a misspelling at `tests/test_pull.py:373` and `tests/test_lease.py:321`. | fixed in `b788ec4` (replaced both params with `("é/日本語", b"%C3%A9%2F%E6%97%A5%E6%9C%AC%E8%AA%9E")` with no typos exception) |
+| M1 | Manager | gate | In `tests/test_pact_lease.py`, the `limit: 1` `no_pocket` interaction used `.given("no queued pockets")`, under which an active lease would answer an empty batch instead. | fixed in `b788ec4` (changed to `.given("no active lease and no queued pockets")`) |
+
+### Gate and fail-then-pass evidence
+
+- **`just check`:** `MANAGER TO RUN`
+- **`just spec-gate`:** `MANAGER TO RUN`
+- **Fail-then-pass proof 1 (lease-read Pact interaction failing when the client drops or ignores `lease_id`, then passing):** `MANAGER TO RUN`
+- **Fail-then-pass proof 2 (204 test failing when the client tries to decode a body, then passing):** `MANAGER TO RUN`
+- **Local builder checks run on `b788ec4`:**
+  - `.venv/bin/python scripts/spec_gate.py`: `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`
+  - `.venv/bin/python scripts/check_py_lint.py`, `scripts/check_py_typecheck.py`, `scripts/check_boundaries.py`, `scripts/check_toml.py`, `scripts/secret_scan.py`, `scripts/check_lockfile.py`, and `scripts/wheel_smoke.py`: all exited `0`.
+  - `.venv/bin/coverage run -m pytest` across all 15 non-`just` client/CLI/Pact/contract suites: `897 passed` (`98.89%` total line+branch coverage; `100%` on new code in `_types.py`, `_client.py`, `__init__.py`, and `cli.py`), plus `68 passed` in `tests/test_wheel_smoke.py` and `tests/test_boundaries.py` (`-k "not just and not prek"`).
+
+### Wire facts and risks
+
+Authoritative upstream pin: `BiscuitBin/pachinko`, branch `quint-spec`, commit `2df967e4149c31a71b515d55093835d84905494e` (`2df967e`, T51 landed; decision 0018 Section 1). No ticket 05 checkbox was overridden by the `6778e9b` to `2df967e` wire diff.
+
+#### Wire facts from `docs/reference/http-api.md` at `2df967e`
+
+| Wire fact | `http-api.md` section |
+| --- | --- |
+| `POST /consumers/{consumer_id}/pull` with exact JSON body `{"limit": <int>}`; unknown fields refused with `400 bad_request` (T54); `consumer_id` percent-encoded in the path | Routes |
+| Pull `200` answers `{"outcome": "batch", "lease_id", "pocket_key", "expires_at", "records": [{"record_key", "rank", "payload"}]}` (records oldest first, no `mark`, base64 payloads, signed 64-bit ranks) or `{"outcome": "no_pocket"}` (data, not an error) | Routes |
+| Pull `limit <= 0` under a lease returns an empty batch and extends the lease; with no lease at `2df967e` it claims a queued pocket (empty batch) or answers `no_pocket`; limits above the service maximum return at most that many | Routes |
+| `GET /consumers/{consumer_id}/lease` answers `200 {"lease_id", "pocket_key", "expires_at", "records": [{"record_key", "rank", "payload", "mark"}]}` (`mark` in `unsettled`, `acked`, `nacked`; carries `lease_id` per T50) or `204` with empty body for any consumer id | Routes |
+| `lease_id` is a 36-character hyphenated lower-case UUIDv7 (`8-4-4-4-12`); `expires_at` is milliseconds since the Unix epoch on the service clock | Routes, Errors |
+| Two callers sending the same `consumer_id` share one lease | Routes |
+| Lost-batch recovery after `408` or disconnect: read `lease_id` and the held set from the lease read, or pull with `{"limit": 0}` ("which also extends the lease"); commands already handed to the owner are not withdrawn on `408` or shutdown | Routes, Request timeout, Shutdown |
+| 11-row `(status_code, error)` refusal map and body `{"error": "<code>", "message": "<text>"}`, including `400 bad_request`, `408 request_timeout`, `413 body_too_large`, and `503 not_ready` | Errors |
+
+#### Risks (facts not stated in `http-api.md`)
+
+| Fact relied on | Upstream source and section | Risk and mitigation |
+| --- | --- | --- |
+| `expires_at` comes from an anchored monotonic clock carrying startup wall-clock error and falling behind true wall time across a host suspend | `docs/decisions/0026-clock-model.md`, "Open point 7: the source" | Not owned by `http-api.md`. Documented explicitly in `Batch`, `Lease`, `PachinkoClient.pull`, and `PachinkoClient.get_lease` docstrings so callers never compare `expires_at` against local wall time. |
+| Service router caps encoded HTTP/1.1 request targets at 65,534 bytes (`414 URI Too Long`), and the pinned service accepts empty `pocket_key` / `record_key` (via batch publish or `PUT`) and `%2F` in `pocket_key` | `tickets/T60-record-names-and-put-route.md`, "Context" and "What exists today" | Router implementation details, not `http-api.md` guarantees. The client does not hard-code 65,534 bytes (letting `httpx2.InvalidURL` map to `InvalidArgumentError` and any `414` fail closed with `ProtocolError(414)`), and accepts empty `pocket_key` / `record_key` on decode so an already-granted lease is never discarded. |
+| Exact set of operations that extend a lease (pull, ack, nack, and renew extend it; `GET /consumers/{consumer_id}/lease` does not) | `docs/project/terminology.md`, "The domain" ("Lease" row), corroborated indirectly by `http-api.md` ("Routes", lost-batch paragraph) | Non-extension is stated directly in `terminology.md` rather than as an explicit table column in `http-api.md`. Documented in `pull` and `get_lease` docstrings so callers renew or settle after `get_lease`. |
+
+### Spec divergence
+
+- **`docs/specs/lease.allium` (amended first in `d97c493` and `4bafc9d`):**
+  - `d97c493`: Amended `PullRecoverFirstRule` to also name `ClientClosedError` (in-flight client close) and to direct callers to call `get_lease(consumer_id)` with a working client before pulling again, per maintainer ruling R1 of 2026-12-12 (ticket 03 hand-back).
+  - `4bafc9d`: Amended `PullWireContract` to state that integer `limit` values Python cannot serialize to JSON (exceeding the int-to-str digit limit) raise `InvalidArgumentError` before sending, chained from `ValueError`, while no numeric upper cap is applied (`2**100` is still sent), per maintainer ruling of 2026-12-15.
+- `docs/specs/helper.allium` was left untouched (ticket 09 owns it), and accepted decision records `0018` and `0019` were not edited.
+
+### Status of README's "Ruled, not landed" items for ticket 05
+
+- **T51 (0025 answers on `ack`/`nack`/`release`):** **Already landed** at `2df967e` (PR #93). Affects `ack`, `nack`, and `release` only; changes nothing on `pull` or `get_lease`.
+- **T46 (0025 `nothing_claimed` for `pull` with `limit < 1` and no lease):** **Still unlanded — the ONLY item ticket 05 must absorb at the next re-pin.** At `2df967e`, `limit == 0` with no lease still claims a queued pocket (empty batch) or answers `no_pocket`, and an unexpected `"nothing_claimed"` fails closed with `ProtocolError` (covered in `tests/test_pull.py` and documented on `PachinkoClient.pull`). `PullResult = Batch | NoPocket` is a discriminated union so `NothingClaimed` can be added additively at re-pin time.
+- **T48 (signed 64-bit rank bound):** Still unlanded; **changes nothing on `pull` or `get_lease`** (no wire change, and response rank decoding already enforces `[-2**63, 2**63 - 1]`).
+- **T52 (named refusals in spec/library/double):** Still unlanded; **changes nothing on `pull` or `get_lease`** (error JSON body and 11-row status map are unchanged).
+- **T60 (`PUT /records/{*name}`, key rules, `InvalidRecordName`, `pocket_key` on `ack`/`nack`):** Still unlanded; **changes nothing on `pull` or `get_lease`** (T60 alters single publish and `ack`/`nack`, not `POST /consumers/{consumer_id}/pull` or `GET /consumers/{consumer_id}/lease`, and `Batch`/`Lease` response decoding accepts `str` keys opaquely).
