@@ -64,18 +64,20 @@ def test_help_lists_version_option_and_command() -> None:
         "Print the version.",
         "healthz",
         "readyz",
+        "pull",
+        "lease",
     ):
         assert token in result.stdout
     assert result.stderr == ""
 
 
 def test_no_arguments_prints_help_and_exits_2() -> None:
-    """Bare `pachinko-client` prints help naming shared options and probe commands, and exits 2."""
+    """Bare `pachinko-client` prints help naming shared options and route commands, and exits 2."""
     result = runner().invoke(app, [], prog_name="pachinko-client")
 
     assert result.exit_code == USAGE_ERROR, result.output
     assert "Usage: pachinko-client [OPTIONS] COMMAND [ARGS]..." in result.stdout
-    for token in ("--base-url", "--timeout", "--trust-env", "healthz", "readyz"):
+    for token in ("--base-url", "--timeout", "--trust-env", "healthz", "readyz", "pull", "lease"):
         assert token in result.stdout
     assert result.stderr == ""
 
