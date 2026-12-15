@@ -156,8 +156,11 @@ surface PublishLibrarySurface {
         -- body as one write, `ClientTimeout.write` bounds the whole upload
         -- (not just an idle stall), so large payloads on slow links may raise
         -- `TransportTimeoutError` repeatedly until the caller raises
-        -- `ClientTimeout(write=...)` (or CLI `--timeout`, which sets every
-        -- phase). Unlanded T60 (`PUT /records/{*name}`,
+        -- `ClientTimeout(write=...)` or passes the root CLI `--timeout` option
+        -- before the command (`pachinko-client --timeout 60 publish ...`),
+        -- which sets every phase (a value below 35 s also lowers the 35 s read
+        -- timeout sitting above the service's default 30 s request timeout).
+        -- Unlanded T60 (`PUT /records/{*name}`,
         -- key rules, `InvalidRecordName`) is not enforced at pin
         -- `2df967e4149c31a71b515d55093835d84905494e`.
 
@@ -253,11 +256,11 @@ surface PublishCliSurface {
         -- unreadable `PATH` — including closed or unreadable stdin (`-`) —
         -- writes `{"error": "invalid_argument", "message": "<detail>"}`
         -- naming the path as given and the reason (OS reason on `OSError`,
-        -- closed-buffer `ValueError`, or closed stdin) to stderr (empty
-        -- stdout), sends zero requests, and exits `2`. On success, prints
-        -- `{"outcome": "<created|new_key|superseded|stale>"}` to stdout (empty
-        -- stderr) and exits `0`. `EqualRankError` exits `21`; other refusals
-        -- and errors follow `client/CliRouteInvocation`.
+        -- closed-buffer or NUL-byte-path `ValueError`, or closed stdin) to
+        -- stderr (empty stdout), sends zero requests, and exits `2`. On
+        -- success, prints `{"outcome": "<created|new_key|superseded|stale>"}`
+        -- to stdout (empty stderr) and exits `0`. `EqualRankError` exits `21`;
+        -- other refusals and errors follow `client/CliRouteInvocation`.
 
     @guarantee PublishBatchCliCommand
         -- `pachinko-client [OPTIONS] publish-batch [--input PATH]` reads
