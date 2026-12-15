@@ -3,9 +3,11 @@
 """Command-line interface for pachinko-client."""
 
 import json
+import sys
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Annotated
 
 import anyio
@@ -261,5 +263,51 @@ def readyz_command(ctx: typer.Context) -> None:
         if status.ready:
             return {"ready": True}, _DataOutcome.OK
         return {"ready": False, "message": status.message}, _DataOutcome.NOT_READY
+
+    _run_client_command(ctx, _op)
+
+
+def _read_payload_bytes(payload_file: str) -> bytes:
+    """Read raw payload bytes from `payload_file`, or binary stdin when `payload_file == '-'`."""
+    stdin = sys.stdin if payload_file == "-" else None
+    if payload_file == "-" and stdin is None:
+        msg = "Cannot read payload from '-': stdin is closed."
+        raise InvalidArgumentError(msg)
+    try:
+        if stdin is not None:
+            return stdin.buffer.read()
+        return Path(payload_file).read_bytes()
+    except (OSError, ValueError) as exc:
+        reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+        msg = f"Cannot read payload from {payload_file!r}: {reason}"
+        raise InvalidArgumentError(msg) from exc
+
+
+@app.command("publish")
+def publish_command(
+    ctx: typer.Context,
+    pocket_key: Annotated[str, typer.Argument(help="Pocket key to publish into.")],
+    record_key: Annotated[str, typer.Argument(help="Record key within the pocket.")],
+    *,
+    rank: Annotated[int, typer.Option("--rank", help="Signed 64-bit integer rank.")],
+    payload_file: Annotated[
+        str,
+        typer.Option(
+            "--payload-file",
+            help="File path to read raw payload bytes from, or '-' for binary stdin.",
+        ),
+    ] = "-",
+) -> None:
+    """Publish one record to a pocket."""
+    _require_cli_options(ctx)
+    try:
+        payload = _read_payload_bytes(payload_file)
+    except InvalidArgumentError as exc:
+        _write_json_stderr(_format_error_payload(exc))
+        raise typer.Exit(code=ERROR_EXIT_CODES[InvalidArgumentError]) from exc
+
+    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
+        outcome = await client.publish(pocket_key, record_key, rank, payload)
+        return {"outcome": outcome.value}, _DataOutcome.OK
 
     _run_client_command(ctx, _op)
