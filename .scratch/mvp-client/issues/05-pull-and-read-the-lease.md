@@ -282,6 +282,10 @@ All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2`,
 | DN8 | Neon | design | Do not use `"worker"` in new ids or text (`docs/terminology.md` says `consumer`); use `"consumer/1 %"`. | fixed in `43aab30` (test plan), `96f41fb` (`tests/test_pull.py`), and `19152fa` (`tests/test_cli_pull.py`) |
 | G1 | Gate (`typos`) | gate | `typos` flagged the percent-encoded `"café"` non-ASCII parameter as a misspelling at `tests/test_pull.py:373` and `tests/test_lease.py:321`. | fixed in `b788ec4` (replaced both params with `("é/日本語", b"%C3%A9%2F%E6%97%A5%E6%9C%AC%E8%AA%9E")` with no typos exception) |
 | M1 | Manager | gate | In `tests/test_pact_lease.py`, the `limit: 1` `no_pocket` interaction used `.given("no queued pockets")`, under which an active lease would answer an empty batch instead. | fixed in `b788ec4` (changed to `.given("no active lease and no queued pockets")`) |
+| — | Astra | handback | No findings reported at `243b464`. | n/a |
+| — | Code review | handback | Code-review skill reported no important findings at `243b464`. | n/a |
+| HN1 | Neon | handback | In `tests/test_pact_lease.py:30`, the batch interaction provider state `"a queued pocket with two records"` must also state the consumer holds no active lease. | fixed in `5f56c14` (changed to `.given("no active lease and a queued pocket with two records")`) |
+| HN2 | Neon | handback | Malformed-200 test matrices missed single-fault required-field cases (`missing-expires-at`, `missing-records`, `missing-rank`, `missing-payload`, `non-str-record-key` on `pull`; `missing-rank`, `missing-payload` on `get_lease`). | fixed in `5f56c14` (added all seven single-fault cases in `tests/test_pull.py` and `tests/test_lease.py`) |
 
 ### Gate and fail-then-pass evidence
 
