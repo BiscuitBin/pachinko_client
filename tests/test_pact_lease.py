@@ -129,7 +129,7 @@ async def test_pact_pull_no_pocket(pact_server: PactHarness) -> None:
     """Pact contract: `POST /consumers/{consumer_id}/pull` answering `no_pocket`."""
     (
         pact_server.pact.upon_receiving("a pull request when no pocket is queued")
-        .given("no queued pockets")
+        .given("no active lease and no queued pockets")
         .with_request("POST", "/consumers/consumer-1/pull")
         .with_body({"limit": 1}, content_type="application/json")
         .will_respond_with(HTTPStatus.OK)

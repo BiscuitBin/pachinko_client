@@ -318,7 +318,7 @@ async def test_get_lease_rejects_invalid_consumer_id_before_sending(
         pytest.param(("a/b", b"a%2Fb"), id="slash"),
         pytest.param(("100%done", b"100%25done"), id="percent"),
         pytest.param(("a b", b"a%20b"), id="space"),
-        pytest.param(("café/日本語", b"caf%C3%A9%2F%E6%97%A5%E6%9C%AC%E8%AA%9E"), id="non-ascii"),
+        pytest.param(("é/日本語", b"%C3%A9%2F%E6%97%A5%E6%9C%AC%E8%AA%9E"), id="non-ascii"),
         pytest.param((".", b"%2E"), id="single-dot"),
         pytest.param(("..", b"%2E%2E"), id="double-dot"),
         pytest.param(("q?x#y+z", b"q%3Fx%23y%2Bz"), id="query-frag-plus"),
