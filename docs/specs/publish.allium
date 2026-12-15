@@ -239,11 +239,16 @@ surface PublishCliSurface {
 
     @guarantee PublishCliCommand
         -- `pachinko-client [OPTIONS] publish POCKET_KEY RECORD_KEY --rank INT [--payload-file PATH]`
+        -- requires a non-empty base URL (`--base-url` or `PACHINKO_BASE_URL`)
+        -- before reading the payload, so a missing base URL exits `2` with
+        -- `invalid_argument` JSON on stderr without waiting on stdin. It then
         -- reads raw payload bytes from `PATH` or binary stdin when `PATH` is
         -- `-` (the default) so non-UTF-8 bytes round-trip byte for byte, with
         -- no separate inline text payload flag. Missing, directory, or
-        -- unreadable `PATH` writes `{"error": "invalid_argument", "message": "<detail>"}`
-        -- naming the path and OS reason to stderr (empty stdout), sends zero
+        -- unreadable `PATH` — including closed or unreadable stdin (`-`) —
+        -- writes `{"error": "invalid_argument", "message": "<detail>"}`
+        -- naming the path as given and the reason (OS reason on `OSError`, or
+        -- closed/unavailable stdin) to stderr (empty stdout), sends zero
         -- requests, and exits `2`. On success, prints
         -- `{"outcome": "<created|new_key|superseded|stale>"}` to stdout (empty
         -- stderr) and exits `0`. `EqualRankError` exits `21`; other refusals
