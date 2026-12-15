@@ -247,9 +247,9 @@ surface PublishCliSurface {
         -- no separate inline text payload flag. Missing, directory, or
         -- unreadable `PATH` — including closed or unreadable stdin (`-`) —
         -- writes `{"error": "invalid_argument", "message": "<detail>"}`
-        -- naming the path as given and the reason (OS reason on `OSError`, or
-        -- closed/unavailable stdin) to stderr (empty stdout), sends zero
-        -- requests, and exits `2`. On success, prints
+        -- naming the path as given and the reason (OS reason on `OSError`,
+        -- closed-buffer `ValueError`, or closed stdin) to stderr (empty
+        -- stdout), sends zero requests, and exits `2`. On success, prints
         -- `{"outcome": "<created|new_key|superseded|stale>"}` to stdout (empty
         -- stderr) and exits `0`. `EqualRankError` exits `21`; other refusals
         -- and errors follow `client/CliRouteInvocation`.
