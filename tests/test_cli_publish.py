@@ -122,6 +122,21 @@ def _parse_single_utf8_json_line(stream: str | bytes) -> dict[str, object]:
     return parsed
 
 
+def test_cli_publish_help_matches_spec_metavars(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`publish --help` shows `POCKET_KEY`, `RECORD_KEY`, `--rank INT`, `--payload-file PATH`."""
+    monkeypatch.setattr("typer.rich_utils.FORCE_TERMINAL", False)
+    result = _runner().invoke(app, ["publish", "--help"], prog_name="pachinko-client")
+
+    assert result.exit_code == EXIT_OK, result.output
+    assert result.stderr == ""
+    assert "Usage: pachinko-client publish [OPTIONS] {POCKET_KEY} {RECORD_KEY}" in result.stdout
+    for token in ("POCKET_KEY", "RECORD_KEY", "--rank", "INT", "--payload-file", "PATH"):
+        assert token in result.stdout
+    assert "{pocket_key}" not in result.stdout
+    assert "{record_key}" not in result.stdout
+    assert "<int>" not in result.stdout
+
+
 @pytest.mark.parametrize("wire_outcome", ["created", "new_key", "superseded", "stale"])
 def test_cli_publish_outcomes(
     respx2_router: respx2.MockRouter,

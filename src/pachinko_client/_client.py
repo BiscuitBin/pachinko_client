@@ -416,7 +416,14 @@ class PachinkoClient:
         rank: int,
         payload: bytes,
     ) -> PublishOutcome:
-        """Publish one record via `PUT /pockets/{pocket_key}/records/{record_key}`."""
+        """Publish one record via `PUT /pockets/{pocket_key}/records/{record_key}`.
+
+        The client never retries automatically. Retrying after `RequestTimeoutError` (HTTP 408),
+        `TransportError`, or `TransportTimeoutError` is safe, because a publish that timed out may
+        still have been applied; a later `PublishOutcome.STALE` or `EqualRankError` shows that the
+        rank or a higher one is stored, not that the first attempt landed. HTTP 409 `equal_rank`
+        raises `EqualRankError` whatever the payload.
+        """
         self._active_http_client()
         encoded_pocket = encode_path_segment(validate_identifier(pocket_key, field="pocket_key"))
         encoded_record = encode_path_segment(validate_identifier(record_key, field="record_key"))

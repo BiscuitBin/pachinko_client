@@ -194,7 +194,7 @@ STRICT_WIRE_FAILURE_CASES: list[_ProtocolFailureCase] = [
         "invalid-utf8-latin1",
         httpx2.Response(
             HTTPStatus.OK,
-            content=b'{"outcome": "cre\xffated"}',
+            content=b'{"outcome": "created", "extra": "\xe9"}',
             headers={"Content-Type": "application/json; charset=latin-1"},
         ),
     ),

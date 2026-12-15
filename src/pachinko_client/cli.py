@@ -286,14 +286,24 @@ def _read_payload_bytes(payload_file: str) -> bytes:
 @app.command("publish")
 def publish_command(
     ctx: typer.Context,
-    pocket_key: Annotated[str, typer.Argument(help="Pocket key to publish into.")],
-    record_key: Annotated[str, typer.Argument(help="Record key within the pocket.")],
+    pocket_key: Annotated[
+        str,
+        typer.Argument(metavar="POCKET_KEY", help="Pocket key to publish into."),
+    ],
+    record_key: Annotated[
+        str,
+        typer.Argument(metavar="RECORD_KEY", help="Record key within the pocket."),
+    ],
     *,
-    rank: Annotated[int, typer.Option("--rank", help="Signed 64-bit integer rank.")],
+    rank: Annotated[
+        int,
+        typer.Option("--rank", metavar="INT", help="Signed 64-bit integer rank."),
+    ],
     payload_file: Annotated[
         str,
         typer.Option(
             "--payload-file",
+            metavar="PATH",
             help="File path to read raw payload bytes from, or '-' for binary stdin.",
         ),
     ] = "-",
