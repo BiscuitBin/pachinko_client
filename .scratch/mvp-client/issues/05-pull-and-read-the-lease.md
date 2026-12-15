@@ -138,7 +138,7 @@ No new module is created under `src/pachinko_client/`. Acyclic internal import D
    - `@dataclass(frozen=True, slots=True)` `HeldRecord(record_key: str, rank: int, payload: bytes, mark: Mark)`.
    - `@dataclass(frozen=True, slots=True)` `Lease(lease_id: LeaseId, pocket_key: str, expires_at: int, records: tuple[HeldRecord, ...])` (docstring notes `expires_at` clock semantics).
 2. **`src/pachinko_client/_client.py`** (reuses ticket 03 seams without forking: `parse_json_object`, `JsonObjectReader` methods `require_str`, `require_enum`, `require_lease_id`, `require_non_negative_int`, `require_object_list`, `require_rank`, `require_payload`, `encode_path_segment`, `validate_identifier`, `_active_http_client`, `_request`, `_decode_refusal`, `_response_body_excerpt`):
-   - `_validate_pull_limit(limit: int) -> int`: rejects `bool`, non-`int`, and `limit < 0` with `InvalidArgumentError`; checks JSON int-to-str serializability (`json.dumps({"limit": validated})` or `str(validated)`) and wraps `ValueError` in `InvalidArgumentError` chained `from exc` before sending; allows `0` and any serializable positive integer with no numeric upper cap (`2**100` is still sent).
+   - `_validate_pull_limit(limit: int) -> int`: rejects `bool`, non-`int`, and `limit < 0` with `InvalidArgumentError`; checks JSON serializability with **`json.dumps({"limit": raw})` only (never `str()`)** so `int` `Enum` members and `int` subclasses overriding `__str__` cannot slip past while still failing JSON encoding, wrapping `ValueError` in `InvalidArgumentError` chained `from exc` before sending; allows `0` and any JSON-serializable positive integer with no numeric upper cap (`2**100` is still sent).
    - `_decode_pulled_record`, `_decode_pull_response`, `_decode_held_record`, `_decode_lease_response`: pure fail-closed decoders built on `parse_json_object` and `JsonObjectReader`.
    - `async def pull(self, consumer_id: str, limit: int) -> PullResult:` (no default for `limit`):
      1. Calls `self._active_http_client()` **first** so unentered/closed/closed-supplied clients raise `ClientClosedError` even with bad arguments (`docs/specs/lease.allium` `RejectInvalidPullInput` guard).
@@ -146,7 +146,7 @@ No new module is created under `src/pachinko_client/`. Acyclic internal import D
      3. Sends `POST /consumers/{encoded}/pull` with `json_body={"limit": validated_limit}` via `self._request(...)`.
      4. On `200`: parses JSON object via `parse_json_object`; dispatches `"outcome"`: `"batch"` -> `Batch(...)`, `"no_pocket"` -> `NoPocket()`, any other value (including `"nothing_claimed"`) or missing/malformed field -> `ProtocolError`.
      5. On any non-`200`: `raise self._decode_refusal(response, pull_consumer_id=consumer_id)` passing the **raw, unencoded** `consumer_id`.
-     6. Docstring documents: recover-first for `PullTimeoutError`, `TransportError` / `TransportTimeoutError`, `ProtocolError`, and `ClientClosedError`; call `get_lease(consumer_id)` with a working client before pulling again; `limit=0` is the secondary path, extends an active lease, and before T46 claims a queued pocket if none is held (once T46 lands it will answer `nothing_claimed`); two callers with one `consumer_id` share one lease; `expires_at` is on the service clock and not comparable with local time.
+     6. Docstring documents: recover-first for `PullTimeoutError`, `TransportError` / `TransportTimeoutError`, `ProtocolError`, and `ClientClosedError`; call `get_lease(consumer_id)` with a working client before pulling again; `get_lease` returns the held records (and `lease_id`) but does **not** extend the lease (so renew or settle before it lapses); `limit=0` is the secondary path, extends an active lease (returning `lease_id`) but returns **no** held records, and before T46 claims a queued pocket if none is held (once T46 lands it will answer `nothing_claimed`); two callers with one `consumer_id` share one lease; `expires_at` is on the service clock and not comparable with local time.
    - `async def get_lease(self, consumer_id: str) -> Lease | None:`:
      1. Calls `self._active_http_client()` **first** so unentered/closed/closed-supplied clients raise `ClientClosedError` even with bad `consumer_id` (`RejectInvalidGetLeaseInput` guard).
      2. Validates `consumer_id` via `validate_identifier(consumer_id, field="consumer_id", allow_empty=False)` and encodes with `encode_path_segment(consumer_id)`.
@@ -165,50 +165,53 @@ No new module is created under `src/pachinko_client/`. Acyclic internal import D
 
 ### New test files and cases mapped to ticket checkboxes
 
-All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2`, no custom transports, no raw TCP listeners). Every async test runs on both `asyncio` and `trio` via the shared `anyio_backend` fixture (no local `anyio_backend` parametrization, no `@pytest.mark.parametrize` with empty argument names, `tests/conftest.py` untouched). Every batch/lease assertion checks **whole-object equality** on the returned `Batch` or `Lease` so dropping `lease_id` fails the test.
+All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2`, no custom transports, no raw TCP listeners). Every async test runs on both `asyncio` and `trio` via the shared `anyio_backend` fixture (no local `anyio_backend` parametrization, no `@pytest.mark.parametrize` with empty argument names, `tests/conftest.py` untouched). Every batch/lease assertion checks **whole-object equality** on the returned `Batch` or `Lease` so dropping `lease_id` fails the test. New ids and prose obey `docs/terminology.md` ("consumer", never "worker").
 
 1. **`tests/test_pull.py`** (Library checkboxes 1, 3, 4, 5, 6, 7; Contract/client checkbox 2):
    - **Batch & `NoPocket` return shapes (Library 1, 3, 6):**
-     - `200` batch with multiple records (binary non-UTF-8 payload, empty `b""` payload, signed 64-bit boundary ranks `-(2**63)`, `0`, `2**63 - 1`, empty `pocket_key` / `record_key` accepted on decode, extra unknown top-level and record fields ignored, UUIDv7 and non-v7 UUIDv4 `lease_id` accepted) -> asserts whole-object `==` on returned `Batch(...)`, `POST` method, and exact decoded request body `{"limit": n}` (`json.loads(request.content) == {"limit": n}`).
+     - `200` batch with multiple records (binary non-UTF-8 payload, empty `b""` payload, signed 64-bit boundary ranks `-(2**63)`, `0`, `2**63 - 1`, empty `pocket_key` / `record_key` accepted on decode, extra unknown top-level and record fields ignored, UUIDv7 and non-v7 UUIDv4 `lease_id` accepted) -> asserts whole-object `==` on returned `Batch(...)`, `POST` method, and exact decoded request body `{"limit": n}` (`decoded == {"limit": n}` AND `type(decoded["limit"]) is int`, since `True == 1` and `1.0 == 1` in Python).
      - `200 {"outcome": "no_pocket"}` (and with extra unknown key) -> asserts `result == NoPocket()`.
    - **Lifecycle-before-validation check (Library 1, 5):**
      - Unentered `NEW` client, exited `CLOSED` client, and closed caller-supplied `httpx2.AsyncClient` calling `pull("", -1)` and `pull("\ud800", True)` raise `ClientClosedError` (never `InvalidArgumentError`) with 0 requests sent.
    - **Input validation & `limit` semantics (Library 4, 5, 6):**
      - Empty `""`, lone surrogate `"\ud800"`, non-`str` `consumer_id` -> `InvalidArgumentError`, 0 requests.
      - Negative `limit` (`-1`, `-100`), `bool` (`True`, `False`), non-`int` (`1.0`, `"1"`, `None`) -> `InvalidArgumentError`, 0 requests.
-     - Unserializable huge integer `limit=10**5000` (exceeding Python's int-to-str digit limit) -> `InvalidArgumentError` chained from `ValueError` (`isinstance(exc.__cause__, ValueError)`) with zero calls (`respx2_router.calls.call_count == 0`).
-     - `limit=0` always sent with exact body `{"limit": 0}` (both empty `Batch` with `lease_id` and `NoPocket()`).
-     - Large `limit` values (`10_000` above default `--max-pull-batch`, and `2**100` proving no numeric upper cap) sent unclamped as `{"limit": 10000}` and `{"limit": 2**100}` (`"limit": 1267650600228229401496703205376`).
+     - Unserializable huge integer `limit`: plain `10**5000`, an `int` `Enum` member with value `10**5000`, and an `int` subclass whose `__str__` returns `"1"` with value `10**5000` -> each raises `InvalidArgumentError` chained from `ValueError` (`isinstance(exc.__cause__, ValueError)`) with zero calls (`respx2_router.calls.call_count == 0`).
+     - `limit=0` always sent with exact body `{"limit": 0}` (`type(decoded["limit"]) is int`) (both empty `Batch` with `lease_id` and `NoPocket()`).
+     - Large `limit` values (`10_000` above default `--max-pull-batch`, and `2**100` proving no numeric upper cap) sent unclamped as `{"limit": 10000}` and `{"limit": 2**100}` (`type(decoded["limit"]) is int`).
    - **Path-segment encoding & URL length (Library 4):**
      - Table-driven exact `request.url.raw_path` assertions (owned and caller-supplied client, with and without base-URL path prefix) for `consumer_id` containing `"/"` (`%2F`), `"%"` (`%25`), `" "` (`%20`), non-ASCII UTF-8 (e.g. `"café/日本語"`), `"."` (`%2E`), `".."` (`%2E%2E`), and `?`/`#`/`+`.
-     - Overlong `consumer_id`: ASCII `"a" * 70_000` and non-ASCII `"é" * 12_000` (exceeds limit only after percent-encoding to 72,000 ASCII chars) raise `InvalidArgumentError` (chained from `httpx2.InvalidURL`) with 0 calls (`respx2_router.calls.call_count == 0`). Does not assert the exact 65,536/65,537 boundary through `respx2` (because `respx2` re-parses the full URL earlier).
+     - Overlong `consumer_id` on **both owned and caller-supplied clients**: ASCII `"a" * 70_000` and non-ASCII `"é" * 12_000` (exceeds limit only after percent-encoding to 72,000 ASCII chars) raise `InvalidArgumentError` (chained from `httpx2.InvalidURL`) with 0 calls (`respx2_router.calls.call_count == 0`). Does not assert the exact 65,536/65,537 boundary through `respx2` (because `respx2` re-parses the full URL earlier).
      - Separate short-id `414 URI Too Long` response raises `ProtocolError(status_code=414)`.
    - **Fail-closed protocol validation (Library 1, 3; Contract/client 2):**
      - Unknown `"outcome"` including `"nothing_claimed"` (unlanded T46), `"batch_v2"`, `""`, missing `"outcome"`, non-`str` `"outcome"` -> `ProtocolError(status_code=200)`.
+     - HTTP `204` on `pull` -> `ProtocolError(status_code=204)`.
+     - HTTP `200` with a hostile `Content-Type` charset (e.g. `application/json; charset=latin-1`, `charset=utf-16`, `charset=hex`) carrying valid UTF-8 JSON bytes containing non-ASCII text still decodes strictly as UTF-8.
      - Malformed or missing `lease_id` on batch (missing, empty, uppercase, unhyphenated, non-hex, trailing newline, non-`str`) -> `ProtocolError`.
-     - Invalid record fields: bad base64 payload (non-canonical padding, whitespace, URL-safe, non-ASCII, non-`str`), bad rank (`bool`, float, str, `< -2**63`, `> 2**63 - 1`), negative or `bool` `expires_at`, missing required fields, non-list `records`, non-object element, empty/non-JSON/non-UTF-8/non-object 200 body, non-standard JSON constants (`NaN`, `Infinity`) -> `ProtocolError`.
+     - Invalid record fields: bad base64 payload (non-canonical padding, whitespace, URL-safe, non-ASCII, non-`str`), bad rank (`bool`, float, str, `< -2**63`, `> 2**63 - 1`), negative or `bool` `expires_at`, missing required fields, non-list `records`, non-object element, empty/non-JSON/non-UTF-8/non-object 200 body, non-standard JSON constants (`NaN`, `Infinity`, `-Infinity`) -> `ProtocolError`.
    - **Refusals, transport errors, and no-retry (Contract/client 2):**
-     - `408 request_timeout` raises `PullTimeoutError` carrying raw unencoded `consumer_id` (tested with `"worker/1 %"`), `call_count == 1`.
+     - `408 request_timeout` raises `PullTimeoutError` carrying raw unencoded `consumer_id` (tested with `"consumer/1 %"`), `call_count == 1`.
      - `400 bad_request`, `413 body_too_large`, `503 not_ready`, and representative other 11-row refusals map to their typed `RefusalError` subclasses, `call_count == 1`.
-     - Transport errors (`httpx2.ConnectError` -> `TransportError`, `httpx2.ReadTimeout` -> `TransportTimeoutError`), `call_count == 1`.
+     - Transport errors (`httpx2.ConnectError` -> `TransportError`, `httpx2.ReadError` -> `TransportError`, `httpx2.ReadTimeout` -> `TransportTimeoutError`), `call_count == 1`.
    - **Lost-batch recovery paths (Library 7):**
-     - After each of the 5 ambiguous pull failures — (1) `408 request_timeout` (`PullTimeoutError`), (2) `httpx2.ReadTimeout` (`TransportTimeoutError`), (3) proxy `502 Bad Gateway` (`ProtocolError`), (4) malformed `200` batch body (`ProtocolError`), and (5) in-flight client close on both owned and caller-supplied clients (`ClientClosedError`) — asserts the pull raises its 0018/R1 error, was sent exactly once (`call_count == 1`), and `get_lease(consumer_id)` on a working client returns the exact `Lease` with `lease_id` and held records.
+     - After each of the 6 ambiguous pull failures — (1) `408 request_timeout` (`PullTimeoutError`), (2) `httpx2.ReadTimeout` (`TransportTimeoutError`), (3) non-timeout disconnect `httpx2.ReadError` (`TransportError`), (4) proxy `502 Bad Gateway` (`ProtocolError`), (5) malformed `200` batch body (`ProtocolError`), and (6) in-flight client close on both owned and caller-supplied clients (`ClientClosedError`) — asserts the pull raises its 0018/R1 error, was sent exactly once (`call_count == 1`), and `get_lease(consumer_id)` on a working client returns the exact `Lease` with `lease_id` and held records.
      - Secondary recovery path: `pull(consumer_id, 0)` returning exact empty `Batch(lease_id=..., pocket_key=..., expires_at=..., records=())`.
-     - `pull` docstring check verifying recover-first (`PullTimeoutError`, `TransportError`, `TransportTimeoutError`, `ProtocolError`, `ClientClosedError`), `get_lease`, `limit=0` / T46 `nothing_claimed`, shared consumer id, and service clock notes are present.
+     - `pull` docstring check verifying recover-first (`PullTimeoutError`, `TransportError`, `TransportTimeoutError`, `ProtocolError`, `ClientClosedError`), `get_lease` returning held records without extending the lease, `limit=0` extending the lease while returning no held records (plus T46 `nothing_claimed`), shared consumer id, and service clock notes are present.
 2. **`tests/test_lease.py`** (Library checkboxes 2, 3, 4; Contract/client checkbox 2):
    - **Success & 204 data shapes (Library 2, 3):**
      - `200` lease with records under all three marks (`Mark.UNSETTLED`, `Mark.ACKED`, `Mark.NACKED`), binary and empty payloads, boundary signed 64-bit ranks, empty `pocket_key` / `record_key`, empty `records` list, UUIDv7 and non-v7 UUIDv4 `lease_id`, extra unknown JSON fields ignored -> asserts whole-object `==` on returned `Lease(...)`, `GET` method, and empty request body `b""`.
+     - `200` with a hostile `Content-Type` charset (e.g. `application/json; charset=latin-1`, `charset=utf-16`, `charset=hex`) carrying valid UTF-8 JSON bytes containing non-ASCII text still decodes strictly as UTF-8.
      - `204` with empty body -> returns `None`.
    - **Lifecycle-before-validation check (Library 2):**
      - Unentered `NEW`, exited `CLOSED`, and closed supplied `httpx2.AsyncClient` calling `get_lease("")` / `get_lease("\ud800")` raise `ClientClosedError` with 0 requests.
    - **Path-segment encoding & URL length (Library 4):**
      - Exact `request.url.raw_path` for `/`, `%`, space, non-ASCII, `.`, `..` (owned + supplied, with/without path prefix).
      - Invalid `consumer_id` (`""`, `"\ud800"`, non-`str`) -> `InvalidArgumentError`, 0 calls.
-     - Overlong ASCII (`"a" * 70_000`) and non-ASCII (`"é" * 12_000`) -> `InvalidArgumentError`, 0 calls; short-id `414` -> `ProtocolError(status_code=414)`.
+     - Overlong ASCII (`"a" * 70_000`) and non-ASCII (`"é" * 12_000`) on **both owned and caller-supplied clients** -> `InvalidArgumentError`, 0 calls; short-id `414` -> `ProtocolError(status_code=414)`.
    - **Fail-closed protocol handling (Library 2, 3; Contract/client 2):**
      - `200` with empty body -> `ProtocolError(status_code=200)`.
      - `204` with non-empty body (including hostile `Content-Type` charsets) -> `ProtocolError(status_code=204)`.
-     - Lease read missing `lease_id`, malformed `lease_id` shape, unknown `mark` (`"queued"`, `"held"`, `""`, non-`str`, missing), invalid payload base64, invalid rank, negative or `bool` `expires_at`, non-list `records`, non-object record item, malformed/non-UTF-8 JSON -> `ProtocolError`.
+     - Lease read missing `lease_id`, malformed `lease_id` shape, missing or non-`str` `pocket_key`, missing or non-`str` `record_key`, missing `expires_at`, negative or `bool` `expires_at`, missing `records`, non-list `records`, non-object record item, unknown `mark` (`"queued"`, `"held"`, `""`, non-`str`, missing), invalid payload base64, invalid rank, malformed/non-UTF-8 JSON, and non-standard JSON constants (`NaN`, `Infinity`, `-Infinity`) -> `ProtocolError`.
    - **Refusals & transport errors (Contract/client 2):**
      - `408 request_timeout` raises exact `RequestTimeoutError` (assert `not isinstance(err, PullTimeoutError)`), `call_count == 1`.
      - `503 not_ready` -> `NotReadyError`, plus representative 11-row refusals, `call_count == 1`.
@@ -222,10 +225,10 @@ All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2`,
      5. `GET /consumers/consumer-1/lease` -> `200` lease with `lease_id` and records under all three marks (`unsettled`, `acked`, `nacked`); whole-object `==` on `Lease(...)`.
      6. `GET /consumers/consumer-1/lease` with no active lease -> `204` empty body; asserts `None`.
 4. **`tests/test_cli_pull.py`** (CLI checkbox 1):
-   - `pull CONSUMER_ID` default `--limit 1` (verifies decoded body `{"limit": 1}`), `--limit 0` (empty batch), `--limit 5`: exit `0`, empty stderr, exact 0018 Section 9 stdout JSON with `encode_payload` canonical base64 payloads (binary non-UTF-8 and empty `b""` -> `""`).
+   - `pull CONSUMER_ID` default `--limit 1` (verifies decoded body `{"limit": 1}` and `type(decoded["limit"]) is int`), `--limit 0` (empty batch), `--limit 5`: exit `0`, empty stderr, exact 0018 Section 9 stdout JSON with `encode_payload` canonical base64 payloads (binary non-UTF-8 and empty `b""` -> `""`).
    - `pull CONSUMER_ID` returning `no_pocket`: exit `4`, empty stderr, exact stdout JSON `{"outcome": "no_pocket"}`.
    - `pull CONSUMER_ID --limit -1`, `pull ""`, and missing `--base-url` (with `PACHINKO_BASE_URL` cleared): exit `2`, empty stdout, stderr JSON `{"error": "invalid_argument", ...}`, 0 requests.
-   - `pull` with `408 request_timeout` (including special-char `consumer_id` `"c/1 %"` verifying encoded `raw_path` and raw unencoded `"consumer_id"` in stderr JSON): exit `31`, empty stdout, exact stderr JSON.
+   - `pull` with `408 request_timeout` (including special-char `consumer_id` `"consumer/1 %"` verifying encoded `raw_path` and raw unencoded `"consumer_id"` in stderr JSON): exit `31`, empty stdout, exact stderr JSON.
    - `pull` with every other refusal class (`400`, `403`, `404`, `409` x3, `413` x3, `503`), `TransportError` (`10`), `TransportTimeoutError` (`11`), `ProtocolError` (`12`).
    - `lease CONSUMER_ID` returning active lease with `unsettled`, `acked`, `nacked` records (binary + empty payloads): exit `0`, empty stderr, exact 0018 Section 9 stdout JSON `{"lease": {...}}`.
    - `lease CONSUMER_ID` returning `204`: exit `5`, empty stderr, exact stdout JSON `{"lease": null}`.
@@ -239,8 +242,8 @@ All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2`,
    - Update `tests/test_api.py` (`EXPECTED_PUBLIC_ALL`, 35 names) and write type/enum/equality/immutability assertions in `tests/test_pull.py` and `tests/test_lease.py` (red).
    - Add `Mark`, `PulledRecord`, `Batch`, `NoPocket`, `PullResult`, `HeldRecord`, and `Lease` to `src/pachinko_client/_types.py` and re-export in `src/pachinko_client/__init__.py` (green).
 2. **`PachinkoClient.pull` and `PachinkoClient.get_lease`:**
-   - Write the full `respx2` suites in `tests/test_pull.py` (including lifecycle-before-validation, exact body, `limit=10**5000` chained `InvalidArgumentError` with 0 calls, `limit=2**100` sent as is, exact `raw_path`, overlong IDs + 414, `"nothing_claimed"`, all 5 lost-batch recovery paths, `limit=0`, refusals, transport errors) and `tests/test_lease.py` (including 200 empty body, 204 with body, missing `lease_id`, unknown `mark`, `408` -> `RequestTimeoutError`, path encoding, overlong IDs + 414) (red).
-   - Implement `pull`, `get_lease`, and their private decode/validation helpers in `src/pachinko_client/_client.py`, reusing ticket 03's seams and enforcing the 2026-12-15 ruling on unserializable huge integer `limit` values (green).
+   - Write the full `respx2` suites in `tests/test_pull.py` (including lifecycle-before-validation, exact body with `type(decoded["limit"]) is int`, `limit=10**5000` / `int` `Enum` / custom `__str__` subclass chained `InvalidArgumentError` with 0 calls, `limit=2**100` sent as is, exact `raw_path`, overlong IDs on owned & supplied clients + 414, `"nothing_claimed"`, `204` -> `ProtocolError(204)`, hostile charset on `200`, all 6 lost-batch recovery paths including `httpx2.ReadError`, `limit=0`, refusals, transport errors) and `tests/test_lease.py` (including 200 empty body, 204 with body, missing `lease_id`, missing/non-`str` `pocket_key`/`record_key`, missing `expires_at`/`records`, unknown `mark`, hostile charset on `200`, `NaN`/`Infinity`, `408` -> `RequestTimeoutError`, path encoding, overlong IDs on owned & supplied clients + 414) (red).
+   - Implement `pull`, `get_lease`, and their private decode/validation helpers in `src/pachinko_client/_client.py`, reusing ticket 03's seams and enforcing the 2026-12-15 ruling via `json.dumps` only (green).
 3. **Pact consumer contracts:**
    - Add `tests/test_pact_lease.py` with all 6 Pact V4 interactions through real `PachinkoClient` (red -> green on both `asyncio` and `trio`).
 4. **CLI `pull` and `lease` commands & unified exit codes:**
@@ -250,7 +253,12 @@ All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2`,
    - Update `tests/test_boundaries.py` (`EXPECTED_CLI_EXPORTS`, 22 names) and `tests/test_wheel_smoke.py` (`help_line` in stub wheels) (red).
    - Update `tach.toml` and `docs/boundaries.md` byte-for-byte (`"NoPocket"`, `"encode_payload"`), update `scripts/wheel_smoke.py` (`EXPECTED_PUBLIC_ALL` and `required_help_tokens`), and update `README.md` and `AGENTS.md` (green).
 6. **Verification, manager-owned finish, and hand-back:**
-   - **Builder local checks:** run available local checks (`uv run mypy`, `uv run pytest`, `uv run ruff` if available), verify clean diff and zero forbidden suppressions or config weakening, draft `## Hand-back` with wire facts (`http-api.md` sections at `2df967e`), spec divergence (`docs/specs/lease.allium`, commits `d97c493` and `4bafc9d`), "Ruled, not landed" status (naming T46 pull and T60 as still unlanded and T51 as landed), and `MANAGER TO RUN` placeholders for `just check`, `just spec-gate`, and both fail-then-pass proofs.
+   - **Builder local checks:** run available local checks (`uv run ruff`, `uv run mypy`, `uv run pytest`, `tach`), verify clean diff and zero forbidden suppressions or config weakening, draft `## Hand-back` with:
+     - **Review table** starting with design review findings DA1 and DN1–DN8;
+     - **Wire facts** with `http-api.md` sections at `2df967e`, plus **Risks** for facts not stated in `http-api.md` naming each upstream file and section (`docs/decisions/0026-clock-model.md`, "Open point 7: the source"; `tickets/T60-record-names-and-put-route.md`, "Context" and "What exists today"; `docs/project/terminology.md`, "The domain", "Lease" row);
+     - **Spec divergence** (`docs/specs/lease.allium`, commits `d97c493` and `4bafc9d`);
+     - **"Ruled, not landed" items**: ticket 05 must absorb **only T46** at the next re-pin; explain why T48, T52, and T60 change nothing on `pull` and `get_lease`, and note that T51 has already landed at `2df967e`;
+     - `MANAGER TO RUN` placeholders for `just check`, `just spec-gate`, and both fail-then-pass proofs.
    - **Manager-owned finish (`MANAGER TO RUN`):**
      1. Rebase/merge current `main` onto the branch while builder is `IDLE`.
      2. Run `just spec-gate` and `just check` (worktree unchanged).
