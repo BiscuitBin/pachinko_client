@@ -149,7 +149,7 @@ async def test_pact_publish_payload_too_large_refusal_contract(pact_server: Pact
         .given("the service max payload limit is 4 bytes")
         .with_request("PUT", "/pockets/orders/records/rec-big")
         .with_body({"rank": 1, "payload": "aGVsbG8="}, content_type="application/json")
-        .will_respond_with(HTTPStatus.CONTENT_TOO_LARGE)
+        .will_respond_with(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         .with_body(
             {"error": "payload_too_large", "message": match.type(example_message)},
             content_type="application/json",
@@ -161,6 +161,6 @@ async def test_pact_publish_payload_too_large_refusal_contract(pact_server: Pact
         with pytest.raises(PayloadTooLargeError) as exc_info:
             await client.publish("orders", "rec-big", 1, b"hello")
 
-    assert exc_info.value.status_code == HTTPStatus.CONTENT_TOO_LARGE
+    assert exc_info.value.status_code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE
     assert exc_info.value.code == "payload_too_large"
     assert exc_info.value.message == example_message

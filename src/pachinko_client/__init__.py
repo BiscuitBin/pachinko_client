@@ -31,6 +31,7 @@ from pachinko_client._types import (
     DEFAULT_TIMEOUT,
     ClientTimeout,
     HealthStatus,
+    PublishOutcome,
     ReadinessStatus,
 )
 
@@ -54,6 +55,7 @@ __all__ = [
     "PachinkoError",
     "PayloadTooLargeError",
     "ProtocolError",
+    "PublishOutcome",
     "PullTimeoutError",
     "ReadinessStatus",
     "RecordNotHeldError",

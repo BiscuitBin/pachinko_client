@@ -96,19 +96,19 @@ ALL_REFUSAL_CASES: list[_RefusalCase] = [
         MarkConflictError,
     ),
     _RefusalCase(
-        HTTPStatus.CONTENT_TOO_LARGE,
+        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
         "too_many_rows",
         "batch exceeds max rows",
         TooManyRowsError,
     ),
     _RefusalCase(
-        HTTPStatus.CONTENT_TOO_LARGE,
+        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
         "payload_too_large",
         "row 1 payload exceeds limit",
         PayloadTooLargeError,
     ),
     _RefusalCase(
-        HTTPStatus.CONTENT_TOO_LARGE,
+        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
         "body_too_large",
         "request body exceeds 16 MiB",
         BodyTooLargeError,
@@ -441,7 +441,7 @@ async def test_publish_supplied_client_absolute_url_length_boundary(
 
 @pytest.mark.parametrize(
     "status_code",
-    [HTTPStatus.URI_TOO_LONG, HTTPStatus.NOT_FOUND],
+    [HTTPStatus.REQUEST_URI_TOO_LONG, HTTPStatus.NOT_FOUND],
     ids=["414-empty", "404-empty"],
 )
 async def test_publish_router_empty_414_and_404_raise_protocol_error(
@@ -646,14 +646,12 @@ async def test_publish_does_not_follow_307_redirect(
 ) -> None:
     """A 307 redirect raises `ProtocolError` after 1 call and never invokes the target."""
     redirect_target = f"{BASE_URL}/pockets/orders/records/redirected"
-    publish_route = respx2_router.put(f"{BASE_URL}/pockets/orders/records/rec-1").mock(
+    publish_url = f"{BASE_URL}/pockets/orders/records/rec-1"
+    publish_route = respx2_router.put(publish_url).mock(
         return_value=httpx2.Response(
             HTTPStatus.TEMPORARY_REDIRECT,
             headers={"Location": redirect_target},
         )
-    )
-    target_route = respx2_router.put(redirect_target).mock(
-        return_value=httpx2.Response(HTTPStatus.OK, json={"outcome": "created"})
     )
 
     if client_mode == "supplied-follow-redirects":
@@ -670,7 +668,7 @@ async def test_publish_does_not_follow_307_redirect(
 
     assert exc_info.value.status_code == HTTPStatus.TEMPORARY_REDIRECT
     assert publish_route.call_count == 1
-    assert target_route.call_count == 0
+    assert [str(call.request.url) for call in respx2_router.calls] == [publish_url]
 
 
 @pytest.mark.parametrize(

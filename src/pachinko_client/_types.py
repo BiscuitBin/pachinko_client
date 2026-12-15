@@ -1,9 +1,10 @@
 # Copyright 2026 Steven Cutting
 # SPDX-License-Identifier: Apache-2.0
-"""Public timeout and probe result dataclasses for pachinko_client."""
+"""Public timeout, probe, and publish result types for pachinko_client."""
 
 import math
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Literal
 
 from pachinko_client._errors import InvalidArgumentError
@@ -59,3 +60,12 @@ class ReadinessStatus:
 
     ready: bool
     message: str | None = None
+
+
+class PublishOutcome(StrEnum):
+    """Result returned by `PachinkoClient.publish()` (`200 {"outcome": ...}`)."""
+
+    CREATED = "created"
+    NEW_KEY = "new_key"
+    SUPERSEDED = "superseded"
+    STALE = "stale"
