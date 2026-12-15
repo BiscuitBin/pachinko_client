@@ -35,7 +35,7 @@ One ruled change has not landed (`.scratch/mvp-client/README.md`, "Ruled, not la
 
 **Blocked by:** 03 (Tracer: health and readiness end to end)
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Library
 
@@ -75,10 +75,10 @@ One ruled change has not landed (`.scratch/mvp-client/README.md`, "Ruled, not la
 
 ## Done
 
-- [ ] `just check` passes
+- [x] `just check` passes
 - [x] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
-- [ ] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Re-run `just check`, then run the `handback` review, and fix or rebut each finding.
-- [ ] Fail-then-pass evidence in the hand-back:
+- [x] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Re-run `just check`, then run the `handback` review, and fix or rebut each finding.
+- [x] Fail-then-pass evidence in the hand-back:
   - the lease-read Pact interaction failing when the client drops or ignores `lease_id`, so that the lease type does not carry it, then passing;
   - the 204 test failing when the client tries to decode a body, then passing.
 - [x] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections. It also names every item in the README's "Ruled, not landed" table that this ticket will have to absorb at the next re-pin.
@@ -100,7 +100,7 @@ Checked [`docs/specs/lease.allium`](../../../docs/specs/lease.allium) by eye aga
   - `d97c493`: `PullRecoverFirstRule` in `docs/specs/lease.allium` previously named `PullTimeoutError`, `TransportError` / `TransportTimeoutError`, and `ProtocolError`, omitting `ClientClosedError`. Amended `PullRecoverFirstRule` in its own commit to also name `ClientClosedError` (when an owned or caller-supplied HTTP client is closed while `pull` is in flight, per maintainer ruling R1 of 2026-12-12) and to state that callers must call `get_lease(consumer_id)` with a working client before pulling again.
   - `4bafc9d`: Amended `PullWireContract` in its own commit per the maintainer ruling of 2026-12-15 to state that integer `limit` values Python cannot serialize to JSON (exceeding the int-to-str digit limit) raise `InvalidArgumentError` before sending, chained from the `ValueError`, while no numeric upper cap is applied (`2**100` is still sent).
 - **Out-of-scope spec files:** `docs/specs/helper.allium` is left untouched (ticket 09 owns it). Accepted decision records `0018` and `0019` are not edited.
-- **`just spec-gate`:** `MANAGER TO RUN`.
+- **`just spec-gate`:** passed at `0ce7c3f` and `db0175b` (`8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`, run by the manager).
 
 ### Maintainer ruling (2026-12-15)
 
@@ -286,17 +286,47 @@ All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2`,
 | — | Code review | handback | Code-review skill reported no important findings at `243b464`. | n/a |
 | HN1 | Neon | handback | In `tests/test_pact_lease.py:30`, the batch interaction provider state `"a queued pocket with two records"` must also state the consumer holds no active lease. | fixed in `5f56c14` (changed to `.given("no active lease and a queued pocket with two records")`) |
 | HN2 | Neon | handback | Malformed-200 test matrices missed single-fault required-field cases (`missing-expires-at`, `missing-records`, `missing-rank`, `missing-payload`, `non-str-record-key` on `pull`; `missing-rank`, `missing-payload` on `get_lease`). | fixed in `5f56c14` (added all seven single-fault cases in `tests/test_pull.py` and `tests/test_lease.py`) |
+| — | Astra | handback, round 2 (`243b464..884deb0`) | No findings. | — |
+| — | Neon | handback, round 2 (`243b464..884deb0`) | No findings. | — |
 
 ### Gate and fail-then-pass evidence
 
-- **`just check`:** `MANAGER TO RUN`
-- **`just spec-gate`:** `MANAGER TO RUN`
-- **Fail-then-pass proof 1 (lease-read Pact interaction failing when the client drops or ignores `lease_id`, then passing):** `MANAGER TO RUN`
-- **Fail-then-pass proof 2 (204 test failing when the client tries to decode a body, then passing):** `MANAGER TO RUN`
+- **`just check` (manager):** exit 0 at `884deb0`, worktree unchanged: `1112 passed in 230.79s`, total coverage `98.89%`, wheel smoke verified. It also passed at `b788ec4` (`1098 passed`). It failed once, at `14eb258`, in `lint` (G1). The baseline at `c2d5923` was `683 passed`. The commits after `884deb0` change this ticket only.
+- **`just spec-gate` (manager, inside `just check` at `884deb0`):** `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`.
 - **Local builder checks run on `b788ec4`:**
   - `.venv/bin/python scripts/spec_gate.py`: `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`
   - `.venv/bin/python scripts/check_py_lint.py`, `scripts/check_py_typecheck.py`, `scripts/check_boundaries.py`, `scripts/check_toml.py`, `scripts/secret_scan.py`, `scripts/check_lockfile.py`, and `scripts/wheel_smoke.py`: all exited `0`.
   - `.venv/bin/coverage run -m pytest` across all 15 non-`just` client/CLI/Pact/contract suites: `897 passed` (`98.89%` total line+branch coverage; `100%` on new code in `_types.py`, `_client.py`, `__init__.py`, and `cli.py`), plus `68 passed` in `tests/test_wheel_smoke.py` and `tests/test_boundaries.py` (`-k "not just and not prek"`).
+
+#### Fail-then-pass proofs (manager, in a scratch clone with its own environment)
+
+At `243b464`, unchanged, the tests named below pass: `6 passed`.
+
+1. **`lease_id` on the lease read.** Test: `tests/test_pact_lease.py::test_pact_get_lease_with_records_under_each_mark`.
+   - `243b464` with `lease_id` removed from the `Lease` type and its decoder: `2 failed` (`asyncio` and `trio`).
+
+     ```text
+     TypeError: Lease.__init__() got an unexpected keyword argument 'lease_id'
+     ```
+
+   - `243b464` with the decoder ignoring `lease_id` and storing `None`: `2 failed`.
+
+     ```text
+     Differing attributes:
+     ['lease_id']
+       lease_id: None != LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
+     ```
+
+2. **`204` with no body.** Tests: `tests/test_pact_lease.py::test_pact_get_lease_204_no_active_lease` and `tests/test_lease.py::test_get_lease_204_empty_body_returns_none`.
+   - `243b464` with the `204` branch decoding a body: `4 failed` (each test on both backends).
+
+     ```text
+     pachinko_client._errors.ProtocolError: Expected JSON object in HTTP 204 response body.
+     ```
+
+`243b464` restored: `6 passed`.
+
+For HN2, each of the seven fields was given a permissive default in the decoder at `884deb0`, one at a time. Each time only the new case for that field failed, on both backends.
 
 ### Wire facts and risks
 
@@ -337,3 +367,15 @@ Authoritative upstream pin: `BiscuitBin/pachinko`, branch `quint-spec`, commit `
 - **T48 (signed 64-bit rank bound):** Still unlanded; **changes nothing on `pull` or `get_lease`** (no wire change, and response rank decoding already enforces `[-2**63, 2**63 - 1]`).
 - **T52 (named refusals in spec/library/double):** Still unlanded; **changes nothing on `pull` or `get_lease`** (error JSON body and 11-row status map are unchanged).
 - **T60 (`PUT /records/{*name}`, key rules, `InvalidRecordName`, `pocket_key` on `ack`/`nack`):** Still unlanded; **changes nothing on `pull` or `get_lease`** (T60 alters single publish and `ack`/`nack`, not `POST /consumers/{consumer_id}/pull` or `GET /consumers/{consumer_id}/lease`, and `Batch`/`Lease` response decoding accepts `str` keys opaquely).
+
+### Process notes
+
+- **Maintainer rulings (2026-12-15):** an unserializable `limit` raises `InvalidArgumentError` (see "Spec divergence"); and a third Neon `handback` run was allowed, as described below.
+- **Reviews:** `design` at `db0175b` by Astra and Neon; `handback` at `243b464` by Astra, Neon and the `code-review` skill; `handback` round 2 at `884deb0` by Astra and Neon, scoped to the fixes. The worktree was unchanged after each Astra and Neon run.
+- **Neon at `243b464` came back empty twice.** Both runs exited `0` with no output, because headless mode denied a shell command outside the allowlist. The maintainer approved a third run with no shell commands and the branch diff supplied as a file. That run produced HN1 and HN2, and round 2 used the same form. Neon therefore read files but ran no commands in these two reviews.
+- **`main`:** it stayed at `c2d5923` throughout, so there was nothing to bring in. The manager's brief replaces the rebase with a merge, because a live remote builder rules out a force-push.
+- **For ticket 09:** `CallerOwnedLostBatchRecovery` in `docs/specs/helper.allium` still lists the recover-first errors without `ClientClosedError`. Ticket 09 should add it, as `d97c493` did here.
+- **Testing note:** `respx2` re-parses the full URL, so it rejects a 65,535-character path that `httpx2` itself accepts. The manager confirmed decision 0018's limits without a double. The tests use ids clearly over the limit and do not assert the boundary.
+- **Builder:** remote Antigravity agent, model `gemini-4-neon-high`, one session, no relaunch. The manager accepted its workspace trust prompt once, as the brief allows.
+- **Session name:** the manager renamed its Rex session by mistake at the start, and the design review run renamed it once more. The manager restored the name both times.
+- **Authorization:** the maintainer authorized pushing this branch and opening its pull request on 2026-12-11.
