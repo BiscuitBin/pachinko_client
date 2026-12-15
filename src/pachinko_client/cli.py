@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Command-line interface for pachinko-client."""
 
+import contextlib
+import io
 import json
+import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -275,6 +278,10 @@ def _read_payload_bytes(payload_file: str) -> bytes:
         raise InvalidArgumentError(msg)
     try:
         if stdin is not None:
+            if sys.platform != "win32":
+                # Windows lacks os.set_blocking before Python 3.12; CliRunner stdin has no fileno.
+                with contextlib.suppress(io.UnsupportedOperation):
+                    os.set_blocking(stdin.buffer.fileno(), True)
             return stdin.buffer.read()
         return Path(payload_file).read_bytes()
     except (OSError, ValueError) as exc:
@@ -304,11 +311,19 @@ def publish_command(
         typer.Option(
             "--payload-file",
             metavar="PATH",
-            help="File path to read raw payload bytes from, or '-' for binary stdin.",
+            help=(
+                "File path to read raw payload bytes from, or '-' for binary stdin. "
+                "Large payloads on slow links may need a larger --timeout (sets every phase, "
+                "including the whole-upload write timeout)."
+            ),
         ),
     ] = "-",
 ) -> None:
-    """Publish one record to a pocket."""
+    """Publish one record to a pocket.
+
+    The default write timeout (10 s) covers the whole JSON upload, not an idle stall; pass a
+    larger root `--timeout` (which sets every HTTP phase) for large payloads on slow links.
+    """
     _require_cli_options(ctx)
     try:
         payload = _read_payload_bytes(payload_file)

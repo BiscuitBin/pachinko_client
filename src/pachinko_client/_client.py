@@ -421,8 +421,11 @@ class PachinkoClient:
         The client never retries automatically. Retrying after `RequestTimeoutError` (HTTP 408),
         `TransportError`, or `TransportTimeoutError` is safe, because a publish that timed out may
         still have been applied; a later `PublishOutcome.STALE` or `EqualRankError` shows that the
-        rank or a higher one is stored, not that the first attempt landed. HTTP 409 `equal_rank`
-        raises `EqualRankError` whatever the payload.
+        rank or a higher one is stored, not that the first attempt landed. Note that
+        `ClientTimeout.write` covers the whole JSON upload (not just an idle stall), so a large
+        payload on a slow link that hits the write timeout will fail again on retry unless the
+        caller passes a larger `ClientTimeout(write=...)`. HTTP 409 `equal_rank` raises
+        `EqualRankError` whatever the payload.
         """
         self._active_http_client()
         encoded_pocket = encode_path_segment(validate_identifier(pocket_key, field="pocket_key"))

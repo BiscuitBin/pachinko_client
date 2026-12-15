@@ -29,7 +29,13 @@ def _validate_timeout_phase(value: float | None, *, phase: str) -> None:
 
 @dataclass(frozen=True, slots=True)
 class ClientTimeout:
-    """Per-phase HTTP timeout settings in seconds (`None` disables a phase)."""
+    """Per-phase HTTP timeout settings in seconds (`None` disables a phase).
+
+    Because `httpx2` sends a JSON request body as one write, `write` bounds the whole upload
+    rather than an idle stall: a large payload on a slow link (roughly 1.9 MB and up at 2 Mbit/s
+    with the default `write=10.0`) raises `TransportTimeoutError` even while bytes transfer
+    steadily, and retrying fails the same way until the caller raises `ClientTimeout(write=...)`.
+    """
 
     connect: float | None = 5.0
     read: float | None = 35.0
