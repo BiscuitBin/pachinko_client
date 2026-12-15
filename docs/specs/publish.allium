@@ -152,7 +152,12 @@ surface PublishLibrarySurface {
         -- Retrying after `408` or transport failure is safe (never done
         -- automatically by the client), though a retry returning `stale` or
         -- `EqualRankError` shows that rank or higher is stored rather than
-        -- proving the first attempt landed. Unlanded T60 (`PUT /records/{*name}`,
+        -- proving the first attempt landed. Because `httpx2` sends the JSON
+        -- body as one write, `ClientTimeout.write` bounds the whole upload
+        -- (not just an idle stall), so large payloads on slow links may raise
+        -- `TransportTimeoutError` repeatedly until the caller raises
+        -- `ClientTimeout(write=...)` (or CLI `--timeout`, which sets every
+        -- phase). Unlanded T60 (`PUT /records/{*name}`,
         -- key rules, `InvalidRecordName`) is not enforced at pin
         -- `2df967e4149c31a71b515d55093835d84905494e`.
 
