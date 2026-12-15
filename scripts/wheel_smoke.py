@@ -43,6 +43,7 @@ EXPECTED_PUBLIC_ALL: list[str] = [
     "PachinkoError",
     "PayloadTooLargeError",
     "ProtocolError",
+    "PublishOutcome",
     "PullTimeoutError",
     "ReadinessStatus",
     "RecordNotHeldError",
