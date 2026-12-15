@@ -11,9 +11,11 @@ is written to the worktree. Pre-built distributions can also be validated via
 import argparse
 import importlib.metadata
 import importlib.util
+import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -22,6 +24,37 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+CLI_TRANSPORT_ERROR_EXIT = 10
+EXPECTED_PUBLIC_ALL: list[str] = [
+    "DEFAULT_TIMEOUT",
+    "BadRequestError",
+    "BodyTooLargeError",
+    "ClientClosedError",
+    "ClientTimeout",
+    "EqualRankError",
+    "HealthStatus",
+    "InvalidArgumentError",
+    "LeaseId",
+    "LeaseNotActiveError",
+    "LeaseNotYoursError",
+    "MarkConflictError",
+    "NotReadyError",
+    "PachinkoClient",
+    "PachinkoError",
+    "PayloadTooLargeError",
+    "ProtocolError",
+    "PullTimeoutError",
+    "ReadinessStatus",
+    "RecordNotHeldError",
+    "RefusalError",
+    "RequestTimeoutError",
+    "TooManyRowsError",
+    "TransportError",
+    "TransportTimeoutError",
+    "__version__",
+    "decode_payload",
+    "encode_payload",
+]
 REQUIRED_SDIST_FILES = frozenset(
     {
         "PKG-INFO",
@@ -30,6 +63,11 @@ REQUIRED_SDIST_FILES = frozenset(
         "LICENSE",
         "src/pachinko_client/__init__.py",
         "src/pachinko_client/__main__.py",
+        "src/pachinko_client/_client.py",
+        "src/pachinko_client/_codecs.py",
+        "src/pachinko_client/_errors.py",
+        "src/pachinko_client/_refusals.py",
+        "src/pachinko_client/_types.py",
         "src/pachinko_client/cli.py",
         "src/pachinko_client/py.typed",
     }
@@ -63,6 +101,11 @@ REQUIRED_PACKAGE_FILES = frozenset(
     {
         "pachinko_client/__init__.py",
         "pachinko_client/__main__.py",
+        "pachinko_client/_client.py",
+        "pachinko_client/_codecs.py",
+        "pachinko_client/_errors.py",
+        "pachinko_client/_refusals.py",
+        "pachinko_client/_types.py",
         "pachinko_client/cli.py",
         "pachinko_client/py.typed",
     }
@@ -92,6 +135,15 @@ STRIPPED_ENV_VARS = frozenset(
         "COVERAGE_RCFILE",
         "COVERAGE_PROCESS_START",
         "COVERAGE_PROCESS_CONFIG",
+        "PACHINKO_BASE_URL",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
     }
 )
 
@@ -381,7 +433,7 @@ def _run_api_checks(venv_dir: Path, repo_root: Path) -> str:
             f"metadata says {expected_version!r}"
         )
         raise _SmokeError(msg)
-    if getattr(pachinko_client, "__all__", None) != ["__version__"]:
+    if getattr(pachinko_client, "__all__", None) != EXPECTED_PUBLIC_ALL:
         msg = f"pachinko_client.__all__ is {getattr(pachinko_client, '__all__', None)!r}"
         raise _SmokeError(msg)
 
@@ -420,6 +472,53 @@ def _assert_cli_exact(
             f"{label} gave stdout={proc.stdout!r}, stderr={proc.stderr!r}, "
             f"expected {expected_stdout!r}"
         )
+        raise _SmokeError(msg)
+
+
+def _closed_loopback_port() -> int:
+    """Bind an ephemeral loopback port and immediately close it for offline probe testing."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        address: tuple[str, int] = sock.getsockname()
+        return address[1]
+
+
+def _assert_offline_healthz_probe(script: Path, *, cwd: Path, env: dict[str, str]) -> None:
+    """Verify installed `healthz` against a closed loopback port fails cleanly offline."""
+    closed_port = _closed_loopback_port()
+    probe_proc = _run(
+        [str(script), "--base-url", f"http://127.0.0.1:{closed_port}", "healthz"],
+        cwd=cwd,
+        env=env,
+    )
+    if probe_proc.returncode != CLI_TRANSPORT_ERROR_EXIT:
+        msg = (
+            f"pachinko-client healthz offline probe exited {probe_proc.returncode}, "
+            f"expected {CLI_TRANSPORT_ERROR_EXIT} (stdout={probe_proc.stdout!r}, "
+            f"stderr={probe_proc.stderr!r})"
+        )
+        raise _SmokeError(msg)
+    if probe_proc.stdout != "":
+        msg = f"pachinko-client healthz offline probe wrote to stdout: {probe_proc.stdout!r}"
+        raise _SmokeError(msg)
+    lines = probe_proc.stderr.splitlines()
+    if len(lines) != 1:
+        msg = (
+            "pachinko-client healthz offline probe expected one JSON stderr line, "
+            f"got {probe_proc.stderr!r}"
+        )
+        raise _SmokeError(msg)
+    try:
+        parsed: object = json.loads(lines[0])
+    except ValueError as exc:
+        msg = f"pachinko-client healthz offline probe emitted non-JSON stderr: {lines[0]!r}"
+        raise _SmokeError(msg) from exc
+    if (
+        not isinstance(parsed, dict)
+        or parsed.get("error") != "transport_error"
+        or not isinstance(parsed.get("message"), str)
+    ):
+        msg = f"pachinko-client healthz offline probe emitted unexpected JSON stderr: {parsed!r}"
         raise _SmokeError(msg)
 
 
@@ -473,11 +572,23 @@ def _run_cli_checks(venv_dir: Path, repo_root: Path) -> str:
     help_proc = _run([str(script), "--help"], cwd=cwd, env=env)
     if help_proc.returncode != 0:
         raise _SmokeError(_format_cmd_failure("pachinko-client --help", help_proc))
-    if "--version" not in help_proc.stdout or help_proc.stderr != "":
+    required_help_tokens = (
+        "--version",
+        "--base-url",
+        "--timeout",
+        "--trust-env",
+        "healthz",
+        "readyz",
+    )
+    missing_tokens = [tok for tok in required_help_tokens if tok not in help_proc.stdout]
+    if missing_tokens or help_proc.stderr != "":
         msg = (
-            f"pachinko-client --help output missing --version or had stderr: {help_proc.stderr!r}"
+            f"pachinko-client --help output missing {missing_tokens!r} "
+            f"or had stderr: {help_proc.stderr!r}"
         )
         raise _SmokeError(msg)
+
+    _assert_offline_healthz_probe(script, cwd=cwd, env=env)
 
     return expected_line.strip()
 

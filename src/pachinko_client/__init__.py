@@ -4,6 +4,65 @@
 
 from importlib.metadata import version as _version
 
+from pachinko_client._client import PachinkoClient
+from pachinko_client._codecs import LeaseId, decode_payload, encode_payload
+from pachinko_client._errors import (
+    BadRequestError,
+    BodyTooLargeError,
+    ClientClosedError,
+    EqualRankError,
+    InvalidArgumentError,
+    LeaseNotActiveError,
+    LeaseNotYoursError,
+    MarkConflictError,
+    NotReadyError,
+    PachinkoError,
+    PayloadTooLargeError,
+    ProtocolError,
+    PullTimeoutError,
+    RecordNotHeldError,
+    RefusalError,
+    RequestTimeoutError,
+    TooManyRowsError,
+    TransportError,
+    TransportTimeoutError,
+)
+from pachinko_client._types import (
+    DEFAULT_TIMEOUT,
+    ClientTimeout,
+    HealthStatus,
+    ReadinessStatus,
+)
+
 __version__: str = _version("pachinko-client")
 
-__all__ = ["__version__"]
+__all__ = [
+    "DEFAULT_TIMEOUT",
+    "BadRequestError",
+    "BodyTooLargeError",
+    "ClientClosedError",
+    "ClientTimeout",
+    "EqualRankError",
+    "HealthStatus",
+    "InvalidArgumentError",
+    "LeaseId",
+    "LeaseNotActiveError",
+    "LeaseNotYoursError",
+    "MarkConflictError",
+    "NotReadyError",
+    "PachinkoClient",
+    "PachinkoError",
+    "PayloadTooLargeError",
+    "ProtocolError",
+    "PullTimeoutError",
+    "ReadinessStatus",
+    "RecordNotHeldError",
+    "RefusalError",
+    "RequestTimeoutError",
+    "TooManyRowsError",
+    "TransportError",
+    "TransportTimeoutError",
+    "__version__",
+    "decode_payload",
+    "encode_payload",
+]

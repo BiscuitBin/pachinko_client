@@ -1,0 +1,61 @@
+# Copyright 2026 Steven Cutting
+# SPDX-License-Identifier: Apache-2.0
+"""Public timeout and probe result dataclasses for pachinko_client."""
+
+import math
+from dataclasses import dataclass
+from typing import Literal
+
+from pachinko_client._errors import InvalidArgumentError
+
+
+def _validate_timeout_phase(value: float | None, *, phase: str) -> None:
+    """Validate one optional timeout phase in seconds."""
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        msg = f"ClientTimeout.{phase} must be a positive finite number or None."
+        raise InvalidArgumentError(msg)
+    try:
+        is_finite = math.isfinite(value)
+    except OverflowError as exc:
+        msg = f"ClientTimeout.{phase} must be a positive finite number."
+        raise InvalidArgumentError(msg) from exc
+    if not is_finite or value <= 0:
+        msg = f"ClientTimeout.{phase} must be a positive finite number."
+        raise InvalidArgumentError(msg)
+
+
+@dataclass(frozen=True, slots=True)
+class ClientTimeout:
+    """Per-phase HTTP timeout settings in seconds (`None` disables a phase)."""
+
+    connect: float | None = 5.0
+    read: float | None = 35.0
+    write: float | None = 10.0
+    pool: float | None = 5.0
+
+    def __post_init__(self) -> None:
+        """Validate every timeout phase on construction."""
+        _validate_timeout_phase(self.connect, phase="connect")
+        _validate_timeout_phase(self.read, phase="read")
+        _validate_timeout_phase(self.write, phase="write")
+        _validate_timeout_phase(self.pool, phase="pool")
+
+
+DEFAULT_TIMEOUT: ClientTimeout = ClientTimeout()
+
+
+@dataclass(frozen=True, slots=True)
+class HealthStatus:
+    """Result returned by `PachinkoClient.healthz()` when the service answers 200 `ok`."""
+
+    ok: Literal[True] = True
+
+
+@dataclass(frozen=True, slots=True)
+class ReadinessStatus:
+    """Result returned by `PachinkoClient.readyz()` (`204` ready or `503 not_ready`)."""
+
+    ready: bool
+    message: str | None = None

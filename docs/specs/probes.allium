@@ -86,16 +86,17 @@ surface ProbeLibrarySurface {
     @guarantee HealthzWireContract
         -- `PachinkoClient.healthz()` sends `GET /healthz` with no request body
         -- and no redirect following. Neither probe is bounded by the service's
-        -- `--request-timeout-ms`. Exact HTTP `200` with text body `"ok"`
-        -- returns `HealthStatus(ok=True)`. `GET /healthz` has no documented
-        -- refusal in `http-api.md` (it answers `200` whenever the process
-        -- serves HTTP); if a `503 not_ready` or any other refusal from the
-        -- 11-row map is returned on `/healthz`, it is handled strictly by
-        -- `client/WireRefusalMappingSurface`'s uniform refusal decoder (raising
-        -- `NotReadyError` for `503 not_ready`, or the matching `RefusalError`
-        -- subclass, never `PullTimeoutError`). Any other `200` body, unexpected
-        -- status, or malformed refusal fails closed with `ProtocolError`. Never
-        -- retried automatically.
+        -- `--request-timeout-ms`. Exact HTTP `200` with raw body bytes `b"ok"`
+        -- (compared strictly on raw bytes, ignoring any `Content-Type`
+        -- `charset` header) returns `HealthStatus(ok=True)`. `GET /healthz`
+        -- has no documented refusal in `http-api.md` (it answers `200`
+        -- whenever the process serves HTTP); if a `503 not_ready` or any other
+        -- refusal from the 11-row map is returned on `/healthz`, it is handled
+        -- strictly by `client/WireRefusalMappingSurface`'s uniform refusal
+        -- decoder (raising `NotReadyError` for `503 not_ready`, or the
+        -- matching `RefusalError` subclass, never `PullTimeoutError`). Any
+        -- other `200` body bytes, unexpected status, or malformed refusal
+        -- fails closed with `ProtocolError`. Never retried automatically.
 
     @guarantee ReadyzWireContract
         -- `PachinkoClient.readyz()` sends `GET /readyz` with no request body

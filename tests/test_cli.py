@@ -36,8 +36,12 @@ def version_line() -> str:
 
 
 @pytest.mark.parametrize("args", [["--version"], ["version"]])
-def test_version_prints_installed_version(args: list[str]) -> None:
-    """Both `--version` and `version` print `pachinko-client <version>` and exit 0."""
+def test_version_prints_installed_version(
+    args: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both `--version` and `version` print `pachinko-client <version>` without a base URL."""
+    monkeypatch.delenv("PACHINKO_BASE_URL", raising=False)
     result = runner().invoke(app, args, prog_name="pachinko-client")
 
     assert result.exit_code == 0, result.output
@@ -46,22 +50,33 @@ def test_version_prints_installed_version(args: list[str]) -> None:
 
 
 def test_help_lists_version_option_and_command() -> None:
-    """`--help` prints usage naming `--version` and `version`, and exits 0."""
+    """`--help` prints usage naming shared options, version, and probe commands, and exits 0."""
     result = runner().invoke(app, ["--help"], prog_name="pachinko-client")
 
     assert result.exit_code == 0, result.output
     assert "Usage: pachinko-client [OPTIONS] COMMAND [ARGS]..." in result.stdout
-    assert "--version" in result.stdout
-    assert "Print the version." in result.stdout
+    for token in (
+        "--version",
+        "--base-url",
+        "--timeout",
+        "--trust-env",
+        "--no-trust-env",
+        "Print the version.",
+        "healthz",
+        "readyz",
+    ):
+        assert token in result.stdout
     assert result.stderr == ""
 
 
 def test_no_arguments_prints_help_and_exits_2() -> None:
-    """Bare `pachinko-client` prints help on stdout and exits 2."""
+    """Bare `pachinko-client` prints help naming shared options and probe commands, and exits 2."""
     result = runner().invoke(app, [], prog_name="pachinko-client")
 
     assert result.exit_code == USAGE_ERROR, result.output
     assert "Usage: pachinko-client [OPTIONS] COMMAND [ARGS]..." in result.stdout
+    for token in ("--base-url", "--timeout", "--trust-env", "healthz", "readyz"):
+        assert token in result.stdout
     assert result.stderr == ""
 
 

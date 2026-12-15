@@ -1,0 +1,411 @@
+# Copyright 2026 Steven Cutting
+# SPDX-License-Identifier: Apache-2.0
+"""Async HTTP client lifecycle, transport error mapping, and probe methods."""
+
+import socket
+from collections.abc import Mapping
+from enum import Enum
+from http import HTTPStatus
+from types import TracebackType
+from typing import Protocol, Self
+
+import anyio
+import anyio.lowlevel
+import httpx2
+
+from pachinko_client._errors import (
+    ClientClosedError,
+    InvalidArgumentError,
+    PachinkoError,
+    ProtocolError,
+    RefusalError,
+    TransportError,
+    TransportTimeoutError,
+    truncate_body_excerpt,
+)
+from pachinko_client._refusals import decode_refusal
+from pachinko_client._types import (
+    DEFAULT_TIMEOUT,
+    ClientTimeout,
+    HealthStatus,
+    ReadinessStatus,
+)
+
+_ASCII_CONTROL_MAX: int = 0x20
+_ASCII_DEL: int = 0x7F
+_MIN_PORT: int = 1
+_MAX_PORT: int = 65535
+
+
+class _ClientState(Enum):
+    NEW = "new"
+    OPEN = "open"
+    CLOSED = "closed"
+
+
+class _AsyncCloseable(Protocol):
+    """Minimal protocol for an async resource closed under a shielded cancel scope."""
+
+    async def aclose(self) -> None:
+        """Close the underlying resource asynchronously."""
+
+
+async def _shielded_aclose(resource: _AsyncCloseable, *, body_raised: bool) -> None:
+    """Close `resource` under a shielded scope and deliver pending cancellation if normal exit."""
+    with anyio.CancelScope(shield=True):
+        await resource.aclose()
+    if not body_raised:
+        await anyio.lowlevel.checkpoint_if_cancelled()
+
+
+def _validate_base_url_characters(base_url: str) -> str:
+    """Reject non-str, empty, whitespace-padded, control-char, or lone-surrogate URLs."""
+    raw: object = base_url
+    if not isinstance(raw, str):
+        msg = "base_url must be a str."
+        raise InvalidArgumentError(msg)
+    if not raw or raw != raw.strip():
+        msg = "base_url must be non-empty without leading or trailing whitespace."
+        raise InvalidArgumentError(msg)
+    if any(ord(ch) < _ASCII_CONTROL_MAX or ord(ch) == _ASCII_DEL for ch in raw):
+        msg = "base_url must not contain ASCII control characters."
+        raise InvalidArgumentError(msg)
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        msg = "base_url must be valid UTF-8 without lone surrogates."
+        raise InvalidArgumentError(msg) from exc
+    if "?" in raw or "#" in raw:
+        msg = "base_url must not contain a query string or fragment."
+        raise InvalidArgumentError(msg)
+    return raw
+
+
+def _validate_and_normalize_base_url(base_url: str) -> str:
+    """Validate an http/https base URL and return its canonical form without trailing slash."""
+    raw = _validate_base_url_characters(base_url)
+    scheme_sep = "://"
+    if scheme_sep not in raw:
+        msg = "base_url must include an http:// or https:// scheme."
+        raise InvalidArgumentError(msg)
+    scheme_raw, remainder = raw.split(scheme_sep, maxsplit=1)
+    authority = remainder.split("/", maxsplit=1)[0]
+    if "@" in authority:
+        msg = "base_url must not contain userinfo."
+        raise InvalidArgumentError(msg)
+    if scheme_raw.lower() not in {"http", "https"}:
+        msg = "base_url scheme must be 'http' or 'https'."
+        raise InvalidArgumentError(msg)
+
+    try:
+        parsed = httpx2.URL(raw)
+        if not parsed.host:
+            msg = "base_url must include a non-empty host."
+            raise InvalidArgumentError(msg)
+        if parsed.port is not None and not (_MIN_PORT <= parsed.port <= _MAX_PORT):
+            msg = f"base_url port must be in {_MIN_PORT}..{_MAX_PORT}."
+            raise InvalidArgumentError(msg)
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            msg = "base_url must not contain userinfo, query string, or fragment."
+            raise InvalidArgumentError(msg)
+
+        normalized_raw_path = parsed.raw_path.rstrip(b"/")
+        normalized = parsed.copy_with(
+            scheme=parsed.scheme.lower(),
+            raw_path=normalized_raw_path,
+            query=None,
+            fragment=None,
+        )
+        normalized_str = str(normalized)
+        httpx2.URL(normalized_str)
+    except httpx2.InvalidURL as exc:
+        msg = f"Invalid base_url: {exc}"
+        raise InvalidArgumentError(msg) from exc
+
+    return normalized_str
+
+
+def _coerce_timeout(timeout: ClientTimeout | float) -> ClientTimeout:
+    """Validate and coerce `timeout` into a `ClientTimeout` instance."""
+    raw: object = timeout
+    if isinstance(raw, ClientTimeout):
+        return raw
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        msg = "timeout must be a ClientTimeout or positive finite number."
+        raise InvalidArgumentError(msg)
+    return ClientTimeout(connect=raw, read=raw, write=raw, pool=raw)
+
+
+def _to_httpx_timeout(timeout: ClientTimeout) -> httpx2.Timeout:
+    """Convert a validated `ClientTimeout` to an `httpx2.Timeout`."""
+    return httpx2.Timeout(
+        connect=timeout.connect,
+        read=timeout.read,
+        write=timeout.write,
+        pool=timeout.pool,
+    )
+
+
+def _closed_client_error(*, owns_client: bool) -> ClientClosedError:
+    """Build a `ClientClosedError` distinguishing owned vs supplied HTTP clients."""
+    msg = (
+        "PachinkoClient transport has been closed."
+        if owns_client
+        else "Supplied httpx2.AsyncClient has been closed."
+    )
+    return ClientClosedError(msg)
+
+
+def _is_transport_socket_unicode_error(exc: UnicodeError) -> bool:
+    """Return True iff `exc`'s traceback passes through `httpcore2` into stdlib `socket`.
+
+    Python 3.11 raises plain `UnicodeError` with no cause and no `encodings.idna` frame,
+    3.12 raises plain `UnicodeError`, and 3.13+ raises `UnicodeEncodeError`. Across
+    Python 3.11-3.15 on asyncio and trio, only the `httpcore2` -> stdlib `socket` frame
+    sequence on `exc.__traceback__` is common to all unencodable-host DNS failures.
+    """
+    seen_httpcore2 = False
+    tb = exc.__traceback__
+    while tb is not None:
+        frame_globals = tb.tb_frame.f_globals
+        module_name = frame_globals.get("__name__")
+        if isinstance(module_name, str):
+            top_level = module_name.split(".", maxsplit=1)[0]
+            if top_level == "httpcore2":
+                seen_httpcore2 = True
+            elif seen_httpcore2 and top_level == "socket" and frame_globals is socket.__dict__:
+                return True
+        tb = tb.tb_next
+    return False
+
+
+def _map_request_exception(
+    exc: Exception,
+    *,
+    request_label: str,
+    owns_client: bool,
+    client_is_closed: bool,
+) -> PachinkoError | None:
+    """Map an `httpx2` or transport socket `UnicodeError` to `PachinkoError`, or `None`."""
+    mapped: PachinkoError | None = None
+    if client_is_closed and isinstance(
+        exc,
+        (httpx2.RequestError, httpx2.StreamError, RuntimeError),
+    ):
+        mapped = _closed_client_error(owns_client=owns_client)
+    elif isinstance(exc, httpx2.TimeoutException):
+        mapped = TransportTimeoutError(f"HTTP transport timeout during {request_label}: {exc}")
+    elif isinstance(exc, (httpx2.RequestError, httpx2.StreamError)):
+        mapped = TransportError(f"HTTP transport error during {request_label}: {exc}")
+    elif isinstance(exc, httpx2.InvalidURL):
+        mapped = InvalidArgumentError(f"Invalid request URL for {request_label}: {exc}")
+    elif isinstance(exc, httpx2.HTTPStatusError):
+        status_code = exc.response.status_code
+        mapped = ProtocolError(
+            f"HTTP status error raised by response hook ({status_code}): {exc}",
+            status_code=status_code,
+            body_excerpt=_response_body_excerpt(exc.response),
+        )
+    elif isinstance(exc, UnicodeError) and _is_transport_socket_unicode_error(exc):
+        mapped = TransportError(f"HTTP transport error during {request_label}: {exc}")
+    return mapped
+
+
+class PachinkoClient:
+    """Single-use async context manager for calling the pachinko HTTP/JSON work-queue service.
+
+    If an owned or caller-supplied HTTP client is closed while a request is in flight, the call
+    raises `ClientClosedError`. A `pull` interrupted this way may still hold a lease on the
+    service, so callers should check `get_lease` with a working client before pulling again.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout: ClientTimeout | float = DEFAULT_TIMEOUT,
+        trust_env: bool | None = None,
+        http_client: httpx2.AsyncClient | None = None,
+    ) -> None:
+        """Validate configuration and construct a client in the `NEW` lifecycle state."""
+        self._base_url: str = _validate_and_normalize_base_url(base_url)
+        self._timeout: ClientTimeout = _coerce_timeout(timeout)
+        self._httpx_timeout: httpx2.Timeout = _to_httpx_timeout(self._timeout)
+
+        raw_http_client: object = http_client
+        if raw_http_client is not None and not isinstance(raw_http_client, httpx2.AsyncClient):
+            msg = "http_client must be an httpx2.AsyncClient or None."
+            raise InvalidArgumentError(msg)
+
+        raw_trust_env: object = trust_env
+        if raw_http_client is not None:
+            if raw_trust_env is not None:
+                msg = "trust_env cannot be set when a caller-supplied http_client is provided."
+                raise InvalidArgumentError(msg)
+            self._trust_env: bool | None = None
+        elif raw_trust_env is None:
+            self._trust_env = False
+        elif not isinstance(raw_trust_env, bool):
+            msg = "trust_env must be a bool or None."
+            raise InvalidArgumentError(msg)
+        else:
+            self._trust_env = raw_trust_env
+
+        self._supplied_client: httpx2.AsyncClient | None = http_client
+        self._owned_client: httpx2.AsyncClient | None = None
+        self._state: _ClientState = _ClientState.NEW
+
+    @property
+    def base_url(self) -> str:
+        """Return the canonical normalized base URL without a trailing slash."""
+        return self._base_url
+
+    async def __aenter__(self) -> Self:
+        """Transition from `NEW` to `OPEN`, opening an owned `httpx2.AsyncClient` if needed."""
+        if self._state is _ClientState.OPEN:
+            msg = "PachinkoClient is already open and is single-use."
+            raise InvalidArgumentError(msg)
+        if self._state is _ClientState.CLOSED:
+            msg = "PachinkoClient is closed and cannot be re-entered."
+            raise ClientClosedError(msg)
+
+        if self._supplied_client is not None:
+            if self._supplied_client.is_closed:
+                msg = "Cannot enter PachinkoClient with a closed supplied httpx2.AsyncClient."
+                raise ClientClosedError(msg)
+        elif self._trust_env:
+            try:
+                self._owned_client = httpx2.AsyncClient(
+                    base_url=self._base_url,
+                    timeout=self._httpx_timeout,
+                    trust_env=True,
+                    follow_redirects=False,
+                )
+            except (httpx2.InvalidURL, ValueError, ImportError, OSError) as exc:
+                msg = f"Invalid HTTP client environment configuration: {exc}"
+                raise InvalidArgumentError(msg) from exc
+        else:
+            self._owned_client = httpx2.AsyncClient(
+                base_url=self._base_url,
+                timeout=self._httpx_timeout,
+                trust_env=False,
+                follow_redirects=False,
+            )
+
+        self._state = _ClientState.OPEN
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        """Transition to `CLOSED` and close an owned transport under a shielded scope."""
+        del exc_val, exc_tb
+        if self._state is not _ClientState.OPEN:
+            return
+        self._state = _ClientState.CLOSED
+        owned = self._owned_client
+        if owned is not None:
+            await _shielded_aclose(owned, body_raised=exc_type is not None)
+
+    def _active_http_client(self) -> tuple[httpx2.AsyncClient, bool]:
+        """Return `(http_client, owns_client)` when open, or raise `ClientClosedError`."""
+        if self._state is not _ClientState.OPEN:
+            msg = "PachinkoClient must be entered as an async context manager and not closed."
+            raise ClientClosedError(msg)
+        if self._supplied_client is not None:
+            if self._supplied_client.is_closed:
+                raise _closed_client_error(owns_client=False)
+            return self._supplied_client, False
+        if self._owned_client is None or self._owned_client.is_closed:
+            raise _closed_client_error(owns_client=True)
+        return self._owned_client, True
+
+    async def _request(
+        self,
+        method: str,
+        route_path: str,
+        *,
+        json_body: Mapping[str, object] | None = None,
+    ) -> httpx2.Response:
+        """Send one non-retried HTTP request and map transport/hook errors to `PachinkoError`.
+
+        When a request fails because the owned or supplied HTTP client was closed while in flight,
+        raises `ClientClosedError`. A `pull` interrupted this way may still hold a lease on the
+        service, so the caller should check `get_lease` with a working client before pulling again.
+        """
+        http_client, owns_client = self._active_http_client()
+        target = route_path if owns_client else f"{self._base_url}{route_path}"
+        try:
+            return await http_client.request(
+                method,
+                target,
+                json=json_body,
+                timeout=self._httpx_timeout,
+                follow_redirects=False,
+            )
+        except Exception as exc:
+            mapped = _map_request_exception(
+                exc,
+                request_label=f"{method} {route_path}",
+                owns_client=owns_client,
+                client_is_closed=http_client.is_closed,
+            )
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    def _decode_refusal(
+        self,
+        response: httpx2.Response,
+        *,
+        pull_consumer_id: str | None = None,
+    ) -> RefusalError:
+        """Decode a non-2xx wire response into a `RefusalError` or raise `ProtocolError`."""
+        return decode_refusal(
+            response.status_code,
+            response.content,
+            pull_consumer_id=pull_consumer_id,
+        )
+
+    async def healthz(self) -> HealthStatus:
+        """Call `GET /healthz` and require HTTP 200 with exact raw bytes `b'ok'`."""
+        response = await self._request("GET", "/healthz")
+        if response.status_code == HTTPStatus.OK:
+            if response.content == b"ok":
+                return HealthStatus(ok=True)
+            msg = "Expected exact raw bytes b'ok' from GET /healthz."
+            raise ProtocolError(
+                msg,
+                status_code=response.status_code,
+                body_excerpt=_response_body_excerpt(response),
+            )
+        raise self._decode_refusal(response)
+
+    async def readyz(self) -> ReadinessStatus:
+        """Call `GET /readyz`, mapping 204 to ready and 503 `not_ready` to not-ready data."""
+        response = await self._request("GET", "/readyz")
+        if response.status_code == HTTPStatus.NO_CONTENT:
+            if response.content:
+                msg = "Expected empty body on HTTP 204 from GET /readyz."
+                raise ProtocolError(
+                    msg,
+                    status_code=response.status_code,
+                    body_excerpt=_response_body_excerpt(response),
+                )
+            return ReadinessStatus(ready=True, message=None)
+        if response.status_code == HTTPStatus.SERVICE_UNAVAILABLE:
+            refusal = decode_refusal(response.status_code, response.content)
+            return ReadinessStatus(ready=False, message=refusal.message)
+        raise self._decode_refusal(response)
+
+
+def _response_body_excerpt(response: httpx2.Response) -> str | None:
+    """Decode raw response bytes with UTF-8 replacement, or None if unread."""
+    try:
+        raw = response.content
+    except httpx2.ResponseNotRead:
+        return None
+    return truncate_body_excerpt(raw.decode("utf-8", errors="replace"))

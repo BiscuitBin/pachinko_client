@@ -29,11 +29,33 @@ PRE_COMMIT_CONFIG = REPO_ROOT / ".pre-commit-config.yaml"
 JUSTFILE = REPO_ROOT / "Justfile"
 CHECK_BOUNDARIES_SCRIPT = SCRIPTS_DIR / "check_boundaries.py"
 CLI_SOURCE = REPO_ROOT / "src" / "pachinko_client" / "cli.py"
-TICKET_13 = REPO_ROOT / ".scratch" / "bootstrap" / "issues" / "13-module-boundaries-with-tach.md"
+BOUNDARIES_DOC = REPO_ROOT / "docs" / "boundaries.md"
 
 TACH_FAILURE_EXIT = 1
 _EXACT_TACH_PIN_RE = re.compile(r"^tach==([0-9][0-9A-Za-z._+-]*)$")
-_AMENDMENT_NOTE = "(amended by maintainer: `__main__` must be declared because it imports the CLI)"
+
+EXPECTED_CLI_EXPORTS: list[str] = [
+    "BadRequestError",
+    "BodyTooLargeError",
+    "EqualRankError",
+    "InvalidArgumentError",
+    "LeaseNotActiveError",
+    "LeaseNotYoursError",
+    "MarkConflictError",
+    "NotReadyError",
+    "PachinkoClient",
+    "PachinkoError",
+    "PayloadTooLargeError",
+    "ProtocolError",
+    "PullTimeoutError",
+    "RecordNotHeldError",
+    "RefusalError",
+    "RequestTimeoutError",
+    "TooManyRowsError",
+    "TransportError",
+    "TransportTimeoutError",
+    "__version__",
+]
 
 
 def _parse_dist_name(requirement: str) -> str:
@@ -203,7 +225,7 @@ def test_tach_is_exact_pinned_dev_dependency_only() -> None:
 
 
 def test_tach_toml_matches_architecture_policy() -> None:
-    """tach.toml enforces layers, strict interface, ignore rules, and bootstrap external rule."""
+    """tach.toml enforces layers, exact CLI interface, ignore rules, and external dep rule."""
     assert TACH_CONFIG.is_file(), f"missing {TACH_CONFIG}"
     cfg = tomllib.loads(TACH_CONFIG.read_text(encoding="utf-8"))
 
@@ -236,26 +258,25 @@ def test_tach_toml_matches_architecture_policy() -> None:
     assert cfg["interfaces"] == [
         {
             "from": ["pachinko_client"],
-            "expose": ["__version__"],
+            "expose": EXPECTED_CLI_EXPORTS,
         }
     ]
     assert cfg["rules"] == {
         "unused_ignore_directives": "error",
         "require_ignore_directive_reasons": "error",
-        "unused_external_dependencies": "off",
+        "unused_external_dependencies": "error",
     }
 
 
-def test_tach_toml_matches_ticket_13_configuration() -> None:
-    """The shipped `tach.toml` matches ticket 13's amended configuration block verbatim."""
-    ticket_text = TICKET_13.read_text(encoding="utf-8")
-    assert _AMENDMENT_NOTE in ticket_text
+def test_tach_toml_matches_documented_configuration() -> None:
+    """The shipped `tach.toml` matches `docs/boundaries.md` verbatim byte-for-byte."""
+    doc_text = BOUNDARIES_DOC.read_text(encoding="utf-8")
     match = re.search(
         r"^## Configuration \(state this exactly\)\n.*?```toml\n(?P<toml>.*?\n)```\n",
-        ticket_text,
+        doc_text,
         re.MULTILINE | re.DOTALL,
     )
-    assert match is not None, f"missing configuration TOML block in {TICKET_13}"
+    assert match is not None, f"missing configuration TOML block in {BOUNDARIES_DOC}"
     assert TACH_CONFIG.read_text(encoding="utf-8") == match.group("toml")
 
 
@@ -336,7 +357,7 @@ def test_throwaway_library_importing_cli_fails_tach_check(
     target = copy_dir / rel_path
     original = target.read_text(encoding="utf-8") if target.exists() else None
     target.write_text(
-        f"{bad_import}__version__ = '0.0.0'\n" if rel_path.endswith("__init__.py") else bad_import,
+        f"{bad_import}{original}" if original is not None else bad_import,
         encoding="utf-8",
     )
 
@@ -359,8 +380,9 @@ def test_throwaway_cli_interface_cycle_and_root_module_enforced(tmp_path: Path) 
     """Private library symbols, cli->main cycles, and stray src root imports fail `tach check`."""
     # 1. CLI importing a non-exposed private symbol from pachinko_client fails interface check.
     iface_copy = _copy_package_shape(tmp_path / "iface")
-    (iface_copy / "src" / "pachinko_client" / "cli.py").write_text(
-        "from pachinko_client import _version\n",
+    iface_cli = iface_copy / "src" / "pachinko_client" / "cli.py"
+    iface_cli.write_text(
+        f"from pachinko_client import _version\n{iface_cli.read_text(encoding='utf-8')}",
         encoding="utf-8",
     )
     iface_proc = _run_tach(iface_copy, "check")
@@ -370,8 +392,9 @@ def test_throwaway_cli_interface_cycle_and_root_module_enforced(tmp_path: Path) 
 
     # 2. cli.py importing __main__ violates declared dependencies.
     cycle_copy = _copy_package_shape(tmp_path / "cycle")
-    (cycle_copy / "src" / "pachinko_client" / "cli.py").write_text(
-        "import pachinko_client.__main__\n",
+    cycle_cli = cycle_copy / "src" / "pachinko_client" / "cli.py"
+    cycle_cli.write_text(
+        f"import pachinko_client.__main__\n{cycle_cli.read_text(encoding='utf-8')}",
         encoding="utf-8",
     )
     cycle_proc = _run_tach(cycle_copy, "check")
@@ -386,10 +409,10 @@ def test_throwaway_cli_interface_cycle_and_root_module_enforced(tmp_path: Path) 
     assert "<root>" in root_out
 
 
-def test_cli_imports_public_version_explicitly_and_expose_enforces_it(
+def test_cli_imports_exposed_symbols_explicitly_and_expose_enforces_them(
     tmp_path: Path,
 ) -> None:
-    """CLI uses explicit `from pachinko_client import __version__`, checked by tach."""
+    """CLI imports the exact exposed surface explicitly, and clearing `expose` fails tach."""
     mod = _load_check_boundaries()
     assert mod.check_cli_explicit_imports(REPO_ROOT) == []
 
@@ -403,25 +426,35 @@ def test_cli_imports_public_version_explicitly_and_expose_enforces_it(
     ]
     assert imported_whole_pkg == []
 
+    submodule_from_imports = [
+        node.module
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        and node.module is not None
+        and node.module.startswith("pachinko_client.")
+    ]
+    assert submodule_from_imports == []
+
     from_imports = [
         alias.name
         for node in ast.walk(tree)
         if isinstance(node, ast.ImportFrom) and node.module == "pachinko_client"
         for alias in node.names
     ]
-    assert from_imports == ["__version__"]
+    assert from_imports == EXPECTED_CLI_EXPORTS
 
-    # Removing __version__ from `expose` in tach.toml must fail `tach check` on the real CLI.
+    # Removing exposed symbols from `expose` in tach.toml must fail `tach check` on the real CLI.
     no_expose_copy = _copy_package_shape(tmp_path / "no-expose")
     cfg = (no_expose_copy / "tach.toml").read_text(encoding="utf-8")
     (no_expose_copy / "tach.toml").write_text(
-        cfg.replace('expose = ["__version__"]', "expose = []"),
+        mod.replace_interface_expose(cfg, []),
         encoding="utf-8",
     )
     proc = _run_tach(no_expose_copy, "check")
     combined = proc.stdout + proc.stderr
     assert proc.returncode == TACH_FAILURE_EXIT, combined
     assert "pachinko_client.__version__" in combined
+    assert "pachinko_client.PachinkoClient" in combined
 
 
 @pytest.mark.parametrize(
@@ -448,7 +481,7 @@ def test_throwaway_cli_qualified_private_access_fails_boundaries_check(
     cli_path = copy_dir / "src" / "pachinko_client" / "cli.py"
     original_cli = cli_path.read_text(encoding="utf-8")
 
-    cli_path.write_text(bad_cli_source, encoding="utf-8")
+    cli_path.write_text(f"{bad_cli_source}\n{original_cli}", encoding="utf-8")
     errors = mod.check_cli_explicit_imports(copy_dir)
     assert errors, f"expected whole-package/wildcard import failure for:\n{bad_cli_source}"
 
@@ -461,6 +494,7 @@ def test_throwaway_cli_qualified_private_access_fails_boundaries_check(
     )
     assert proc.returncode == TACH_FAILURE_EXIT
     assert "cli.py" in proc.stderr
+    assert "bypasses tach [[interfaces]]" in proc.stderr
 
     cli_path.write_text(original_cli, encoding="utf-8")
     assert mod.check_cli_explicit_imports(copy_dir) == []
@@ -511,18 +545,15 @@ def test_throwaway_undeclared_source_file_without_bad_imports_fails_membership(
 @pytest.mark.parametrize(
     ("pkg_name", "snippet"),
     [
-        ("requests", "import requests\n__version__ = '0.0.0'\n"),
-        ("pytest", "import pytest\n__version__ = '0.0.0'\n"),
-        ("trio", "import trio\n__version__ = '0.0.0'\n"),
-        ("tach", "import tach\n__version__ = '0.0.0'\n"),
-        ("click", "import click\n__version__ = '0.0.0'\n"),
-        ("rich", "import rich\n__version__ = '0.0.0'\n"),
+        ("requests", "import requests\n"),
+        ("pytest", "import pytest\n"),
+        ("trio", "import trio\n"),
+        ("tach", "import tach\n"),
+        ("click", "import click\n"),
+        ("rich", "import rich\n"),
         (
             "requests",
-            (
-                "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n"
-                "    import requests\n__version__ = '0.0.0'\n"
-            ),
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import requests\n",
         ),
     ],
 )
@@ -535,7 +566,7 @@ def test_throwaway_undeclared_third_party_import_fails_tach_check_external(
     copy_dir = _copy_package_shape(tmp_path / f"ext-{pkg_name}")
     init_file = copy_dir / "src" / "pachinko_client" / "__init__.py"
     original = init_file.read_text(encoding="utf-8")
-    init_file.write_text(snippet, encoding="utf-8")
+    init_file.write_text(f"{snippet}{original}", encoding="utf-8")
 
     fail_proc = _run_tach(copy_dir, "check-external")
     combined = fail_proc.stdout + fail_proc.stderr
@@ -547,17 +578,25 @@ def test_throwaway_undeclared_third_party_import_fails_tach_check_external(
     assert pass_proc.returncode == 0, pass_proc.stdout + pass_proc.stderr
 
 
-def test_throwaway_declared_runtime_deps_pass_even_while_unused_off(tmp_path: Path) -> None:
-    """Declared runtime deps pass when imported and while unused during bootstrap."""
-    copy_dir = _copy_package_shape(tmp_path / "runtime")
+def test_throwaway_unused_declared_runtime_dep_fails_tach_check_external(tmp_path: Path) -> None:
+    """Declared runtime dependencies pass when all used and fail when an unused dep is added."""
+    copy_dir = _copy_package_shape(tmp_path / "unused-dep")
     assert _run_tach(copy_dir, "check-external").returncode == 0
 
-    (copy_dir / "src" / "pachinko_client" / "__init__.py").write_text(
-        "import anyio\nimport httpx2\n__version__ = '0.0.0'\n",
-        encoding="utf-8",
-    )
-    used_proc = _run_tach(copy_dir, "check-external")
-    assert used_proc.returncode == 0, used_proc.stdout + used_proc.stderr
+    pyproject_path = copy_dir / "pyproject.toml"
+    original = pyproject_path.read_text(encoding="utf-8")
+    mutated = original.replace("dependencies = [", 'dependencies = [\n  "urllib3>=2.0",', 1)
+    assert mutated != original
+    pyproject_path.write_text(mutated, encoding="utf-8")
+
+    fail_proc = _run_tach(copy_dir, "check-external")
+    combined = fail_proc.stdout + fail_proc.stderr
+    assert fail_proc.returncode == TACH_FAILURE_EXIT, combined
+    assert "urllib3" in combined
+
+    pyproject_path.write_text(original, encoding="utf-8")
+    pass_proc = _run_tach(copy_dir, "check-external")
+    assert pass_proc.returncode == 0, pass_proc.stdout + pass_proc.stderr
 
 
 def test_throwaway_tach_ignore_directives_require_reason_and_forbid_unused(
@@ -566,8 +605,9 @@ def test_throwaway_tach_ignore_directives_require_reason_and_forbid_unused(
     """Missing-reason and unused `tach-ignore` directives fail; reasoned suppression passes."""
     # 1. Missing reason on internal boundary fails `tach check`.
     no_reason_copy = _copy_package_shape(tmp_path / "no-reason")
-    (no_reason_copy / "src" / "pachinko_client" / "__init__.py").write_text(
-        "# tach-ignore\nimport pachinko_client.cli\n__version__ = '0.0.0'\n",
+    no_reason_init = no_reason_copy / "src" / "pachinko_client" / "__init__.py"
+    no_reason_init.write_text(
+        f"# tach-ignore\nimport pachinko_client.cli\n{no_reason_init.read_text(encoding='utf-8')}",
         encoding="utf-8",
     )
     no_reason_proc = _run_tach(no_reason_copy, "check")
@@ -577,8 +617,9 @@ def test_throwaway_tach_ignore_directives_require_reason_and_forbid_unused(
 
     # 2. Missing reason on external dependency fails `tach check-external`.
     ext_no_reason_copy = _copy_package_shape(tmp_path / "ext-no-reason")
-    (ext_no_reason_copy / "src" / "pachinko_client" / "__init__.py").write_text(
-        "# tach-ignore\nimport requests\n__version__ = '0.0.0'\n",
+    ext_init = ext_no_reason_copy / "src" / "pachinko_client" / "__init__.py"
+    ext_init.write_text(
+        f"# tach-ignore\nimport requests\n{ext_init.read_text(encoding='utf-8')}",
         encoding="utf-8",
     )
     ext_no_reason_proc = _run_tach(ext_no_reason_copy, "check-external")
@@ -588,8 +629,8 @@ def test_throwaway_tach_ignore_directives_require_reason_and_forbid_unused(
 
     # 3. Unused tach-ignore with a reason fails `tach check`.
     unused_copy = _copy_package_shape(tmp_path / "unused")
-    (unused_copy / "src" / "pachinko_client" / "__init__.py").write_text(
-        "# tach-ignore(stale suppression)\n__version__ = '0.0.0'\n",
+    (unused_copy / "src" / "pachinko_client" / "_probe_unused_ignore.py").write_text(
+        "# tach-ignore(stale suppression)\nVALUE = 1\n",
         encoding="utf-8",
     )
     unused_proc = _run_tach(unused_copy, "check")
@@ -599,10 +640,10 @@ def test_throwaway_tach_ignore_directives_require_reason_and_forbid_unused(
 
     # 4. Reasoned tach-ignore on a suppressed line passes `tach check`.
     valid_copy = _copy_package_shape(tmp_path / "valid-ignore")
-    (valid_copy / "src" / "pachinko_client" / "__init__.py").write_text(
+    valid_init = valid_copy / "src" / "pachinko_client" / "__init__.py"
+    valid_init.write_text(
         "# tach-ignore(explicit test exception)\n"
-        "import pachinko_client.cli\n"
-        "__version__ = '0.0.0'\n",
+        f"import pachinko_client.cli\n{valid_init.read_text(encoding='utf-8')}",
         encoding="utf-8",
     )
     valid_proc = _run_tach(valid_copy, "check")
@@ -610,43 +651,120 @@ def test_throwaway_tach_ignore_directives_require_reason_and_forbid_unused(
 
 
 @pytest.mark.parametrize(
-    ("target_fragment", "replacement_fragment"),
+    ("label", "target_fragment", "replacement_fragment", "expose_override"),
     [
-        ('exclude = ["**/__pycache__"', 'exclude = ["src/", "**/__pycache__"'),
-        ("depends_on = []", 'depends_on = ["pachinko_client.cli"]'),
-        ("ignore_type_checking_imports = false", "ignore_type_checking_imports = true"),
-        ('expose = ["__version__"]', 'expose = ["__version__", "_version"]'),
-        ('expose = ["__version__"]', "expose = []"),
-        ('root_module = "forbid"', 'root_module = "ignore"'),
-        ('unused_ignore_directives = "error"', 'unused_ignore_directives = "warn"'),
         (
+            "exclude-src",
+            'exclude = ["**/__pycache__"',
+            'exclude = ["src/", "**/__pycache__"',
+            None,
+        ),
+        (
+            "depends-on-cli",
+            "depends_on = []",
+            'depends_on = ["pachinko_client.cli"]',
+            None,
+        ),
+        (
+            "ignore-type-checking",
+            "ignore_type_checking_imports = false",
+            "ignore_type_checking_imports = true",
+            None,
+        ),
+        ("expose-private", None, None, [*EXPECTED_CLI_EXPORTS, "_version"]),
+        ("expose-empty", None, None, []),
+        ("root-module-ignore", 'root_module = "forbid"', 'root_module = "ignore"', None),
+        (
+            "unused-ignore-warn",
+            'unused_ignore_directives = "error"',
+            'unused_ignore_directives = "warn"',
+            None,
+        ),
+        (
+            "require-reason-warn",
             'require_ignore_directive_reasons = "error"',
             'require_ignore_directive_reasons = "warn"',
+            None,
+        ),
+        (
+            "unused-external-off",
+            'unused_external_dependencies = "error"',
+            'unused_external_dependencies = "off"',
+            None,
+        ),
+        (
+            "unused-external-warn",
+            'unused_external_dependencies = "error"',
+            'unused_external_dependencies = "warn"',
+            None,
         ),
     ],
 )
 def test_positive_controls_fail_when_tach_config_is_weakened(
     tmp_path: Path,
-    target_fragment: str,
-    replacement_fragment: str,
+    label: str,
+    target_fragment: str | None,
+    replacement_fragment: str | None,
+    expose_override: list[str] | None,
 ) -> None:
-    """Weakening any boundary or ignore rule in tach.toml causes positive controls to fail."""
+    """Weakening any boundary, interface, or external-dep rule fails positive controls."""
     mod = _load_check_boundaries()
-    mini_repo = _copy_package_shape(tmp_path / "mini")
+    mini_repo = _copy_package_shape(tmp_path / f"mini-{label}")
     tach_bin = _tach_bin()
 
     assert mod.check_positive_controls(tach_bin, mini_repo) == []
 
     cfg_path = mini_repo / "tach.toml"
     original_cfg = cfg_path.read_text(encoding="utf-8")
-    assert target_fragment in original_cfg
-    cfg_path.write_text(
-        original_cfg.replace(target_fragment, replacement_fragment),
-        encoding="utf-8",
-    )
+    if expose_override is not None:
+        weakened_cfg = mod.replace_interface_expose(original_cfg, expose_override)
+    else:
+        assert target_fragment is not None
+        assert replacement_fragment is not None
+        assert target_fragment in original_cfg
+        weakened_cfg = original_cfg.replace(target_fragment, replacement_fragment)
+    assert weakened_cfg != original_cfg
+    cfg_path.write_text(weakened_cfg, encoding="utf-8")
 
     errors = mod.check_positive_controls(tach_bin, mini_repo)
-    assert errors, f"weakening {target_fragment!r} -> {replacement_fragment!r} went undetected"
+    assert errors, f"weakening {label!r} went undetected"
+
+
+def test_positive_controls_catch_multiline_empty_interface_expose(tmp_path: Path) -> None:
+    """Multi-line empty `expose` array is caught by tomllib parsing in positive controls."""
+    mod = _load_check_boundaries()
+    mini_repo = _copy_package_shape(tmp_path / "mini-multiline-empty-expose")
+    tach_bin = _tach_bin()
+
+    cfg_path = mini_repo / "tach.toml"
+    original_cfg = cfg_path.read_text(encoding="utf-8")
+    emptied_one_line = mod.replace_interface_expose(original_cfg, [])
+    multiline_empty = emptied_one_line.replace("expose = []", "expose = [\n]", 1)
+    assert multiline_empty != emptied_one_line
+    cfg_path.write_text(multiline_empty, encoding="utf-8")
+
+    errors = mod.check_positive_controls(tach_bin, mini_repo)
+    assert any("non-empty [[interfaces]] expose" in err for err in errors), errors
+
+
+def test_replace_interface_expose_rejects_misplaced_interface_or_bracket_entry() -> None:
+    """`replace_interface_expose` re-parses via tomllib and rejects wrong blocks or `]` entries."""
+    mod = _load_check_boundaries()
+    original_cfg = TACH_CONFIG.read_text(encoding="utf-8")
+
+    # Another [[interfaces]] block placed first must not be silently mutated.
+    other_first = original_cfg.replace(
+        "[[interfaces]]",
+        '[[interfaces]]\nfrom = ["other_pkg"]\nexpose = ["foo"]\n\n[[interfaces]]',
+        1,
+    )
+    with pytest.raises(ValueError, match=r"tach\.toml"):
+        mod.replace_interface_expose(other_first, [])
+
+    # An entry containing `]` breaks the naive bracket slice and must fail re-parse.
+    bracket_entry = mod.replace_interface_expose(original_cfg, ["__version__", "bad]name"])
+    with pytest.raises(ValueError, match=r"tach\.toml"):
+        mod.replace_interface_expose(bracket_entry, [])
 
 
 def _extract_hook_block(config_text: str, hook_id: str) -> dict[str, str]:

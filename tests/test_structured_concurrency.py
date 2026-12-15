@@ -97,6 +97,7 @@ def _write_proxy_conftest(directory: Path) -> None:
         "assert spec is not None and spec.loader is not None\n"
         "mod = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(mod)\n"
+        "pytest_generate_tests = mod.pytest_generate_tests\n"
         "pytest_collection_finish = mod.pytest_collection_finish\n"
         "pytest_deselected = mod.pytest_deselected\n"
         "pytest_fixture_setup = mod.pytest_fixture_setup\n"
@@ -122,6 +123,12 @@ def test_no_anyio_run_outside_cli_module() -> None:
     """AST scan ensures `anyio.run` is never called outside `src/pachinko_client/cli.py`."""
     violations = find_disallowed_anyio_run_calls(_repo_python_files())
     assert violations == []
+
+
+def test_cli_module_has_single_anyio_run_call_site() -> None:
+    """`src/pachinko_client/cli.py` routes async CLI execution through one `anyio.run` call."""
+    calls = _scan_file_for_anyio_run(CLI_MODULE)
+    assert len(calls) == 1, calls
 
 
 @pytest.mark.parametrize(
@@ -241,6 +248,568 @@ def test_suite_fails_when_one_backend_is_skipped(tmp_path: Path) -> None:
     proc = _run_pytest_on(tmp_path)
     assert proc.returncode != 0
     assert "trio" in proc.stdout + proc.stderr
+
+
+def test_suite_handles_parametrized_async_tests_across_both_backends(tmp_path: Path) -> None:
+    """Parametrized async tests pass when both backends run and fail if one row skips trio."""
+    _write_proxy_conftest(tmp_path)
+    good = tmp_path / "test_param_good.py"
+    good.write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('val', [1, 2])\n"
+        "async def test_param(val: int, anyio_backend_name: str) -> None:\n"
+        "    assert val in {1, 2}\n"
+        "    assert anyio_backend_name in {'asyncio', 'trio'}\n",
+        encoding="utf-8",
+    )
+    proc_good = _run_pytest_on(good)
+    assert proc_good.returncode == 0, f"{proc_good.stdout}\n{proc_good.stderr}"
+
+    bad = tmp_path / "test_param_skip.py"
+    bad.write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('val', [1, 2])\n"
+        "async def test_param_skip(val: int, anyio_backend_name: str) -> None:\n"
+        "    if val == 2 and anyio_backend_name == 'trio':\n"
+        "        pytest.skip('skipping trio on row 2')\n",
+        encoding="utf-8",
+    )
+    proc_bad = _run_pytest_on(bad)
+    assert proc_bad.returncode != 0
+    assert "trio" in proc_bad.stdout + proc_bad.stderr
+
+
+def test_suite_fails_when_equal_repr_parametrized_row_skips_one_backend(tmp_path: Path) -> None:
+    """Two parametrized rows with identical repr() keep distinct keys so skipping one fails."""
+    _write_proxy_conftest(tmp_path)
+    bad = tmp_path / "test_same_repr.py"
+    bad.write_text(
+        "import pytest\n\n"
+        "class SameRepr:\n"
+        "    def __init__(self, val: int) -> None:\n"
+        "        self.val = val\n"
+        "    def __repr__(self) -> str:\n"
+        "        return 'SAME'\n\n"
+        "@pytest.mark.parametrize('obj', [SameRepr(1), SameRepr(2)])\n"
+        "async def test_equal_repr(obj: SameRepr, anyio_backend_name: str) -> None:\n"
+        "    if obj.val == 2 and anyio_backend_name == 'trio':\n"
+        "        pytest.skip('skipping trio on second equal-repr row')\n",
+        encoding="utf-8",
+    )
+    proc = _run_pytest_on(bad)
+    assert proc.returncode != 0
+    assert "trio" in proc.stdout + proc.stderr
+
+
+def test_suite_fails_on_ambiguous_hyphen_and_asyncio_prefixed_param_ids(tmp_path: Path) -> None:
+    """Hyphen collisions (`('a-b','c')` vs `('a','b-c')`) and `asyncio-` IDs cannot mask skips."""
+    _write_proxy_conftest(tmp_path)
+
+    hyphen_dir = tmp_path / "hyphen"
+    hyphen_dir.mkdir()
+    _write_proxy_conftest(hyphen_dir)
+    (hyphen_dir / "test_hyphen.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize(('left', 'right'), [('a-b', 'c'), ('a', 'b-c')])\n"
+        "async def test_hyphen(left: str, right: str, anyio_backend_name: str) -> None:\n"
+        "    if left == 'a' and right == 'b-c' and anyio_backend_name == 'trio':\n"
+        "        pytest.skip('skipping colliding hyphen row on trio')\n",
+        encoding="utf-8",
+    )
+    proc_hyphen = _run_pytest_on(hyphen_dir)
+    assert proc_hyphen.returncode != 0
+    assert "trio" in proc_hyphen.stdout + proc_hyphen.stderr
+
+    prefix_dir = tmp_path / "prefix"
+    prefix_dir.mkdir()
+    _write_proxy_conftest(prefix_dir)
+    (prefix_dir / "test_prefix.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('label', ['asyncio-x', 'x'])\n"
+        "async def test_prefix(label: str, anyio_backend_name: str) -> None:\n"
+        "    if label == 'asyncio-x' and anyio_backend_name == 'asyncio':\n"
+        "        pytest.skip('skipping asyncio-prefixed row on asyncio')\n",
+        encoding="utf-8",
+    )
+    proc_prefix = _run_pytest_on(prefix_dir)
+    assert proc_prefix.returncode != 0
+    assert "asyncio" in proc_prefix.stdout + proc_prefix.stderr
+
+    good_dir = tmp_path / "both_good"
+    good_dir.mkdir()
+    _write_proxy_conftest(good_dir)
+    (good_dir / "test_both_good.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize(('left', 'right'), [('a-b', 'c'), ('a', 'b-c')])\n"
+        "async def test_hyphen_ok(left: str, right: str) -> None:\n"
+        "    assert left and right\n\n"
+        "@pytest.mark.parametrize('label', ['asyncio-x', 'x'])\n"
+        "async def test_prefix_ok(label: str) -> None:\n"
+        "    assert label\n",
+        encoding="utf-8",
+    )
+    proc_good = _run_pytest_on(good_dir)
+    assert proc_good.returncode == 0, f"{proc_good.stdout}\n{proc_good.stderr}"
+
+    unbalanced_dir = tmp_path / "unbalanced"
+    unbalanced_dir.mkdir()
+    _write_proxy_conftest(unbalanced_dir)
+    conftest_path = unbalanced_dir / "conftest.py"
+    conftest_path.write_text(
+        conftest_path.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    items[:] = [it for it in items if '[trio' not in it.nodeid]\n",
+        encoding="utf-8",
+    )
+    (unbalanced_dir / "test_unbalanced.py").write_text(
+        "async def test_only_asyncio_collected() -> None:\n    assert True\n",
+        encoding="utf-8",
+    )
+    proc_unbalanced = _run_pytest_on(unbalanced_dir)
+    assert proc_unbalanced.returncode != 0
+    assert "unbalanced backend counts" in proc_unbalanced.stdout + proc_unbalanced.stderr
+
+    mismatched_dir = tmp_path / "mismatched_rows"
+    mismatched_dir.mkdir()
+    _write_proxy_conftest(mismatched_dir)
+    mismatch_conftest = mismatched_dir / "conftest.py"
+    mismatch_conftest.write_text(
+        mismatch_conftest.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if it.nodeid.endswith('[asyncio-1]') or it.nodeid.endswith('[trio-2]')\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    (mismatched_dir / "test_mismatched.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('val', [1, 2])\n"
+        "async def test_skewed(val: int) -> None:\n"
+        "    assert val in {1, 2}\n",
+        encoding="utf-8",
+    )
+    proc_mismatched = _run_pytest_on(mismatched_dir)
+    assert proc_mismatched.returncode != 0
+    assert "mismatched backend rows" in proc_mismatched.stdout + proc_mismatched.stderr
+
+
+def test_equal_value_param_rows_and_stacked_ids_are_distinguished_by_index(
+    tmp_path: Path,
+) -> None:
+    """Rows sharing a value (cold/warm) and unrecorded callspecs are caught by generation index."""
+    skewed_dir = tmp_path / "cold_warm_skewed"
+    skewed_dir.mkdir()
+    _write_proxy_conftest(skewed_dir)
+    skewed_conftest = skewed_dir / "conftest.py"
+    skewed_conftest.write_text(
+        skewed_conftest.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if it.nodeid.endswith('[asyncio-cold]') or it.nodeid.endswith('[trio-warm]')\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    (skewed_dir / "test_cold_warm.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize(\n"
+        "    'val',\n"
+        "    [pytest.param(1, id='cold'), pytest.param(1, id='warm')],\n"
+        ")\n"
+        "async def test_equal_val(val: int) -> None:\n"
+        "    assert val == 1\n",
+        encoding="utf-8",
+    )
+    proc_skewed = _run_pytest_on(skewed_dir)
+    assert proc_skewed.returncode != 0
+    assert "mismatched backend rows" in proc_skewed.stdout + proc_skewed.stderr
+
+    stacked_dir = tmp_path / "stacked_ok"
+    stacked_dir.mkdir()
+    _write_proxy_conftest(stacked_dir)
+    (stacked_dir / "test_stacked.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('a', [pytest.param(1, id='cold'), pytest.param(1, id='warm')])\n"
+        "@pytest.mark.parametrize(\n"
+        "    'b',\n"
+        "    [\n"
+        "        pytest.param('t', id='trio'),\n"
+        "        pytest.param('ax', id='asyncio-x'),\n"
+        "        pytest.param('c', id='cold'),\n"
+        "        pytest.param('w', id='warm'),\n"
+        "    ],\n"
+        ")\n"
+        "async def test_stacked(a: int, b: str) -> None:\n"
+        "    assert a == 1 and b\n",
+        encoding="utf-8",
+    )
+    proc_stacked = _run_pytest_on(stacked_dir)
+    assert proc_stacked.returncode == 0, f"{proc_stacked.stdout}\n{proc_stacked.stderr}"
+
+    unrecorded_dir = tmp_path / "unrecorded_callspec"
+    unrecorded_dir.mkdir()
+    _write_proxy_conftest(unrecorded_dir)
+    unrecorded_conftest = unrecorded_dir / "conftest.py"
+    unrecorded_conftest.write_text(
+        unrecorded_conftest.read_text(encoding="utf-8")
+        + "\n"
+        + "import copy\n\n"
+        + "def pytest_itemcollected(item):\n"
+        + "    if hasattr(item, 'callspec'):\n"
+        + "        item.callspec = copy.copy(item.callspec)\n",
+        encoding="utf-8",
+    )
+    (unrecorded_dir / "test_unrecorded.py").write_text(
+        "async def test_copied_callspec() -> None:\n    assert True\n",
+        encoding="utf-8",
+    )
+    proc_unrecorded = _run_pytest_on(unrecorded_dir)
+    unrecorded_output = proc_unrecorded.stdout + proc_unrecorded.stderr
+    assert proc_unrecorded.returncode != 0
+    assert "INTERNALERROR" not in unrecorded_output
+    assert "has no parameter rows recorded at generation" in unrecorded_output
+
+
+_SESSION_FIXTURES_AC = (
+    "import pytest\n\n"
+    "@pytest.fixture(scope='session', params=['asyncio', 'cold'])\n"
+    "def first(request: pytest.FixtureRequest) -> str:\n"
+    "    return str(request.param)\n\n"
+    "@pytest.fixture(scope='session', params=['cold', 'asyncio'])\n"
+    "def second(request: pytest.FixtureRequest) -> str:\n"
+    "    return str(request.param)\n\n"
+    "async def test_pair(first: str, second: str) -> None:\n"
+    "    assert first and second\n"
+)
+
+
+def test_session_fixtures_asyncio_cold_valid_product_passes(tmp_path: Path) -> None:
+    """Valid full product first=[asyncio, cold], second=[cold, asyncio] passes."""
+    _write_proxy_conftest(tmp_path)
+    (tmp_path / "test_valid_ac.py").write_text(_SESSION_FIXTURES_AC, encoding="utf-8")
+    proc = _run_pytest_on(tmp_path)
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+
+def test_session_fixtures_asyncio_cold_skewed_subset_fails_mismatched_rows(
+    tmp_path: Path,
+) -> None:
+    """Keeping only [asyncio-cold-asyncio] and [cold-asyncio-trio] fails with mismatched rows."""
+    _write_proxy_conftest(tmp_path)
+    conftest_path = tmp_path / "conftest.py"
+    conftest_path.write_text(
+        conftest_path.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if it.nodeid.endswith('[asyncio-cold-asyncio]')\n"
+        + "        or it.nodeid.endswith('[cold-asyncio-trio]')\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_skewed_ac.py").write_text(_SESSION_FIXTURES_AC, encoding="utf-8")
+    proc = _run_pytest_on(tmp_path)
+    assert proc.returncode != 0, f"{proc.stdout}\n{proc.stderr}"
+    assert "mismatched backend rows" in proc.stdout + proc.stderr
+
+
+def test_session_fixtures_asyncio_trio_valid_product_passes(tmp_path: Path) -> None:
+    """Valid full product first=[asyncio, trio], second=[trio, asyncio] passes."""
+    _write_proxy_conftest(tmp_path)
+    (tmp_path / "test_valid_at.py").write_text(
+        "import pytest\n\n"
+        "@pytest.fixture(scope='session', params=['asyncio', 'trio'])\n"
+        "def first(request: pytest.FixtureRequest) -> str:\n"
+        "    return str(request.param)\n\n"
+        "@pytest.fixture(scope='session', params=['trio', 'asyncio'])\n"
+        "def second(request: pytest.FixtureRequest) -> str:\n"
+        "    return str(request.param)\n\n"
+        "async def test_pair(first: str, second: str) -> None:\n"
+        "    assert first and second\n",
+        encoding="utf-8",
+    )
+    proc = _run_pytest_on(tmp_path)
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+
+def test_session_fixtures_backend_matching_skewed_subset_fails_mismatched_rows(
+    tmp_path: Path,
+) -> None:
+    """Keeping only [asyncio-a-asyncio] and [trio-a-trio] fails with mismatched backend rows."""
+    _write_proxy_conftest(tmp_path)
+    conftest_path = tmp_path / "conftest.py"
+    conftest_path.write_text(
+        conftest_path.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if it.nodeid.endswith('[asyncio-a-asyncio]')\n"
+        + "        or it.nodeid.endswith('[trio-a-trio]')\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_skewed_at.py").write_text(
+        "import pytest\n\n"
+        "@pytest.fixture(scope='session', params=['asyncio', 'trio'])\n"
+        "def first(request: pytest.FixtureRequest) -> str:\n"
+        "    return str(request.param)\n\n"
+        "@pytest.fixture(scope='session', params=['a', 'b'])\n"
+        "def second(request: pytest.FixtureRequest) -> str:\n"
+        "    return str(request.param)\n\n"
+        "async def test_pair(first: str, second: str) -> None:\n"
+        "    assert first and second\n",
+        encoding="utf-8",
+    )
+    proc = _run_pytest_on(tmp_path)
+    assert proc.returncode != 0, f"{proc.stdout}\n{proc.stderr}"
+    assert "mismatched backend rows" in proc.stdout + proc.stderr
+
+
+def test_hidden_param_session_and_function_skew_fails_mismatched_rows(tmp_path: Path) -> None:
+    """Skew across session fixture + function parametrize with HIDDEN_PARAM fails."""
+    _write_proxy_conftest(tmp_path)
+    conftest_path = tmp_path / "conftest.py"
+    conftest_path.write_text(
+        conftest_path.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    keep = {('asyncio', 'show', 'hide'), ('trio', 'hide', 'show')}\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if (\n"
+        + "            it.callspec.params['anyio_backend'],\n"
+        + "            it.callspec.params['first'],\n"
+        + "            it.callspec.params['second'],\n"
+        + "        ) in keep\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_hidden_skew_1.py").write_text(
+        "import pytest\n\n"
+        "@pytest.fixture(\n"
+        "    scope='session',\n"
+        "    params=[\n"
+        "        pytest.param('show', id='asyncio'),\n"
+        "        pytest.param('hide', id=pytest.HIDDEN_PARAM),\n"
+        "    ],\n"
+        ")\n"
+        "def first(request: pytest.FixtureRequest) -> str:\n"
+        "    return str(request.param)\n\n"
+        "@pytest.mark.parametrize(\n"
+        "    'second',\n"
+        "    [\n"
+        "        pytest.param('show', id='asyncio'),\n"
+        "        pytest.param('hide', id=pytest.HIDDEN_PARAM),\n"
+        "    ],\n"
+        ")\n"
+        "async def test_pair(first: str, second: str) -> None:\n"
+        "    assert first and second\n",
+        encoding="utf-8",
+    )
+    proc = _run_pytest_on(tmp_path)
+    assert proc.returncode != 0, f"{proc.stdout}\n{proc.stderr}"
+    assert "mismatched backend rows" in proc.stdout + proc.stderr
+
+
+def test_hidden_param_stacked_parametrize_skew_fails_mismatched_rows(tmp_path: Path) -> None:
+    """Skew across two stacked parametrize marks with HIDDEN_PARAM fails."""
+    _write_proxy_conftest(tmp_path)
+    conftest_path = tmp_path / "conftest.py"
+    conftest_path.write_text(
+        conftest_path.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    keep = {('asyncio', 1, 10), ('trio', 2, 20)}\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if (\n"
+        + "            it.callspec.params['anyio_backend'],\n"
+        + "            it.callspec.params['a'],\n"
+        + "            it.callspec.params['b'],\n"
+        + "        ) in keep\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_hidden_skew_2.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize(\n"
+        "    'a',\n"
+        "    [pytest.param(1, id=pytest.HIDDEN_PARAM), pytest.param(2, id='same')],\n"
+        ")\n"
+        "@pytest.mark.parametrize(\n"
+        "    'b',\n"
+        "    [pytest.param(10, id='same'), pytest.param(20, id=pytest.HIDDEN_PARAM)],\n"
+        ")\n"
+        "async def test_stacked_hidden(a: int, b: int) -> None:\n"
+        "    assert a and b\n",
+        encoding="utf-8",
+    )
+    proc = _run_pytest_on(tmp_path)
+    assert proc.returncode != 0, f"{proc.stdout}\n{proc.stderr}"
+    assert "mismatched backend rows" in proc.stdout + proc.stderr
+
+
+def test_hidden_param_valid_parametrize_and_session_fixture_pass(tmp_path: Path) -> None:
+    """Valid parametrize and session fixture rows using pytest.HIDDEN_PARAM pass."""
+    param_dir = tmp_path / "hidden_param_ok"
+    param_dir.mkdir()
+    _write_proxy_conftest(param_dir)
+    (param_dir / "test_hidden_param_ok.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize(\n"
+        "    'v',\n"
+        "    [pytest.param(0, id=pytest.HIDDEN_PARAM), pytest.param(1, id='visible')],\n"
+        ")\n"
+        "async def test_hidden_param(v: int) -> None:\n"
+        "    assert v in {0, 1}\n",
+        encoding="utf-8",
+    )
+    proc_param = _run_pytest_on(param_dir)
+    assert proc_param.returncode == 0, f"{proc_param.stdout}\n{proc_param.stderr}"
+
+    fixture_dir = tmp_path / "hidden_fixture_ok"
+    fixture_dir.mkdir()
+    _write_proxy_conftest(fixture_dir)
+    (fixture_dir / "test_hidden_fixture_ok.py").write_text(
+        "import pytest\n\n"
+        "@pytest.fixture(\n"
+        "    scope='session',\n"
+        "    params=[\n"
+        "        pytest.param('h', id=pytest.HIDDEN_PARAM),\n"
+        "        pytest.param('v', id='visible'),\n"
+        "    ],\n"
+        ")\n"
+        "def mode(request: pytest.FixtureRequest) -> str:\n"
+        "    return str(request.param)\n\n"
+        "async def test_hidden_fixture(mode: str) -> None:\n"
+        "    assert mode in {'h', 'v'}\n",
+        encoding="utf-8",
+    )
+    proc_fixture = _run_pytest_on(fixture_dir)
+    assert proc_fixture.returncode == 0, f"{proc_fixture.stdout}\n{proc_fixture.stderr}"
+
+
+def test_module_pytest_generate_tests_valid_passes_and_skewed_fails(tmp_path: Path) -> None:
+    """Module-level pytest_generate_tests with duplicate values passes full and fails skewed."""
+    gen_test_source = (
+        "import pytest\n\n"
+        "def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:\n"
+        "    if 'v' in metafunc.fixturenames:\n"
+        "        metafunc.parametrize('v', [1, 1, 2])\n\n"
+        "async def test_generated(v: int) -> None:\n"
+        "    assert v in {1, 2}\n"
+    )
+
+    valid_dir = tmp_path / "gen_valid"
+    valid_dir.mkdir()
+    _write_proxy_conftest(valid_dir)
+    (valid_dir / "test_gen_valid.py").write_text(gen_test_source, encoding="utf-8")
+    proc_valid = _run_pytest_on(valid_dir)
+    assert proc_valid.returncode == 0, f"{proc_valid.stdout}\n{proc_valid.stderr}"
+
+    skewed_dir = tmp_path / "gen_skewed"
+    skewed_dir.mkdir()
+    _write_proxy_conftest(skewed_dir)
+    skewed_conftest = skewed_dir / "conftest.py"
+    skewed_conftest.write_text(
+        skewed_conftest.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if it.nodeid.endswith('[1_0-asyncio]') or it.nodeid.endswith('[1_1-trio]')\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    (skewed_dir / "test_gen_skewed.py").write_text(gen_test_source, encoding="utf-8")
+    proc_skewed = _run_pytest_on(skewed_dir)
+    assert proc_skewed.returncode != 0, f"{proc_skewed.stdout}\n{proc_skewed.stderr}"
+    assert "mismatched backend rows" in proc_skewed.stdout + proc_skewed.stderr
+
+
+def test_separate_generations_with_keep_duplicates_are_balanced_independently(
+    tmp_path: Path,
+) -> None:
+    """Duplicate collections of one file balance each pytest_generate_tests generation alone."""
+    dup_source = (
+        "import itertools\n"
+        "import pytest\n\n"
+        "_COUNTER = itertools.count(1)\n\n"
+        "def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:\n"
+        "    if 'value' in metafunc.fixturenames:\n"
+        "        metafunc.parametrize('value', [next(_COUNTER)])\n\n"
+        "async def test_gen_counter(value: int) -> None:\n"
+        "    assert value >= 1\n"
+    )
+
+    valid_dir = tmp_path / "dup_valid"
+    valid_dir.mkdir()
+    _write_proxy_conftest(valid_dir)
+    valid_file = valid_dir / "test_dup.py"
+    valid_file.write_text(dup_source, encoding="utf-8")
+    proc_valid = _run_pytest_on(valid_file, "--keep-duplicates", str(valid_file))
+    assert proc_valid.returncode == 0, f"{proc_valid.stdout}\n{proc_valid.stderr}"
+    assert "4 passed" in proc_valid.stdout
+
+    skewed_dir = tmp_path / "dup_skewed"
+    skewed_dir.mkdir()
+    _write_proxy_conftest(skewed_dir)
+    skewed_conftest = skewed_dir / "conftest.py"
+    skewed_conftest.write_text(
+        skewed_conftest.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    keep = {('asyncio', 1), ('trio', 2)}\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if (\n"
+        + "            it.callspec.params['anyio_backend'],\n"
+        + "            it.callspec.params['value'],\n"
+        + "        ) in keep\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    skewed_file = skewed_dir / "test_dup.py"
+    skewed_file.write_text(dup_source, encoding="utf-8")
+    proc_skewed = _run_pytest_on(skewed_file, "--keep-duplicates", str(skewed_file))
+    assert proc_skewed.returncode != 0, f"{proc_skewed.stdout}\n{proc_skewed.stderr}"
+    assert "unbalanced backend counts" in proc_skewed.stdout + proc_skewed.stderr
+
+
+def test_metafunc_parametrize_anyio_backend_name_skew_fails_mismatched_rows(
+    tmp_path: Path,
+) -> None:
+    """Parametrizing anyio_backend_name indirectly cannot hide a backend row skew."""
+    _write_proxy_conftest(tmp_path)
+    conftest_path = tmp_path / "conftest.py"
+    conftest_path.write_text(
+        conftest_path.read_text(encoding="utf-8")
+        + "\n"
+        + "def pytest_collection_modifyitems(items):\n"
+        + "    items[:] = [\n"
+        + "        it for it in items\n"
+        + "        if it.nodeid.endswith('[a-asyncio]') or it.nodeid.endswith('[b-trio]')\n"
+        + "    ]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_backend_name_param.py").write_text(
+        "import pytest\n\n"
+        "def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:\n"
+        "    if 'anyio_backend_name' in metafunc.fixturenames:\n"
+        "        metafunc.parametrize('anyio_backend_name', ['a', 'b'], indirect=True)\n\n"
+        "async def test_uses_name(anyio_backend_name: str) -> None:\n"
+        "    assert anyio_backend_name in {'asyncio', 'trio'}\n",
+        encoding="utf-8",
+    )
+    proc = _run_pytest_on(tmp_path)
+    assert proc.returncode != 0, f"{proc.stdout}\n{proc.stderr}"
+    assert "mismatched backend rows" in proc.stdout + proc.stderr
 
 
 @pytest.mark.parametrize(

@@ -61,9 +61,41 @@ def test_import_pachinko_client_does_not_load_cli_stack(imported: dict[str, obje
     assert loaded == []
 
 
-def test_public_api_exports_only_version(imported: dict[str, object]) -> None:
-    """`pachinko_client.__all__` lists only `__version__`."""
-    assert imported["all"] == ["__version__"]
+EXPECTED_PUBLIC_ALL: list[str] = [
+    "DEFAULT_TIMEOUT",
+    "BadRequestError",
+    "BodyTooLargeError",
+    "ClientClosedError",
+    "ClientTimeout",
+    "EqualRankError",
+    "HealthStatus",
+    "InvalidArgumentError",
+    "LeaseId",
+    "LeaseNotActiveError",
+    "LeaseNotYoursError",
+    "MarkConflictError",
+    "NotReadyError",
+    "PachinkoClient",
+    "PachinkoError",
+    "PayloadTooLargeError",
+    "ProtocolError",
+    "PullTimeoutError",
+    "ReadinessStatus",
+    "RecordNotHeldError",
+    "RefusalError",
+    "RequestTimeoutError",
+    "TooManyRowsError",
+    "TransportError",
+    "TransportTimeoutError",
+    "__version__",
+    "decode_payload",
+    "encode_payload",
+]
+
+
+def test_public_api_exports_expected_surface(imported: dict[str, object]) -> None:
+    """`pachinko_client.__all__` exports the exact ticket 03 public surface."""
+    assert imported["all"] == EXPECTED_PUBLIC_ALL
     assert imported["all_type"] == "list"
 
 

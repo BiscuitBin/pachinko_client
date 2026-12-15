@@ -4,6 +4,7 @@
 
 import argparse
 import ast
+import re
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,79 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_FAILURE_EXIT = 1
 PYTHON_SUFFIXES: frozenset[str] = frozenset({".py", ".pyi"})
+_INTERFACE_EXPOSE_RE = re.compile(r"(?ms)(^\[\[interfaces\]\]\n.*?^expose\s*=\s*)\[.*?\]")
+
+
+def _extract_client_expose_and_rest(
+    cfg_text: str,
+) -> tuple[list[str], dict[str, object]]:
+    """Parse `tach.toml` via `tomllib`, returning `(client_expose, rest_of_config)`."""
+    try:
+        parsed = tomllib.loads(cfg_text)
+    except tomllib.TOMLDecodeError as exc:
+        msg = f"boundaries: invalid TOML in tach.toml: {exc}"
+        raise ValueError(msg) from exc
+    raw_interfaces = parsed.get("interfaces")
+    if not isinstance(raw_interfaces, list) or not raw_interfaces:
+        msg = "boundaries: could not locate [[interfaces]] section in tach.toml"
+        raise ValueError(msg)
+    found_expose: list[str] | None = None
+    stripped_interfaces: list[object] = []
+    for entry in raw_interfaces:
+        if not isinstance(entry, dict):
+            stripped_interfaces.append(entry)
+            continue
+        from_modules = entry.get("from")
+        if (
+            found_expose is None
+            and isinstance(from_modules, list)
+            and "pachinko_client" in from_modules
+        ):
+            expose = entry.get("expose")
+            if not isinstance(expose, list) or not all(isinstance(item, str) for item in expose):
+                msg = "boundaries: [[interfaces]] expose must be a list of strings in tach.toml"
+                raise ValueError(msg)
+            found_expose = list(expose)
+            stripped_entry = {k: v for k, v in entry.items() if k != "expose"}
+            stripped_interfaces.append(stripped_entry)
+        else:
+            stripped_interfaces.append(entry)
+    if found_expose is None:
+        msg = "boundaries: could not locate [[interfaces]] entry for pachinko_client in tach.toml"
+        raise ValueError(msg)
+    rest = dict(parsed)
+    rest["interfaces"] = stripped_interfaces
+    return found_expose, rest
+
+
+def replace_interface_expose(
+    cfg_text: str,
+    new_expose: list[str],
+    *,
+    require_version: bool = False,
+) -> str:
+    """Parse `tach.toml` `[[interfaces]]`, rewrite `expose`, and verify via `tomllib`."""
+    current_expose, before_rest = _extract_client_expose_and_rest(cfg_text)
+    if require_version and (not current_expose or "__version__" not in current_expose):
+        msg = (
+            "boundaries: positive control expected non-empty [[interfaces]] expose list "
+            "containing '__version__'"
+        )
+        raise ValueError(msg)
+    if not new_expose:
+        rendered = "[]"
+    else:
+        items = "\n".join(f'  "{name}",' for name in new_expose)
+        rendered = f"[\n{items}\n]"
+    updated, count = _INTERFACE_EXPOSE_RE.subn(rf"\g<1>{rendered}", cfg_text, count=1)
+    if count != 1:
+        msg = "boundaries: could not locate [[interfaces]] expose array in tach.toml"
+        raise ValueError(msg)
+    after_expose, after_rest = _extract_client_expose_and_rest(updated)
+    if after_expose != new_expose or after_rest != before_rest:
+        msg = "boundaries: rewriting [[interfaces]] expose altered unexpected tach.toml content"
+        raise ValueError(msg)
+    return updated
 
 
 def _require_tach() -> str:
@@ -235,8 +309,9 @@ def _check_required_files(repo_root: Path) -> list[str]:
 def _control_library_imports_cli(tach_bin: str, repo_root: Path, base_tmp: Path) -> list[str]:
     """Verify a library module importing the CLI fails `tach check` with a layer error."""
     copy_dir = _prepare_throwaway(repo_root, base_tmp / "lib-imports-cli")
-    (copy_dir / "src" / "pachinko_client" / "__init__.py").write_text(
-        "import pachinko_client.cli\n__version__ = '0.0.0'\n",
+    init_path = copy_dir / "src" / "pachinko_client" / "__init__.py"
+    init_path.write_text(
+        f"import pachinko_client.cli\n{init_path.read_text(encoding='utf-8')}",
         encoding="utf-8",
     )
     rc, output = _run_tach(tach_bin, copy_dir, "check")
@@ -275,8 +350,9 @@ def _control_interface_enforcement(tach_bin: str, repo_root: Path, base_tmp: Pat
     errors: list[str] = []
 
     priv_copy = _prepare_throwaway(repo_root, base_tmp / "interface-private")
-    (priv_copy / "src" / "pachinko_client" / "cli.py").write_text(
-        "from pachinko_client import _version\n",
+    priv_cli = priv_copy / "src" / "pachinko_client" / "cli.py"
+    priv_cli.write_text(
+        f"from pachinko_client import _version\n{priv_cli.read_text(encoding='utf-8')}",
         encoding="utf-8",
     )
     rc_priv, out_priv = _run_tach(tach_bin, priv_copy, "check")
@@ -288,15 +364,12 @@ def _control_interface_enforcement(tach_bin: str, repo_root: Path, base_tmp: Pat
 
     expose_copy = _prepare_throwaway(repo_root, base_tmp / "interface-expose-required")
     cfg_text = (expose_copy / "tach.toml").read_text(encoding="utf-8")
-    if 'expose = ["__version__"]' not in cfg_text:
-        errors.append(
-            'boundaries: positive control expected `expose = ["__version__"]` in tach.toml'
-        )
+    try:
+        emptied_cfg = replace_interface_expose(cfg_text, [], require_version=True)
+    except ValueError as exc:
+        errors.append(str(exc))
     else:
-        (expose_copy / "tach.toml").write_text(
-            cfg_text.replace('expose = ["__version__"]', "expose = []"),
-            encoding="utf-8",
-        )
+        (expose_copy / "tach.toml").write_text(emptied_cfg, encoding="utf-8")
         rc_exp, out_exp = _run_tach(tach_bin, expose_copy, "check")
         if rc_exp != EXPECTED_FAILURE_EXIT or "pachinko_client.__version__" not in out_exp:
             errors.append(
@@ -310,9 +383,11 @@ def _control_interface_enforcement(tach_bin: str, repo_root: Path, base_tmp: Pat
 def _control_cli_qualified_private_access(repo_root: Path, base_tmp: Path) -> list[str]:
     """Verify qualified private access via `import pachinko_client` in CLI fails."""
     copy_dir = _prepare_throwaway(repo_root, base_tmp / "cli-qualified-private")
-    (copy_dir / "src" / "pachinko_client" / "cli.py").write_text(
+    cli_path = copy_dir / "src" / "pachinko_client" / "cli.py"
+    cli_path.write_text(
         "import pachinko_client\n\n"
-        'def probe() -> str:\n    return str(pachinko_client._version("pachinko-client"))\n',
+        'def probe() -> str:\n    return str(pachinko_client._version("pachinko-client"))\n\n'
+        f"{cli_path.read_text(encoding='utf-8')}",
         encoding="utf-8",
     )
     found = check_cli_explicit_imports(copy_dir)
@@ -359,8 +434,9 @@ def _control_undeclared_source_file(repo_root: Path, base_tmp: Path) -> list[str
 def _control_undeclared_external(tach_bin: str, repo_root: Path, base_tmp: Path) -> list[str]:
     """Verify an undeclared third-party import fails `tach check-external`."""
     copy_dir = _prepare_throwaway(repo_root, base_tmp / "undeclared-external")
-    (copy_dir / "src" / "pachinko_client" / "__init__.py").write_text(
-        "import requests\n__version__ = '0.0.0'\n",
+    init_path = copy_dir / "src" / "pachinko_client" / "__init__.py"
+    init_path.write_text(
+        f"import requests\n{init_path.read_text(encoding='utf-8')}",
         encoding="utf-8",
     )
     rc, output = _run_tach(tach_bin, copy_dir, "check-external")
@@ -373,13 +449,35 @@ def _control_undeclared_external(tach_bin: str, repo_root: Path, base_tmp: Path)
     return []
 
 
+def _control_unused_external(tach_bin: str, repo_root: Path, base_tmp: Path) -> list[str]:
+    """Verify an unused declared runtime dependency fails `tach check-external`."""
+    copy_dir = _prepare_throwaway(repo_root, base_tmp / "unused-external")
+    pyproject_path = copy_dir / "pyproject.toml"
+    original = pyproject_path.read_text(encoding="utf-8")
+    mutated = original.replace("dependencies = [", 'dependencies = [\n  "urllib3>=2.0",', 1)
+    if mutated == original:
+        return [
+            "boundaries: positive control could not locate dependencies list in pyproject.toml"
+        ]
+    pyproject_path.write_text(mutated, encoding="utf-8")
+    rc, output = _run_tach(tach_bin, copy_dir, "check-external")
+    if rc != EXPECTED_FAILURE_EXIT or "urllib3" not in output:
+        msg = (
+            "boundaries: positive control (unused declared external dependency) did not fail as "
+            f"expected (exit={rc}):\n{output.strip()}"
+        )
+        return [msg]
+    return []
+
+
 def _control_ignore_directives(tach_bin: str, repo_root: Path, base_tmp: Path) -> list[str]:
     """Verify missing-reason and unused `tach-ignore` directives fail `tach check`."""
     errors: list[str] = []
 
     no_reason_dir = _prepare_throwaway(repo_root, base_tmp / "ignore-no-reason")
-    (no_reason_dir / "src" / "pachinko_client" / "__init__.py").write_text(
-        "# tach-ignore\nimport pachinko_client.cli\n__version__ = '0.0.0'\n",
+    no_reason_init = no_reason_dir / "src" / "pachinko_client" / "__init__.py"
+    no_reason_init.write_text(
+        f"# tach-ignore\nimport pachinko_client.cli\n{no_reason_init.read_text(encoding='utf-8')}",
         encoding="utf-8",
     )
     rc_missing, out_missing = _run_tach(tach_bin, no_reason_dir, "check")
@@ -390,8 +488,8 @@ def _control_ignore_directives(tach_bin: str, repo_root: Path, base_tmp: Path) -
         )
 
     unused_dir = _prepare_throwaway(repo_root, base_tmp / "ignore-unused")
-    (unused_dir / "src" / "pachinko_client" / "__init__.py").write_text(
-        "# tach-ignore(stale suppression)\n__version__ = '0.0.0'\n",
+    (unused_dir / "src" / "pachinko_client" / "_probe_unused_ignore.py").write_text(
+        "# tach-ignore(stale suppression)\nVALUE = 1\n",
         encoding="utf-8",
     )
     rc_unused, out_unused = _run_tach(tach_bin, unused_dir, "check")
@@ -420,6 +518,7 @@ def check_positive_controls(tach_bin: str, repo_root: Path) -> list[str]:
             *_control_root_module_forbid(tach_bin, repo_root, base_tmp),
             *_control_undeclared_source_file(repo_root, base_tmp),
             *_control_undeclared_external(tach_bin, repo_root, base_tmp),
+            *_control_unused_external(tach_bin, repo_root, base_tmp),
             *_control_ignore_directives(tach_bin, repo_root, base_tmp),
         ]
 
