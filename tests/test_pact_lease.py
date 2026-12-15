@@ -27,7 +27,7 @@ async def test_pact_pull_batch_with_records(pact_server: PactHarness) -> None:
     """Pact contract: `POST /consumers/{consumer_id}/pull` returning a batch with records."""
     (
         pact_server.pact.upon_receiving("a pull request returning a batch with records")
-        .given("a queued pocket with two records")
+        .given("no active lease and a queued pocket with two records")
         .with_request("POST", "/consumers/consumer-1/pull")
         .with_body({"limit": 2}, content_type="application/json")
         .will_respond_with(HTTPStatus.OK)

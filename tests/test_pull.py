@@ -586,6 +586,17 @@ async def test_pull_200_with_hostile_charset_decodes_strictly_as_utf8(
                     "outcome": "batch",
                     "lease_id": VALID_UUIDV7,
                     "pocket_key": "p",
+                    "records": [],
+                }
+            ).encode("utf-8"),
+            id="missing-expires-at",
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    "outcome": "batch",
+                    "lease_id": VALID_UUIDV7,
+                    "pocket_key": "p",
                     "expires_at": -1,
                     "records": [],
                 }
@@ -603,6 +614,17 @@ async def test_pull_200_with_hostile_charset_decodes_strictly_as_utf8(
                 }
             ).encode("utf-8"),
             id="bool-expires-at",
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    "outcome": "batch",
+                    "lease_id": VALID_UUIDV7,
+                    "pocket_key": "p",
+                    "expires_at": EXPIRES_AT,
+                }
+            ).encode("utf-8"),
+            id="missing-records",
         ),
         pytest.param(
             json.dumps(
@@ -647,6 +669,30 @@ async def test_pull_200_with_hostile_charset_decodes_strictly_as_utf8(
                     "lease_id": VALID_UUIDV7,
                     "pocket_key": "p",
                     "expires_at": EXPIRES_AT,
+                    "records": [{"record_key": 123, "rank": 1, "payload": ""}],
+                }
+            ).encode("utf-8"),
+            id="non-str-record-key",
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    "outcome": "batch",
+                    "lease_id": VALID_UUIDV7,
+                    "pocket_key": "p",
+                    "expires_at": EXPIRES_AT,
+                    "records": [{"record_key": "r", "payload": ""}],
+                }
+            ).encode("utf-8"),
+            id="missing-rank",
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    "outcome": "batch",
+                    "lease_id": VALID_UUIDV7,
+                    "pocket_key": "p",
+                    "expires_at": EXPIRES_AT,
                     "records": [{"record_key": "r", "rank": True, "payload": ""}],
                 }
             ).encode("utf-8"),
@@ -675,6 +721,18 @@ async def test_pull_200_with_hostile_charset_decodes_strictly_as_utf8(
                 }
             ).encode("utf-8"),
             id="rank-underflow",
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    "outcome": "batch",
+                    "lease_id": VALID_UUIDV7,
+                    "pocket_key": "p",
+                    "expires_at": EXPIRES_AT,
+                    "records": [{"record_key": "r", "rank": 1}],
+                }
+            ).encode("utf-8"),
+            id="missing-payload",
         ),
         pytest.param(
             json.dumps(

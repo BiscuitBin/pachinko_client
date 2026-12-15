@@ -624,6 +624,17 @@ async def test_get_lease_204_with_body_fails_closed_with_protocol_error(
                     "lease_id": VALID_UUIDV7,
                     "pocket_key": "orders",
                     "expires_at": EXPIRES_AT,
+                    "records": [{"record_key": "r", "payload": "", "mark": "acked"}],
+                }
+            ).encode("utf-8"),
+            id="missing-rank",
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    "lease_id": VALID_UUIDV7,
+                    "pocket_key": "orders",
+                    "expires_at": EXPIRES_AT,
                     "records": [
                         {"record_key": "r", "rank": True, "payload": "", "mark": "acked"},
                     ],
@@ -643,6 +654,17 @@ async def test_get_lease_204_with_body_fails_closed_with_protocol_error(
                 }
             ).encode("utf-8"),
             id="rank-overflow",
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    "lease_id": VALID_UUIDV7,
+                    "pocket_key": "orders",
+                    "expires_at": EXPIRES_AT,
+                    "records": [{"record_key": "r", "rank": 1, "mark": "acked"}],
+                }
+            ).encode("utf-8"),
+            id="missing-payload",
         ),
         pytest.param(
             json.dumps(
