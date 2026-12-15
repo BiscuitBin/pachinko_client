@@ -213,12 +213,16 @@ HTTP test doubles are Pact and `respx2` only (no monkeypatched `httpx2.AsyncClie
 | M2 | Manager | `implementation` | `PachinkoClient.publish` docstring omitted retry safety, no-automatic-retry, `STALE`/`EqualRankError` ambiguity on retry, and `409 equal_rank -> EqualRankError` whatever the payload. | Fixed (`af09be2`): documented all four points on `PachinkoClient.publish` per decision 0018 Section 4 and upstream `http-api.md` ("Request timeout"). |
 | M3 | Manager | `implementation` | `publish --help` showed `{pocket_key} {record_key}` and `<int>`/`<str>` instead of the spec/0018 metavars `POCKET_KEY`, `RECORD_KEY`, `INT`, `PATH`. | Fixed (`af09be2`): set explicit `metavar` values on `publish_command` and added `test_cli_publish_help_matches_spec_metavars` in `tests/test_cli_publish.py`. |
 | M4 | Manager | `implementation` | Under `GITHUB_ACTIONS=true`, 3 cases of `test_cli_publish_typer_syntax_errors_exit_2_with_zero_requests` fail because Typer injects ANSI colour codes into usage text. | Fixed (`9b8c066`): added autouse `plain_help_output` fixture disabling `typer.rich_utils.FORCE_TERMINAL` in `tests/test_cli_publish.py`, removed the one-off `setattr` from `test_cli_publish_help_matches_spec_metavars`, and verified 277 tests pass under `GITHUB_ACTIONS=true`. |
-| M5 | Manager | `implementation` | Hand-back review table misattributed Neon-only design findings to Astra (DA1/DA2/DA3 vs. DN1/DN3/DN5), omitted DN1's NUL-byte path `ValueError` note, used "Same as" for DN3/DN5, and cited T60 `"What exists today"` instead of `"Context"` for empty keys. | Fixed (this hand-back commit): separated DA1–DA3 and DN1/DN3/DN5 accurately, wrote DN3 and DN5 in full, noted DN1's NUL-byte path `ValueError`, and corrected the empty-key risk citation to T60 `"Context"`. |
-| — | Astra & Neon | `handback` | `MANAGER TO RUN` | Pending `handback` review. |
+| M5 | Manager | `implementation` | Hand-back review table misattributed Neon-only design findings to Astra (DA1/DA2/DA3 vs. DN1/DN3/DN5), omitted DN1's NUL-byte path `ValueError` note, used "Same as" for DN3/DN5, and cited T60 `"What exists today"` instead of `"Context"` for empty keys. | Fixed (`d3f35db`): separated DA1–DA3 and DN1/DN3/DN5 accurately, wrote DN3 and DN5 in full, noted DN1's NUL-byte path `ValueError`, and corrected the empty-key risk citation to T60 `"Context"`. |
+| — | Astra | `handback` | Reviewed `d3f35db`: no findings. | Verified (`d3f35db`). |
+| — | Neon | `handback` | Two empty runs at `d3f35db` (denied shell command); maintainer ruled (2026-12-15) to run again without shell on the code after this round. | `MANAGER TO RUN` (pending re-run). |
+| CR1 | Code review | `handback` | `_read_payload_bytes` truncates a payload when stdin is a non-blocking pipe (`stdin.buffer.read()` returns only arrived bytes or `None`, so `"part1part2"` stores `"part1"` and exits `0`). | Fixed (`9b38b5e`, `1d42dfd`): set stdin fd blocking before reading (`os.set_blocking(stdin.buffer.fileno(), True)` guarded by `sys.platform != "win32"` and `contextlib.suppress(io.UnsupportedOperation)`) and added deterministic non-blocking pipe Pact regression test. |
+| CR2 | Code review | `handback` | `ClientTimeout.write` covers the whole JSON upload (not an idle stall) because `httpx2` sends a JSON body as one write; large payloads on slow links raise `TransportTimeoutError` repeatedly on retry. Maintainer ruling (2026-12-15): document only; do not change `_request` or any default. | Fixed (`bd85705`, `1d42dfd`, this commit): documented the limit and `ClientTimeout(write=...)` / `--timeout` workaround in `docs/specs/publish.allium` (`PublishWireContract`), `ClientTimeout`, `PachinkoClient.publish`, `publish_command`, and `### Known limits` below. |
+| M6 | Manager | `handback` | DN1's NUL-byte path (`"bad\x00path"`) had no test in `tests/test_cli_publish.py`. | Fixed (`9b38b5e`): added `"bad\x00path"` case to `test_cli_publish_unreadable_payload_file_names_path_as_given_and_sends_nothing` asserting exit `2`, `invalid_argument` JSON naming the path, and zero requests. |
 
 ### Fail-then-pass evidence
 
-Run by the manager in a scratch clone with its own environment (quoted verbatim per commit):
+Run by the manager in a scratch clone with its own environment (plus builder red/green run for CR1), quoted verbatim per commit:
 
 1. **Pact `created` — unencoded key (at `6c40538`, manager run):**
    With `publish`'s `encode_path_segment` calls replaced by `str`, `pytest tests/test_publish_pact.py -k created`:
@@ -235,10 +239,14 @@ Run by the manager in a scratch clone with its own environment (quoted verbatim 
 4. **Base-URL-before-read ordering (at `e02dd77`, manager run):**
    With the payload read before `_require_cli_options`:
    `6 failed, 44 passed` in `tests/test_cli_publish.py`.
-5. **Red-first commit history (at `1131c7a` and `1e19445`, manager and builder runs):**
-   At `1131c7a`, `tests/test_publish.py` fails at collection (`ImportError: cannot import name 'PublishOutcome' from 'pachinko_client'`) and `test_public_api_exports_expected_surface` fails (`PublishOutcome` absent from `__all__`). At `1e19445`, `tests/test_cli_publish.py` fails at collection (`ImportError: cannot import name '_read_payload_bytes' from 'pachinko_client.cli'`).
-6. **Full gate (`just check`):**
-   Manager confirmed `just check` passed at `6c40538` (895 tests), `e02dd77` (945 tests), and `6c670d3` (946 tests). Builder verified `GITHUB_ACTIONS=true` across `tests/test_cli_publish.py`, `tests/test_cli.py`, `tests/test_publish.py`, and `tests/test_publish_pact.py` (277 passed), plus `mypy`, `ruff check`, `ruff format --check`, `tach check`, and `tach check-external` at `9b8c066`. Final `just check` on the hand-back commit: `MANAGER TO RUN`.
+5. **Non-blocking stdin pipe truncation — CR1 (at `9b38b5e` -> `1d42dfd`, manager and builder runs):**
+   Before the CR1 fix (at `9b38b5e`), `pytest tests/test_cli_publish.py -k nonblocking_pipe`:
+   `1 failed`, `"Body mismatch: Expected 'cGFydDE=' (String) to be equal to 'cGFydDFwYXJ0Mg==' (String)"`.
+   After the CR1 fix (at `1d42dfd`), same test passes (`1 passed`; verified on Python 3.11.15 and 3.15.0 by manager, and Python 3.15.2 by builder).
+6. **Red-first commit history (at `1131c7a`, `1e19445`, and `9b38b5e`, manager and builder runs):**
+   At `1131c7a`, `tests/test_publish.py` fails at collection (`ImportError: cannot import name 'PublishOutcome' from 'pachinko_client'`) and `test_public_api_exports_expected_surface` fails (`PublishOutcome` absent from `__all__`). At `1e19445`, `tests/test_cli_publish.py` fails at collection (`ImportError: cannot import name '_read_payload_bytes' from 'pachinko_client.cli'`). At `9b38b5e`, `test_cli_publish_subprocess_nonblocking_pipe_reads_full_payload_against_pact` fails on the truncated body as quoted above.
+7. **Full gate (`just check`):**
+   Manager confirmed `just check` passed at `6c40538` (895 tests), `e02dd77` (945 tests), `6c670d3` (946 tests), and `d3f35db` (946 tests). Builder verified `GITHUB_ACTIONS=true` across `tests/test_cli_publish.py`, `tests/test_cli.py`, `tests/test_publish.py`, and `tests/test_publish_pact.py` (279 passed), plus `mypy`, `ruff check`, `ruff format --check`, `tach check`, `tach check-external`, `scripts/check_boundaries.py`, `scripts/spec_gate.py`, and `scripts/wheel_smoke.py` at `1d42dfd`. Final `just check` on the hand-back commit: `MANAGER TO RUN`.
 
 ### Wire facts relied on
 
@@ -281,3 +289,10 @@ Two single-publish CLI guarantees were amended first in [`docs/specs/publish.all
 
 - **(a) Base URL checked before payload read:** `publish` runs `_require_cli_options(ctx)` before reading `--payload-file` / stdin so a missing or empty `--base-url` / `PACHINKO_BASE_URL` exits `2` with `invalid_argument` JSON on stderr without waiting on stdin.
 - **(b) Closed or unreadable stdin treated as unreadable `PATH`:** When `--payload-file` is `"-"` (default or explicit) and stdin is closed (`sys.stdin is None`) or unreadable (`OSError` or closed-buffer `ValueError`), `publish` writes `{"error": "invalid_argument", "message": "<detail>"}` naming `"-"` and the reason to stderr (empty stdout), sends zero requests, and exits `2`.
+
+### Known limits
+
+- **Whole-upload write timeout (`CR2`, maintainer ruling 2026-12-15: document only):** Because `httpx2` sends a JSON request body as a single write, `ClientTimeout.write` bounds the entire upload duration rather than an idle stall. Under the default `write=10.0`, a large payload on a slow link (roughly 1.9 MB and up at 2 Mbit/s) raises `TransportTimeoutError` every time even while bytes transfer steadily, and retrying fails the same way. Workaround: pass a larger `ClientTimeout(write=...)` in the library, or a larger root `--timeout` on the CLI (which sets every HTTP phase).
+  - **Measurement (manager run in scratch on both `asyncio` and `trio`):** With a 12 MB body, a server reading steadily, and `write=1.0`, the client raised `TransportTimeoutError` after about 1 s with 3.2 MB received; the same upload completed in 3.9 s when not cut off.
+  - **Ruling:** Maintainer ruled on 2026-12-15 to document the limit and workaround without changing `_request` or any timeout default (`bd85705`, `1d42dfd`).
+  - **Ticket 08 note:** Batch publish (`POST /records`, ticket 08) sends larger JSON bodies through the same `_request` seam and meets the exact same whole-upload write timeout limit.
