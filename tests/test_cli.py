@@ -86,6 +86,8 @@ def test_help_lists_version_option_and_command() -> None:
         "readyz",
         "pull",
         "lease",
+        "renew",
+        "release",
     ):
         assert token in result.stdout
     assert result.stderr == ""
@@ -136,6 +138,8 @@ def test_no_arguments_prints_help_and_exits_2() -> None:
         "readyz",
         "pull",
         "lease",
+        "renew",
+        "release",
     ):
         assert token in result.stdout
     assert result.stderr == ""
