@@ -757,7 +757,7 @@ exit 2
 """,
             "nul-byte": """\
 $ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
-...|  --payload-file 'bad\\x00path'
+...|  --payload-file 'bad⟨U+0000⟩path'
 sent| nothing
 err| {"error": "invalid_argument", "message": "Cannot read payload from 'bad\\\\x00path':
 ...|  embedded null byte"}
@@ -940,21 +940,27 @@ exit 2
 
 
 @pytest.mark.parametrize(
-    "bad_args",
+    ("bad_args", "reason"),
     [
-        ["--base-url", BASE_URL, "publish", "orders", "rec-1"],
-        [
-            "--base-url",
-            BASE_URL,
-            "publish",
-            "orders",
-            "rec-1",
-            "--rank",
-            "1",
-            "--payload",
-            "inline",
-        ],
-        ["--base-url", BASE_URL, "publish", "orders", "rec-1", "extra-arg", "--rank", "1"],
+        (["--base-url", BASE_URL, "publish", "orders", "rec-1"], "Missing option '--rank'"),
+        (
+            [
+                "--base-url",
+                BASE_URL,
+                "publish",
+                "orders",
+                "rec-1",
+                "--rank",
+                "1",
+                "--payload",
+                "inline",
+            ],
+            "No such option: --payload",
+        ),
+        (
+            ["--base-url", BASE_URL, "publish", "orders", "rec-1", "extra-arg", "--rank", "1"],
+            "unexpected extra argument(s) (extra-arg)",
+        ),
     ],
     ids=["missing-rank", "unknown-payload-flag", "extra-positional-arg"],
 )
@@ -963,6 +969,7 @@ def test_cli_publish_typer_syntax_errors_exit_2_with_zero_requests(
     respx2_router: respx2.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     bad_args: list[str],
+    reason: str,
 ) -> None:
     """Missing `--rank`, unknown `--payload`, and extra positional args fail as Typer usage."""
     monkeypatch.delenv("PACHINKO_BASE_URL", raising=False)
@@ -972,6 +979,7 @@ def test_cli_publish_typer_syntax_errors_exit_2_with_zero_requests(
     assert result.exit_code == EXIT_INVALID_ARGUMENT
     assert result.stdout == ""
     assert "Usage: pachinko-client publish" in result.stderr
+    assert reason in result.stderr
     assert len(respx2_router.calls) == 0
     expected = snapshot(
         {
@@ -1191,14 +1199,14 @@ def test_cli_publish_subprocess_non_utf8_argv_keys_exit_2_without_request(
     expected = snapshot(
         {
             "pocket_key": """\
-$ pachinko-client --base-url http://127.0.0.1:<port> publish 'bad\\udcffkey' rec-1 --rank 1
+$ pachinko-client --base-url http://127.0.0.1:<port> publish 'bad⟨U+DCFF⟩key' rec-1 --rank 1
 stdin| b'ok'
 err| {"error": "invalid_argument", "message": "pocket_key must be valid UTF-8 without lone
 ...|  surrogates."}
 exit 2
 """,
             "record_key": """\
-$ pachinko-client --base-url http://127.0.0.1:<port> publish orders 'bad\\udcffkey' --rank 1
+$ pachinko-client --base-url http://127.0.0.1:<port> publish orders 'bad⟨U+DCFF⟩key' --rank 1
 stdin| b'ok'
 err| {"error": "invalid_argument", "message": "record_key must be valid UTF-8 without lone
 ...|  surrogates."}

@@ -29,7 +29,7 @@ def plain_help_output(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def runner() -> CliRunner:
-    """Build a CliRunner with fixed wide columns to prevent help line wrapping."""
+    """Build a CliRunner with fixed columns; `plain_help_output` sets the width of help."""
     return CliRunner(env={"COLUMNS": "200", "TERMINAL_WIDTH": "200"})
 
 
