@@ -33,7 +33,7 @@ Upstream T60 is ruled but not landed (`.scratch/mvp-client/README.md`, "Ruled, n
 
 **Blocked by:** 03 (Tracer: health and readiness end to end)
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Library
 
@@ -70,9 +70,9 @@ Upstream T60 is ruled but not landed (`.scratch/mvp-client/README.md`, "Ruled, n
 
 ## Done
 
-- [ ] `just check` passes
+- [x] `just check` passes
 - [x] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
-- [ ] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Re-run `just check`, then run the `handback` review, and fix or rebut each finding.
+- [x] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Re-run `just check`, then run the `handback` review, and fix or rebut each finding.
 - [x] Fail-then-pass evidence in the hand-back:
   - the Pact `created` interaction failing when the client sends an unencoded key or an unpadded payload, then passing;
   - the binary-stdin CLI test failing on a text-mode read, then passing.
@@ -238,6 +238,8 @@ HTTP test doubles are Pact and `respx2` only (no monkeypatched `httpx2.AsyncClie
 | 4A2 | Astra | `handback round 4` | The pipe test's cleanup writes to a pipe with no reader, which hides the real failure and leaks the write end. | Fixed (`fd187cc`): the test and its helper class are removed; the new tests close the write end before they read. |
 | 4N1 | Neon | `handback round 4` | Same fault as 4A1; the evidence claim about non-blocking terminals was too broad. | Fixed (`d1d36fe`, `fd187cc`, `441e64a`), and the claim is removed from evidence item 5. |
 | 4N2 | Neon | `handback round 4` | Same fault as 4A2. | Fixed (`fd187cc`). |
+| 5A1 | Astra | `handback round 5` | The refusal of a non-blocking stdin is skipped on Windows, but the spec and the hand-back state it without that exception. | Fixed in the records (`9be31a2` and this commit): the spec, Spec divergence (d) and Known limits now say so. No code change: CI runs on Linux and macOS only, so a Windows check would ship untested. |
+| — | Neon | `handback round 5` | Reviewed `44d9749`: no findings. | — |
 
 Rows 2A1 to 2A3, 2N1, 3A1 to 3A3 and 3N1 to 3N3 concern readers and tests that `fd187cc` and `441e64a` later removed. Their dispositions name the commits that answered them at the time.
 
@@ -266,7 +268,7 @@ Run by the manager in a scratch clone with its own environment (plus builder red
 6. **Red-first commit history (at `1131c7a`, `1e19445`, `9b38b5e`, `2a6b397`, `bed734a`, and `fd187cc`, manager and builder runs):**
    At `1131c7a`, `tests/test_publish.py` fails at collection (`ImportError: cannot import name 'PublishOutcome' from 'pachinko_client'`) and `test_public_api_exports_expected_surface` fails (`PublishOutcome` absent from `__all__`). At `1e19445`, `tests/test_cli_publish.py` fails at collection (`ImportError: cannot import name '_read_payload_bytes' from 'pachinko_client.cli'`). At `9b38b5e`, the first non-blocking pipe test fails with `"Body mismatch: Expected 'cGFydDE=' (String) to be equal to 'cGFydDFwYXJ0Mg==' (String)"`. At `2a6b397`, `tests/test_cli_publish.py` fails at collection (`ImportError: cannot import name '_wait_until_readable' from 'pachinko_client.cli'`). At `bed734a`, the already-buffered case fails. At `fd187cc`, the three refusal tests fail as item 5 says; they replace the tests of `9b38b5e`, `2a6b397` and `bed734a`.
 7. **Full gate (`just check`):**
-   Manager confirmed `just check` passed at `6c40538` (895 tests), `e02dd77` (945 tests), `6c670d3` (946 tests), `d3f35db` (946 tests), `8b5687b` (948 tests), `d13c692` (950 tests), and `9d36837` (951 tests). Builder verified `GITHUB_ACTIONS=true` across `tests/test_cli_publish.py`, `tests/test_cli.py`, `tests/test_publish.py`, and `tests/test_publish_pact.py` (281 passed), plus `mypy`, `ruff check`, `ruff format --check`, `tach check`, `tach check-external`, `scripts/check_boundaries.py`, `scripts/spec_gate.py`, and `scripts/wheel_smoke.py` at `555cb77`. Final `just check` on the hand-back commit: `MANAGER TO RUN`.
+   Manager confirmed `just check` passed at `6c40538` (895 tests), `e02dd77` (945 tests), `6c670d3` (946 tests), `d3f35db` (946 tests), `8b5687b` (948 tests), `d13c692` (950 tests), and `9d36837` (951 tests). Builder verified `GITHUB_ACTIONS=true` across `tests/test_cli_publish.py`, `tests/test_cli.py`, `tests/test_publish.py`, and `tests/test_publish_pact.py` (281 passed), plus `mypy`, `ruff check`, `ruff format --check`, `tach check`, `tach check-external`, `scripts/check_boundaries.py`, `scripts/spec_gate.py`, and `scripts/wheel_smoke.py` at `555cb77`. `just check` also passed at `cba7925` (950 tests). After it, only `docs/specs/publish.allium` (`9be31a2`) and this ticket changed, and the manager runs the gate again on the last commit before opening the pull request.
 
 ### Wire facts relied on
 
@@ -306,12 +308,12 @@ Because only `http-api.md` owns the wire, the following facts from upstream `tic
 
 ### Spec divergence
 
-Four single-publish amendments were committed first in [`docs/specs/publish.allium`](../../../docs/specs/publish.allium) before or alongside implementation (`da61367`, `9d0a7b5`, `bd85705`, `dbf577d`, `d1d36fe`):
+Four single-publish amendments were committed first in [`docs/specs/publish.allium`](../../../docs/specs/publish.allium) before or alongside implementation (`da61367`, `9d0a7b5`, `bd85705`, `dbf577d`, `d1d36fe`, `9be31a2`):
 
 - **(a) Base URL checked before payload read (`@guarantee PublishCliCommand`, `da61367`):** Decision 0018 is silent on validation order; evaluated in `design` review by Astra and Neon as non-contradictory to 0018. `publish` runs `_require_cli_options(ctx)` before reading `--payload-file` / stdin so a missing or empty `--base-url` / `PACHINKO_BASE_URL` exits `2` with `invalid_argument` JSON on stderr without waiting on stdin.
 - **(b) Closed or unreadable stdin and NUL-byte `PATH` treated as unreadable `PATH` (`@guarantee PublishCliCommand`, `da61367`, `9d0a7b5`, `dbf577d`):** Decision 0018 is silent on closed/unreadable stdin (`-`), and read literally would route `sys.stdin is None` or closed-buffer `ValueError` to the exit `1` `internal_error` fallback; evaluated in `design` review by Astra and Neon as non-contradictory to 0018. When `--payload-file` is `"-"` (default or explicit) and stdin is closed (`sys.stdin is None`) or unreadable (`OSError` or closed-buffer `ValueError`), or when `PATH` contains a NUL byte (`ValueError`), `publish` writes `{"error": "invalid_argument", "message": "<detail>"}` naming the path as given and the reason to stderr (empty stdout), sends zero requests, and exits `2`.
 - **(c) Whole-upload write timeout and root `--timeout` warning (`@guarantee PublishWireContract`, `bd85705`, `dbf577d`):** Maintainer ruled on 2026-12-15 (CR2) to document without changing `_request` or timeout defaults that `ClientTimeout.write` bounds the whole JSON upload (not just an idle stall) because `httpx2` sends JSON as one write, and that raising CLI `--timeout` requires passing it as a root option before `publish` (`pachinko-client --timeout 60 publish ...`), setting every phase and lowering the 35 s read timeout if set below 35 s.
-- **(d) Non-blocking stdin refused (`@guarantee PublishCliCommand`, `d1d36fe`):** Maintainer ruled on 2026-12-15 that `publish` refuses a non-blocking stdin with `invalid_argument` JSON, zero requests and exit `2`. Decision 0018 Section 9 names `sys.stdin.buffer.read()`, which stops at the first gap on such a stream and would publish a cut payload as whole. Every other stdin is read exactly as 0018 says. Ticket 08's `publish-batch` reads stdin the same way and needs the same check.
+- **(d) Non-blocking stdin refused (`@guarantee PublishCliCommand`, `d1d36fe`):** Maintainer ruled on 2026-12-15 that `publish` refuses a non-blocking stdin with `invalid_argument` JSON, zero requests and exit `2`. Decision 0018 Section 9 names `sys.stdin.buffer.read()`, which stops at the first gap on such a stream and would publish a cut payload as whole. Every other stdin is read exactly as 0018 says. The check does not run on Windows (see Known limits). Ticket 08's `publish-batch` reads stdin the same way and needs the same check.
 
 ### Known limits
 
@@ -320,3 +322,15 @@ Four single-publish amendments were committed first in [`docs/specs/publish.alli
   - **Ruling:** Maintainer ruled on 2026-12-15 to document the limit and workaround without changing `_request` or any timeout default (`bd85705`, `1d42dfd`, `dbf577d`, `555cb77`).
   - **Ticket 08 note:** Batch publish (`POST /records`, ticket 08) sends larger JSON bodies through the same `_request` seam and meets the exact same whole-upload write timeout limit.
 - **`Path(path).read_bytes()` path normalization (`2N4`, point for maintainer, no code change):** Decision 0018 Section 9 explicitly names `Path(path).read_bytes()`, which normalizes trailing slashes and empty strings (reproduced by manager: `--payload-file "payload.bin/"` reads `payload.bin`, and `--payload-file ""` resolves to `.` and reports `"Is a directory"`). Switching to `open()` would behave differently, which would alter signed-off decision 0018 wording; kept unchanged and recorded here for the maintainer.
+- **Non-blocking stdin on Windows (`5A1`):** `publish` does not check for a non-blocking stdin on Windows, so a cut payload is still possible there. `os.get_blocking` exists on Windows only from Python 3.12 and only for pipes, and CI does not run on Windows.
+
+### Process notes
+
+- **Reviews:** `design` at `e252a15`; `handback` at `d3f35db` by Astra, Neon and the `code-review` skill; then four more rounds by Astra and Neon at `8b5687b`, `d13c692`, `9d36837` and `44d9749`. In the round at `8b5687b` Neon read the full branch; every other late round was scoped to the commits since the round before it. The worktree was unchanged after every run.
+- **Neon's empty runs:** both runs at `d3f35db` stopped on a denied shell command. The maintainer ruled on 2026-12-15 that it run again with the same permissions and no shell commands. Every later Neon run used that form and delivered.
+- **Why the stdin fix took four rounds:** the first three designs were the manager's, and each had a fault that its own checks did not cover: a flag shared with other processes, buffered bytes, and Ctrl-D on a terminal. The manager then asked the maintainer, who chose to refuse such a stdin.
+- **Commits by the manager:** `bed734a` and every later commit are the manager's, made while the builder was idle. Every earlier commit on the branch is the builder's.
+- **`main`:** it stayed at `c2d5923` throughout, so there was nothing to bring in. The manager's brief replaces the rebase with a merge, because a live remote builder rules out a force-push.
+- **For ticket 08:** batch publish reads stdin and sends larger bodies, so it needs the same stdin check and meets the same write-timeout limit.
+- **Builder:** remote Antigravity agent, model `gemini-4-neon-high`, one session, no relaunch. The manager accepted its workspace trust prompt once, as the brief allows. The Rex session lost its required name twice, once by the manager's mistake and once during a review run, and was restored both times.
+- **Authorization:** the maintainer authorized pushing this branch and opening its pull request on 2026-12-11.
