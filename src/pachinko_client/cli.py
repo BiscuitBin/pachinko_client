@@ -273,30 +273,26 @@ def readyz_command(ctx: typer.Context) -> None:
 _STDIN_CHUNK_BYTES: int = 64 * 1024
 
 
-def _wait_until_readable(fd: int) -> None:
-    """Block until file descriptor `fd` becomes readable."""
-    select.select([fd], [], [])
-
-
 def _read_stdin_bytes(buffer: BinaryIO) -> bytes:
-    """Read all bytes from binary stdin without mutating shared fd flags.
+    """Read binary stdin to end of file, even when it is non-blocking.
 
-    `buffer.read()` stops at the first gap on a non-blocking stream, and the non-blocking flag is
-    shared across processes holding the same pipe or terminal; waiting on readiness with `select`
-    reads until EOF without calling `os.set_blocking`.
+    On a non-blocking stream `buffer.read()` stops at the first gap, or returns `None` when nothing
+    has arrived. The flag is shared with every process that holds the stream, so this waits for the
+    rest and never changes it.
     """
+    data: bytes | None = buffer.read()
     try:
         fd = buffer.fileno()
     except io.UnsupportedOperation:
-        return buffer.read()
-    if sys.platform == "win32":
-        return buffer.read()
-    chunks: list[bytes] = []
+        return data or b""
+    if sys.platform == "win32" or os.get_blocking(fd):
+        return data or b""
+    chunks = [data or b""]
     while True:
         try:
             chunk = os.read(fd, _STDIN_CHUNK_BYTES)
         except BlockingIOError:
-            _wait_until_readable(fd)
+            select.select([fd], [], [])
             continue
         if not chunk:
             return b"".join(chunks)
@@ -344,8 +340,9 @@ def publish_command(
                 "File path to read raw payload bytes from, or '-' for binary stdin. "
                 "For large payloads on slow links, pass the root --timeout option before the "
                 "command (e.g. `pachinko-client --timeout 60 publish ...`): it sets every HTTP "
-                "phase, including the whole-upload write timeout, and a value below 35 also "
-                "lowers the 35 s read timeout sitting above the service's 30 s request timeout."
+                "phase, including the whole-upload write timeout, and a value below 35 s also "
+                "lowers the 35 s read timeout sitting above the service's default 30 s request "
+                "timeout."
             ),
         ),
     ] = "-",
