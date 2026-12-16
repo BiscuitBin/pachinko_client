@@ -27,8 +27,9 @@ LINE_WIDTH = 95
 # Help and usage errors are rendered this wide, which fits `LINE_WIDTH` with its label.
 HELP_WIDTH = 88
 _CONTINUED = "...| "
-# A shorter gap always shares its line with other text, so wrapping cannot drop it.
-_LONG_GAP = re.compile(" {89,}")
+# A shorter gap always shares its line with other text, so wrapping cannot drop it. Help rendered
+# at `HELP_WIDTH` has gaps of up to 86 between its borders, and those stay as they are.
+_LONG_GAP = re.compile(" {87,}")
 
 
 class _RunnerResult(Protocol):
@@ -104,8 +105,12 @@ def _stream(label: str, output: str | bytes, replace: Mapping[str, str]) -> list
         return []
     try:
         text = output.decode("utf-8") if isinstance(output, bytes) else output
-    except UnicodeDecodeError:
-        return _labelled(f"{label} bytes| ", repr(output))
+    except UnicodeDecodeError as exc:
+        raw = exc.object
+        # Before `repr`, which escapes part of a path that is not plain ASCII.
+        for old in sorted(replace, key=len, reverse=True):
+            raw = raw.replace(old.encode(), replace[old].encode())
+        return _labelled(f"{label} bytes| ", repr(raw))
     ended = text.endswith("\n")
     rows = _replaced(text, replace).removesuffix("\n").split("\n")
     lines = [line for row in rows for line in _labelled(f"{label}| ", row)]
@@ -121,7 +126,7 @@ def _requests(calls: Iterable[_Call]) -> list[str]:
         head = f"{request.method} {target}"
         content_type = request.headers.get("content-type")
         if request.content or content_type is not None:
-            head += f" ({content_type or 'no content type'})"
+            head += f" ({'no content type' if content_type is None else content_type})"
         lines += _labelled("sent| ", head)
         if request.content:
             try:

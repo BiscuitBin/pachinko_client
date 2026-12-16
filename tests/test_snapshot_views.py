@@ -88,6 +88,16 @@ def test_cli_transcript_decodes_bytes_and_marks_a_missing_final_newline() -> Non
     )
 
 
+@pytest.mark.parametrize("root", ["/scratch", "/scratch/José", '/scratch/it\'s a "root"'])
+def test_replacements_apply_to_undecodable_output(root: str) -> None:
+    """A path in output that is not UTF-8 becomes the same placeholder, whatever it holds."""
+    raw = subprocess.CompletedProcess([], 1, b"", f"no {root}/x".encode() + b"\xff\n")
+
+    text = cli_transcript([], raw, replace={root: "<root>"})
+
+    assert text == "$ pachinko-client\nerr bytes| b'no <root>/x\\xff\\n'\nexit 1\n"
+
+
 def test_bytes_that_are_not_utf8_are_labelled_as_bytes() -> None:
     """Undecodable output is shown as bytes, not mistaken for text that looks the same."""
     raw = subprocess.CompletedProcess([], 0, b"\xff\n", b"")
@@ -102,7 +112,7 @@ def test_bytes_that_are_not_utf8_are_labelled_as_bytes() -> None:
         "x" * 400,
         "\\" * 200,
         "a" + " " * 10 + "b" * 200,
-        "a" + " " * 88 + "b" * 200,
+        "a" + " " * 86 + "b" * 200,
         " ".join("y" * n for n in range(1, 40)),
     ],
     ids=[
@@ -199,6 +209,35 @@ def test_request_view_shows_each_request_without_a_body_line_for_an_empty_body(
         "sent bytes| b'\\xff'\n"
         f"sent| PUT {URL} (text/plain)\n"
     )
+
+
+def test_request_view_keeps_a_gap_that_starts_a_body(respx2_router: respx2.MockRouter) -> None:
+    """Every gap the wrapping could drop is either kept or named, whatever follows it."""
+    respx2_router.route().respond(HTTPStatus.OK)
+    for size in range(80, 95):
+        with httpx2.Client() as client:
+            client.put(URL, content=b" " * size + b"\\")
+
+        body = request_view(respx2_router.calls[-1:]).splitlines()[1:]
+
+        assert _unwrap("\n".join(body)) in (
+            f"sent| {' ' * size}\\",
+            f"sent| ⟨{size} spaces⟩\\",
+        )
+
+
+def test_request_view_tells_an_empty_content_type_from_none(
+    respx2_router: respx2.MockRouter,
+) -> None:
+    """Sending an empty header is not the same request as leaving it out."""
+    respx2_router.route().respond(HTTPStatus.OK)
+    with httpx2.Client() as client:
+        client.put(URL, content=b"x")
+        client.put(URL, content=b"x", headers={"content-type": ""})
+
+    without, empty = respx2_router.calls
+
+    assert request_view([without]) != request_view([empty])
 
 
 def test_error_view_shows_class_message_fields_and_cause() -> None:

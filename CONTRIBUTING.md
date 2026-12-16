@@ -48,7 +48,7 @@ Some tests hold a command's whole output in an inline `snapshot(...)`. When you 
 just snapshots
 ```
 
-Then read the diff: it is the output change you are asking a reviewer to approve. Pass a test file to update only that file. Never edit a snapshot by hand, and never use one in place of an assertion. `just check` only compares snapshots and never writes them. See [decision 0020](docs/decisions/0020-inline-snapshots.md).
+Then read the diff: it is the output change you are asking a reviewer to approve. Pass a test file to update only that file. Pass whole files rather than `-k`: leaving out async tests fails the check that every one of them runs on both backends. Never edit a snapshot by hand, and never use one in place of an assertion. `just check` only compares snapshots and never writes them. See [decision 0020](docs/decisions/0020-inline-snapshots.md).
 
 ### Testing on Python 3.11
 
