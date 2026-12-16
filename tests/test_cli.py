@@ -117,6 +117,8 @@ out| │ readyz   Check whether the pachinko service is ready to serve requests.
 out| │ publish  Publish one record to a pocket.                                             │
 out| │ pull     Pull a batch of records for a consumer.                                     │
 out| │ lease    Read a consumer's active lease without extending it.                        │
+out| │ renew    Extend a consumer's active lease.                                           │
+out| │ release  Release a consumer's active lease and reconcile its held records.           │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 out|
 exit 0
@@ -169,6 +171,8 @@ out| │ readyz   Check whether the pachinko service is ready to serve requests.
 out| │ publish  Publish one record to a pocket.                                             │
 out| │ pull     Pull a batch of records for a consumer.                                     │
 out| │ lease    Read a consumer's active lease without extending it.                        │
+out| │ renew    Extend a consumer's active lease.                                           │
+out| │ release  Release a consumer's active lease and reconcile its held records.           │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 exit 2
 """)

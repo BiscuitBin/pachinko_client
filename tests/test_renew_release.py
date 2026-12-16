@@ -293,7 +293,34 @@ async def test_renew_succeeds_with_exact_body_and_ignores_extra_fields(
     sent = _assert_single_post(respx2_router)
     assert sent.url.raw_path == expected_path.encode("ascii")
     _assert_consumer_body(sent, case.consumer_id)
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "owned-lease-id": (
+                """\
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+""",
+                RenewResult(expires_at=1700000000000),
+            ),
+            "owned-str-special-consumer-zero-expiry": (
+                """\
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer/1 %"}
+""",
+                RenewResult(expires_at=0),
+            ),
+            "supplied-prefixed-non-ascii-consumer": (
+                """\
+sent| POST http://pachinko.invalid/api/v1/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"é/日本語"}
+""",
+                RenewResult(expires_at=1700000000000),
+            ),
+        }
+    )
     assert (request_view(respx2_router.calls), result) == expected[case_name(request)]
 
 
@@ -369,7 +396,43 @@ async def test_release_succeeds_with_exact_body_and_ignores_extra_fields(
     sent = _assert_single_post(respx2_router)
     assert sent.url.raw_path == expected_path.encode("ascii")
     _assert_consumer_body(sent, case.consumer_id)
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "owned-queued": (
+                """\
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+""",
+                ReleaseResult(
+                    pocket=PocketFate.QUEUED,
+                    lease_id=LeaseId(value="01960c90-7c4e-7b2a-9a1b-1234567890ab"),
+                ),
+            ),
+            "owned-str-idle-special-consumer": (
+                """\
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer/1 %"}
+""",
+                ReleaseResult(
+                    pocket=PocketFate.IDLE,
+                    lease_id=LeaseId(value="01960c90-7c4e-7b2a-9a1b-1234567890ab"),
+                ),
+            ),
+            "supplied-prefixed-non-ascii-queued": (
+                """\
+sent| POST http://pachinko.invalid/api/v1/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"é/日本語"}
+""",
+                ReleaseResult(
+                    pocket=PocketFate.QUEUED,
+                    lease_id=LeaseId(value="01960c90-7c4e-7b2a-9a1b-1234567890ab"),
+                ),
+            ),
+        }
+    )
     assert (request_view(respx2_router.calls), result) == expected[case_name(request)]
 
 
@@ -411,7 +474,15 @@ async def test_renew_and_release_decode_utf8_despite_hostile_charset(
 
     assert renew_res == RenewResult(expires_at=EXPIRES_AT)
     assert release_res == ReleaseResult(pocket=PocketFate.QUEUED, lease_id=LeaseId(VALID_UUIDV7))
-    assert (renew_res, release_res) == snapshot()
+    assert (renew_res, release_res) == snapshot(
+        (
+            RenewResult(expires_at=1700000000000),
+            ReleaseResult(
+                pocket=PocketFate.QUEUED,
+                lease_id=LeaseId(value="01960c90-7c4e-7b2a-9a1b-1234567890ab"),
+            ),
+        )
+    )
 
 
 async def test_renew_and_release_accept_batch_lease_id_shapes(
@@ -458,7 +529,20 @@ async def test_renew_and_release_accept_batch_lease_id_shapes(
     assert renewed == RenewResult(expires_at=EXPIRES_AT + 1000)
     assert released == ReleaseResult(pocket=PocketFate.IDLE, lease_id=batch_v7.lease_id)
     assert respx2_router.calls.call_count == FOUR_CALLS
-    assert request_view(respx2_router.calls) == snapshot()
+    assert request_view(respx2_router.calls) == snapshot("""\
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+sent| POST http://pachinko.invalid/leases/550e8400-e29b-41d4-a716-446655440000/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+sent| POST http://pachinko.invalid/leases/550e8400-e29b-41d4-a716-446655440000/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+""")
 
 
 @pytest.mark.parametrize("route_name", ["renew", "release"])
@@ -493,7 +577,42 @@ async def test_lifecycle_check_precedes_argument_validation(
         errors.append(exc_info.value)
 
     assert respx2_router.calls.call_count == 0
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "renew": """\
+raised| ClientClosedError: PachinkoClient must be entered as an async context manager and not
+...|  closed.
+cause| None
+
+raised| ClientClosedError: PachinkoClient must be entered as an async context manager and not
+...|  closed.
+cause| None
+
+raised| ClientClosedError: PachinkoClient must be entered as an async context manager and not
+...|  closed.
+cause| None
+
+raised| ClientClosedError: Supplied httpx2.AsyncClient has been closed.
+cause| None
+""",
+            "release": """\
+raised| ClientClosedError: PachinkoClient must be entered as an async context manager and not
+...|  closed.
+cause| None
+
+raised| ClientClosedError: PachinkoClient must be entered as an async context manager and not
+...|  closed.
+cause| None
+
+raised| ClientClosedError: PachinkoClient must be entered as an async context manager and not
+...|  closed.
+cause| None
+
+raised| ClientClosedError: Supplied httpx2.AsyncClient has been closed.
+cause| None
+""",
+        }
+    )
     assert "\n".join(error_view(err) for err in errors) == expected[case_name(request)]
 
 
@@ -527,7 +646,106 @@ async def test_malformed_lease_id_rejected_before_sending(
             await _call_route(client, route_name, cast("str", bad_lease_id), "consumer-1")
 
     assert respx2_router.calls.call_count == 0
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "empty-renew": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "empty-release": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "uppercase-renew": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "uppercase-release": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "mixed-case-renew": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "mixed-case-release": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "unhyphenated-renew": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "unhyphenated-release": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "non-hex-renew": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "non-hex-release": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "too-short-renew": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "too-short-release": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "too-long-renew": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "too-long-release": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "trailing-newline-renew": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "trailing-newline-release": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "dotdot-path-renew": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "dotdot-path-release": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "slash-renew": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "slash-release": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "int-renew": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "int-release": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "none-renew": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "none-release": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case_name(request)]
 
 
@@ -561,7 +779,50 @@ async def test_valid_shape_non_v7_uuid_is_sent_and_maps_409_lease_not_active(
     assert exc_info.value.status_code == HTTP_CONFLICT
     assert exc_info.value.code == "lease_not_active"
     assert exc_info.value.message == "lease not active"
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "str-renew": """\
+sent| POST http://pachinko.invalid/leases/550e8400-e29b-41d4-a716-446655440000/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+raised| LeaseNotActiveError: 409 lease_not_active: lease not active
+status_code| 409
+code| 'lease_not_active'
+message| 'lease not active'
+cause| None
+""",
+            "str-release": """\
+sent| POST http://pachinko.invalid/leases/550e8400-e29b-41d4-a716-446655440000/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+raised| LeaseNotActiveError: 409 lease_not_active: lease not active
+status_code| 409
+code| 'lease_not_active'
+message| 'lease not active'
+cause| None
+""",
+            "lease-id-renew": """\
+sent| POST http://pachinko.invalid/leases/550e8400-e29b-41d4-a716-446655440000/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+raised| LeaseNotActiveError: 409 lease_not_active: lease not active
+status_code| 409
+code| 'lease_not_active'
+message| 'lease not active'
+cause| None
+""",
+            "lease-id-release": """\
+sent| POST http://pachinko.invalid/leases/550e8400-e29b-41d4-a716-446655440000/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+raised| LeaseNotActiveError: 409 lease_not_active: lease not active
+status_code| 409
+code| 'lease_not_active'
+message| 'lease not active'
+cause| None
+""",
+        }
+    )
     assert (request_view(respx2_router.calls) + error_view(exc_info.value)) == expected[
         case_name(request)
     ]
@@ -589,7 +850,42 @@ async def test_invalid_consumer_id_rejected_before_sending(
             await _call_route(client, route_name, VALID_UUIDV7, cast("str", bad_consumer_id))
 
     assert respx2_router.calls.call_count == 0
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "empty-renew": """\
+raised| InvalidArgumentError: consumer_id must not be empty.
+cause| None
+""",
+            "empty-release": """\
+raised| InvalidArgumentError: consumer_id must not be empty.
+cause| None
+""",
+            "lone-surrogate-renew": """\
+raised| InvalidArgumentError: consumer_id must be valid UTF-8 without lone surrogates.
+cause| UnicodeEncodeError
+""",
+            "lone-surrogate-release": """\
+raised| InvalidArgumentError: consumer_id must be valid UTF-8 without lone surrogates.
+cause| UnicodeEncodeError
+""",
+            "int-renew": """\
+raised| InvalidArgumentError: consumer_id must be a str.
+cause| None
+""",
+            "int-release": """\
+raised| InvalidArgumentError: consumer_id must be a str.
+cause| None
+""",
+            "none-renew": """\
+raised| InvalidArgumentError: consumer_id must be a str.
+cause| None
+""",
+            "none-release": """\
+raised| InvalidArgumentError: consumer_id must be a str.
+cause| None
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case_name(request)]
 
 
@@ -630,7 +926,100 @@ async def test_renew_malformed_200_fails_closed_after_single_post(
 
     _assert_single_post(respx2_router)
     assert exc_info.value.status_code == HTTP_OK
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "missing-expires-at": """\
+raised| ProtocolError: Missing integer field 'expires_at' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{}'
+cause| None
+""",
+            "negative-expires-at": """\
+raised| ProtocolError: Expected non-negative integer field 'expires_at' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"expires_at": -1}'
+cause| None
+""",
+            "bool-true": """\
+raised| ProtocolError: Expected integer field 'expires_at' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"expires_at": true}'
+cause| None
+""",
+            "bool-false": """\
+raised| ProtocolError: Expected integer field 'expires_at' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"expires_at": false}'
+cause| None
+""",
+            "float": """\
+raised| ProtocolError: Expected integer field 'expires_at' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"expires_at": 1.5}'
+cause| None
+""",
+            "str": """\
+raised| ProtocolError: Expected integer field 'expires_at' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"expires_at": "1700000000000"}'
+cause| None
+""",
+            "null": """\
+raised| ProtocolError: Expected integer field 'expires_at' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"expires_at": null}'
+cause| None
+""",
+            "empty-body": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| None
+cause| JSONDecodeError
+""",
+            "not-json": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| 'not-json'
+cause| JSONDecodeError
+""",
+            "json-array": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '[]'
+cause| None
+""",
+            "json-int": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '123'
+cause| None
+""",
+            "invalid-utf8": """\
+raised| ProtocolError: Expected valid UTF-8 JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '��'
+cause| UnicodeDecodeError
+""",
+            "nan": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"expires_at": NaN}'
+cause| ValueError
+""",
+            "infinity": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"expires_at": Infinity}'
+cause| ValueError
+""",
+            "neg-infinity": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"expires_at": -Infinity}'
+cause| ValueError
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case_name(request)]
 
 
@@ -723,7 +1112,152 @@ async def test_release_malformed_200_fails_closed_after_single_post(
 
     _assert_single_post(respx2_router)
     assert exc_info.value.status_code == HTTP_OK
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "pre-t51-queued-missing-lease-id": """\
+raised| ProtocolError: Expected string field 'lease_id' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"pocket": "queued"}'
+cause| None
+""",
+            "pre-t51-idle-missing-lease-id": """\
+raised| ProtocolError: Expected string field 'lease_id' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"pocket": "idle"}'
+cause| None
+""",
+            "missing-pocket": """\
+raised| ProtocolError: Expected string field 'pocket' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab"}'
+cause| None
+""",
+            "unknown-pocket-parked": """\
+raised| ProtocolError: Unknown value 'parked' for enum field 'pocket' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"pocket": "parked", "lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab"}'
+cause| ValueError
+""",
+            "unknown-pocket-leased": """\
+raised| ProtocolError: Unknown value 'leased' for enum field 'pocket' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"pocket": "leased", "lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab"}'
+cause| ValueError
+""",
+            "empty-pocket": """\
+raised| ProtocolError: Unknown value '' for enum field 'pocket' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"pocket": "", "lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab"}'
+cause| ValueError
+""",
+            "int-pocket": """\
+raised| ProtocolError: Expected string field 'pocket' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"pocket": 123, "lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab"}'
+cause| None
+""",
+            "null-pocket": """\
+raised| ProtocolError: Expected string field 'pocket' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"pocket": null, "lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab"}'
+cause| None
+""",
+            "empty-lease-id": """\
+raised| ProtocolError: lease_id must be a 36-character hyphenated lower-case UUID.
+status_code| 200
+body_excerpt| '{"pocket": "queued", "lease_id": ""}'
+cause| InvalidArgumentError
+""",
+            "uppercase-lease-id": """\
+raised| ProtocolError: lease_id must be a 36-character hyphenated lower-case UUID.
+status_code| 200
+body_excerpt| '{"pocket": "queued", "lease_id": "01960C90-7C4E-7B2A-9A1B-1234567890AB"}'
+cause| InvalidArgumentError
+""",
+            "unhyphenated-lease-id": """\
+raised| ProtocolError: lease_id must be a 36-character hyphenated lower-case UUID.
+status_code| 200
+body_excerpt| '{"pocket": "queued", "lease_id": "01960c907c4e7b2a9a1b1234567890ab"}'
+cause| InvalidArgumentError
+""",
+            "non-hex-lease-id": """\
+raised| ProtocolError: lease_id must be a 36-character hyphenated lower-case UUID.
+status_code| 200
+body_excerpt| '{"pocket": "queued", "lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ag"}'
+cause| InvalidArgumentError
+""",
+            "trailing-newline-lease-id": """\
+raised| ProtocolError: lease_id must be a 36-character hyphenated lower-case UUID.
+status_code| 200
+body_excerpt| '{"pocket": "queued", "lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab\\\\n"}'
+cause| InvalidArgumentError
+""",
+            "int-lease-id": """\
+raised| ProtocolError: Expected string field 'lease_id' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"pocket": "queued", "lease_id": 123}'
+cause| None
+""",
+            "null-lease-id": """\
+raised| ProtocolError: Expected string field 'lease_id' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"pocket": "queued", "lease_id": null}'
+cause| None
+""",
+            "mismatched-lease-id": """\
+raised| ProtocolError: Mismatched lease_id in HTTP 200 release response: expected
+...|  '01960c90-7c4e-7b2a-9a1b-1234567890ab', got '01960c90-7c4e-7b2a-9a1b-ffffffffffff'.
+status_code| 200
+body_excerpt| '{"pocket": "queued", "lease_id": "01960c90-7c4e-7b2a-9a1b-ffffffffffff"}'
+cause| None
+""",
+            "empty-body": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| None
+cause| JSONDecodeError
+""",
+            "not-json": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| 'not-json'
+cause| JSONDecodeError
+""",
+            "json-array": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '[]'
+cause| None
+""",
+            "invalid-utf8": """\
+raised| ProtocolError: Expected valid UTF-8 JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '��'
+cause| UnicodeDecodeError
+""",
+            "nan": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"pocket": "queued", "lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "x":
+...|  NaN}'
+cause| ValueError
+""",
+            "infinity": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"pocket": "queued", "lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "x":
+...|  Infinity}'
+cause| ValueError
+""",
+            "neg-infinity": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"pocket": "queued", "lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "x":
+...|  -Infinity}'
+cause| ValueError
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case_name(request)]
 
 
@@ -786,7 +1320,118 @@ async def test_unexpected_status_and_invalid_refusals_raise_protocol_error(
 
     _assert_single_post(respx2_router)
     assert exc_info.value.status_code == case.status_code
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "201-created-renew": """\
+raised| ProtocolError: Expected string field 'error' in HTTP 201 response.
+status_code| 201
+body_excerpt| '{}'
+cause| None
+""",
+            "201-created-release": """\
+raised| ProtocolError: Expected string field 'error' in HTTP 201 response.
+status_code| 201
+body_excerpt| '{}'
+cause| None
+""",
+            "204-no-content-renew": """\
+raised| ProtocolError: Expected JSON object in HTTP 204 response body.
+status_code| 204
+body_excerpt| None
+cause| JSONDecodeError
+""",
+            "204-no-content-release": """\
+raised| ProtocolError: Expected JSON object in HTTP 204 response body.
+status_code| 204
+body_excerpt| None
+cause| JSONDecodeError
+""",
+            "307-redirect-not-followed-renew": """\
+raised| ProtocolError: Expected JSON object in HTTP 307 response body.
+status_code| 307
+body_excerpt| None
+cause| JSONDecodeError
+""",
+            "307-redirect-not-followed-release": """\
+raised| ProtocolError: Expected JSON object in HTTP 307 response body.
+status_code| 307
+body_excerpt| None
+cause| JSONDecodeError
+""",
+            "404-empty-renew": """\
+raised| ProtocolError: Expected JSON object in HTTP 404 response body.
+status_code| 404
+body_excerpt| None
+cause| JSONDecodeError
+""",
+            "404-empty-release": """\
+raised| ProtocolError: Expected JSON object in HTTP 404 response body.
+status_code| 404
+body_excerpt| None
+cause| JSONDecodeError
+""",
+            "414-uri-too-long-renew": """\
+raised| ProtocolError: Expected JSON object in HTTP 414 response body.
+status_code| 414
+body_excerpt| 'URI Too Long'
+cause| JSONDecodeError
+""",
+            "414-uri-too-long-release": """\
+raised| ProtocolError: Expected JSON object in HTTP 414 response body.
+status_code| 414
+body_excerpt| 'URI Too Long'
+cause| JSONDecodeError
+""",
+            "500-internal-renew": """\
+raised| ProtocolError: Expected JSON object in HTTP 500 response body.
+status_code| 500
+body_excerpt| 'boom'
+cause| JSONDecodeError
+""",
+            "500-internal-release": """\
+raised| ProtocolError: Expected JSON object in HTTP 500 response body.
+status_code| 500
+body_excerpt| 'boom'
+cause| JSONDecodeError
+""",
+            "502-proxy-renew": """\
+raised| ProtocolError: Expected JSON object in HTTP 502 response body.
+status_code| 502
+body_excerpt| 'bad gateway'
+cause| JSONDecodeError
+""",
+            "502-proxy-release": """\
+raised| ProtocolError: Expected JSON object in HTTP 502 response body.
+status_code| 502
+body_excerpt| 'bad gateway'
+cause| JSONDecodeError
+""",
+            "unknown-refusal-code-renew": """\
+raised| ProtocolError: Unexpected refusal pair (409, 'future_refusal_code') from service.
+status_code| 409
+body_excerpt| '{"error": "future_refusal_code", "message": "unmapped"}'
+cause| None
+""",
+            "unknown-refusal-code-release": """\
+raised| ProtocolError: Unexpected refusal pair (409, 'future_refusal_code') from service.
+status_code| 409
+body_excerpt| '{"error": "future_refusal_code", "message": "unmapped"}'
+cause| None
+""",
+            "known-code-wrong-status-renew": """\
+raised| ProtocolError: Unexpected refusal pair (400, 'lease_not_active') from service.
+status_code| 400
+body_excerpt| '{"error": "lease_not_active", "message": "wrong status"}'
+cause| None
+""",
+            "known-code-wrong-status-release": """\
+raised| ProtocolError: Unexpected refusal pair (400, 'lease_not_active') from service.
+status_code| 400
+body_excerpt| '{"error": "lease_not_active", "message": "wrong status"}'
+cause| None
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case_name(request)]
 
 
@@ -828,7 +1473,28 @@ async def test_release_ambiguous_first_answer_never_retries_into_queued_409(
 
     _assert_single_post(respx2_router)
     assert exc_info.value.status_code == expected_status
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "proxy-502-then-queued-409": """\
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+raised| ProtocolError: Expected JSON object in HTTP 502 response body.
+status_code| 502
+body_excerpt| 'proxy timeout'
+cause| JSONDecodeError
+""",
+            "malformed-200-then-queued-409": """\
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+raised| ProtocolError: Expected string field 'lease_id' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"pocket": "queued"}'
+cause| None
+""",
+        }
+    )
     assert (request_view(respx2_router.calls) + error_view(exc_info.value)) == expected[
         case_name(request)
     ]
@@ -920,7 +1586,164 @@ async def test_all_refusals_mapped_without_retry_and_408_is_not_pull_timeout(
     assert err.status_code == case.status_code
     assert err.code == case.wire_code
     assert err.message == message
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "bad-request-renew": """\
+raised| BadRequestError: 400 bad_request: verbatim bad_request detail
+status_code| 400
+code| 'bad_request'
+message| 'verbatim bad_request detail'
+cause| None
+""",
+            "bad-request-release": """\
+raised| BadRequestError: 400 bad_request: verbatim bad_request detail
+status_code| 400
+code| 'bad_request'
+message| 'verbatim bad_request detail'
+cause| None
+""",
+            "lease-not-active-renew": """\
+raised| LeaseNotActiveError: 409 lease_not_active: verbatim lease_not_active detail
+status_code| 409
+code| 'lease_not_active'
+message| 'verbatim lease_not_active detail'
+cause| None
+""",
+            "lease-not-active-release": """\
+raised| LeaseNotActiveError: 409 lease_not_active: verbatim lease_not_active detail
+status_code| 409
+code| 'lease_not_active'
+message| 'verbatim lease_not_active detail'
+cause| None
+""",
+            "lease-not-yours-renew": """\
+raised| LeaseNotYoursError: 403 lease_not_yours: verbatim lease_not_yours detail
+status_code| 403
+code| 'lease_not_yours'
+message| 'verbatim lease_not_yours detail'
+cause| None
+""",
+            "lease-not-yours-release": """\
+raised| LeaseNotYoursError: 403 lease_not_yours: verbatim lease_not_yours detail
+status_code| 403
+code| 'lease_not_yours'
+message| 'verbatim lease_not_yours detail'
+cause| None
+""",
+            "body-too-large-renew": """\
+raised| BodyTooLargeError: 413 body_too_large: verbatim body_too_large detail
+status_code| 413
+code| 'body_too_large'
+message| 'verbatim body_too_large detail'
+cause| None
+""",
+            "body-too-large-release": """\
+raised| BodyTooLargeError: 413 body_too_large: verbatim body_too_large detail
+status_code| 413
+code| 'body_too_large'
+message| 'verbatim body_too_large detail'
+cause| None
+""",
+            "request-timeout-renew": """\
+raised| RequestTimeoutError: 408 request_timeout: verbatim request_timeout detail
+status_code| 408
+code| 'request_timeout'
+message| 'verbatim request_timeout detail'
+cause| None
+""",
+            "request-timeout-release": """\
+raised| RequestTimeoutError: 408 request_timeout: verbatim request_timeout detail
+status_code| 408
+code| 'request_timeout'
+message| 'verbatim request_timeout detail'
+cause| None
+""",
+            "not-ready-renew": """\
+raised| NotReadyError: 503 not_ready: verbatim not_ready detail
+status_code| 503
+code| 'not_ready'
+message| 'verbatim not_ready detail'
+cause| None
+""",
+            "not-ready-release": """\
+raised| NotReadyError: 503 not_ready: verbatim not_ready detail
+status_code| 503
+code| 'not_ready'
+message| 'verbatim not_ready detail'
+cause| None
+""",
+            "record-not-held-renew": """\
+raised| RecordNotHeldError: 404 record_not_held: verbatim record_not_held detail
+status_code| 404
+code| 'record_not_held'
+message| 'verbatim record_not_held detail'
+cause| None
+""",
+            "record-not-held-release": """\
+raised| RecordNotHeldError: 404 record_not_held: verbatim record_not_held detail
+status_code| 404
+code| 'record_not_held'
+message| 'verbatim record_not_held detail'
+cause| None
+""",
+            "mark-conflict-renew": """\
+raised| MarkConflictError: 409 mark_conflict: verbatim mark_conflict detail
+status_code| 409
+code| 'mark_conflict'
+message| 'verbatim mark_conflict detail'
+cause| None
+""",
+            "mark-conflict-release": """\
+raised| MarkConflictError: 409 mark_conflict: verbatim mark_conflict detail
+status_code| 409
+code| 'mark_conflict'
+message| 'verbatim mark_conflict detail'
+cause| None
+""",
+            "equal-rank-renew": """\
+raised| EqualRankError: 409 equal_rank: verbatim equal_rank detail
+status_code| 409
+code| 'equal_rank'
+message| 'verbatim equal_rank detail'
+cause| None
+""",
+            "equal-rank-release": """\
+raised| EqualRankError: 409 equal_rank: verbatim equal_rank detail
+status_code| 409
+code| 'equal_rank'
+message| 'verbatim equal_rank detail'
+cause| None
+""",
+            "too-many-rows-renew": """\
+raised| TooManyRowsError: 413 too_many_rows: verbatim too_many_rows detail
+status_code| 413
+code| 'too_many_rows'
+message| 'verbatim too_many_rows detail'
+cause| None
+""",
+            "too-many-rows-release": """\
+raised| TooManyRowsError: 413 too_many_rows: verbatim too_many_rows detail
+status_code| 413
+code| 'too_many_rows'
+message| 'verbatim too_many_rows detail'
+cause| None
+""",
+            "payload-too-large-renew": """\
+raised| PayloadTooLargeError: 413 payload_too_large: verbatim payload_too_large detail
+status_code| 413
+code| 'payload_too_large'
+message| 'verbatim payload_too_large detail'
+cause| None
+""",
+            "payload-too-large-release": """\
+raised| PayloadTooLargeError: 413 payload_too_large: verbatim payload_too_large detail
+status_code| 413
+code| 'payload_too_large'
+message| 'verbatim payload_too_large detail'
+cause| None
+""",
+        }
+    )
     assert error_view(err) == expected[case_name(request)]
 
 
@@ -979,7 +1802,50 @@ async def test_transport_errors_are_mapped_chained_and_never_retried(
     _assert_single_post(respx2_router)
     assert type(exc_info.value) is expected_cls
     assert exc_info.value.__cause__ is transport_exc
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "connect-error-renew": """\
+raised| TransportError: HTTP transport error during POST
+...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew: connection refused
+cause| ConnectError
+""",
+            "connect-error-release": """\
+raised| TransportError: HTTP transport error during POST
+...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release: connection refused
+cause| ConnectError
+""",
+            "read-error-renew": """\
+raised| TransportError: HTTP transport error during POST
+...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew: connection reset
+cause| ReadError
+""",
+            "read-error-release": """\
+raised| TransportError: HTTP transport error during POST
+...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release: connection reset
+cause| ReadError
+""",
+            "read-timeout-renew": """\
+raised| TransportTimeoutError: HTTP transport timeout during POST
+...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew: read timed out
+cause| ReadTimeout
+""",
+            "read-timeout-release": """\
+raised| TransportTimeoutError: HTTP transport timeout during POST
+...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release: read timed out
+cause| ReadTimeout
+""",
+            "write-timeout-renew": """\
+raised| TransportTimeoutError: HTTP transport timeout during POST
+...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew: write timed out
+cause| WriteTimeout
+""",
+            "write-timeout-release": """\
+raised| TransportTimeoutError: HTTP transport timeout during POST
+...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release: write timed out
+cause| WriteTimeout
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case_name(request)]
 
 
@@ -1066,7 +1932,26 @@ async def test_inflight_client_close_raises_client_closed_error(
 
     _assert_single_post(respx2_router)
     assert exc_info.value.__cause__ is cause
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "owned-renew": """\
+raised| ClientClosedError: PachinkoClient transport has been closed.
+cause| ReadError
+""",
+            "owned-release": """\
+raised| ClientClosedError: PachinkoClient transport has been closed.
+cause| ReadError
+""",
+            "supplied-renew": """\
+raised| ClientClosedError: Supplied httpx2.AsyncClient has been closed.
+cause| ReadError
+""",
+            "supplied-release": """\
+raised| ClientClosedError: Supplied httpx2.AsyncClient has been closed.
+cause| ReadError
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case_name(request)]
 
 

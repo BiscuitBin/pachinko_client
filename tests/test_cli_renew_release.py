@@ -111,7 +111,23 @@ def test_cli_renew_prints_expires_at_json_and_exits_zero(
     _assert_consumer_body(route.calls[0].request, "consumer-1")
     _assert_consumer_body(route.calls[1].request, "consumer/1 %")
     runs = [(plain_args, plain_res), (special_args, special_res)]
-    assert _transcripts(runs, respx2_router.calls) == snapshot()
+    assert _transcripts(runs, respx2_router.calls) == snapshot("""\
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+out| {"expires_at": 1700000000000}
+exit 0
+
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  'consumer/1 %'
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer/1 %"}
+out| {"expires_at": 1700000001000}
+exit 0
+""")
 
 
 @pytest.mark.parametrize("wire_pocket", ["queued", "idle"])
@@ -138,7 +154,28 @@ def test_cli_release_prints_pocket_and_lease_id_json_and_exits_zero(
     }
     assert route.call_count == 1
     _assert_consumer_body(route.calls[0].request, "consumer-1")
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "queued": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+out| {"pocket": "queued", "lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab"}
+exit 0
+""",
+            "idle": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+out| {"pocket": "idle", "lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab"}
+exit 0
+""",
+        }
+    )
     assert cli_transcript(args, res, calls=respx2_router.calls) == expected[case_name(request)]
 
 
@@ -167,7 +204,62 @@ def test_cli_invalid_arguments_exit_two_with_zero_requests(
         transcripts.append(cli_transcript(args, res, calls=respx2_router.calls))
 
     assert respx2_router.calls.call_count == 0
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "renew": """\
+$ pachinko-client renew 01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| nothing
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+
+$ pachinko-client --base-url http://pachinko.invalid renew not-a-uuid consumer-1
+sent| nothing
+err| {"error": "invalid_argument", "message": "lease_id must be a 36-character hyphenated
+...|  lower-case UUID."}
+exit 2
+
+$ pachinko-client --base-url http://pachinko.invalid renew 01960C90-7C4E-7B2A-9A1B-1234567890AB
+...|  consumer-1
+sent| nothing
+err| {"error": "invalid_argument", "message": "lease_id must be a 36-character hyphenated
+...|  lower-case UUID."}
+exit 2
+
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  ''
+sent| nothing
+err| {"error": "invalid_argument", "message": "consumer_id must not be empty."}
+exit 2
+""",
+            "release": """\
+$ pachinko-client release 01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| nothing
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+
+$ pachinko-client --base-url http://pachinko.invalid release not-a-uuid consumer-1
+sent| nothing
+err| {"error": "invalid_argument", "message": "lease_id must be a 36-character hyphenated
+...|  lower-case UUID."}
+exit 2
+
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960C90-7C4E-7B2A-9A1B-1234567890AB consumer-1
+sent| nothing
+err| {"error": "invalid_argument", "message": "lease_id must be a 36-character hyphenated
+...|  lower-case UUID."}
+exit 2
+
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab ''
+sent| nothing
+err| {"error": "invalid_argument", "message": "consumer_id must not be empty."}
+exit 2
+""",
+        }
+    )
     assert "\n".join(transcripts) == expected[case_name(request)]
 
 
@@ -196,7 +288,28 @@ def test_cli_non_v7_uuidv4_is_sent_and_maps_409_exit_22(
     }
     assert route.call_count == 1
     _assert_consumer_body(route.calls[0].request, "consumer-1")
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "renew": """\
+$ pachinko-client --base-url http://pachinko.invalid renew 550e8400-e29b-41d4-a716-446655440000
+...|  consumer-1
+sent| POST http://pachinko.invalid/leases/550e8400-e29b-41d4-a716-446655440000/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "lease_not_active", "status_code": 409, "message": "lease not active"}
+exit 22
+""",
+            "release": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  550e8400-e29b-41d4-a716-446655440000 consumer-1
+sent| POST http://pachinko.invalid/leases/550e8400-e29b-41d4-a716-446655440000/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "lease_not_active", "status_code": 409, "message": "lease not active"}
+exit 22
+""",
+        }
+    )
     assert cli_transcript(args, res, calls=respx2_router.calls) == expected[case_name(request)]
 
 
@@ -244,7 +357,208 @@ def test_cli_renew_and_release_refusal_exit_codes(
     }
     assert "consumer_id" not in err
     assert route.call_count == 1
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "bad_request-renew": """\
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "bad_request", "status_code": 400, "message": "refusal detail"}
+exit 20
+""",
+            "bad_request-release": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "bad_request", "status_code": 400, "message": "refusal detail"}
+exit 20
+""",
+            "equal_rank-renew": """\
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "equal_rank", "status_code": 409, "message": "refusal detail"}
+exit 21
+""",
+            "equal_rank-release": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "equal_rank", "status_code": 409, "message": "refusal detail"}
+exit 21
+""",
+            "lease_not_active-renew": """\
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "lease_not_active", "status_code": 409, "message": "refusal detail"}
+exit 22
+""",
+            "lease_not_active-release": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "lease_not_active", "status_code": 409, "message": "refusal detail"}
+exit 22
+""",
+            "lease_not_yours-renew": """\
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "lease_not_yours", "status_code": 403, "message": "refusal detail"}
+exit 23
+""",
+            "lease_not_yours-release": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "lease_not_yours", "status_code": 403, "message": "refusal detail"}
+exit 23
+""",
+            "record_not_held-renew": """\
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "record_not_held", "status_code": 404, "message": "refusal detail"}
+exit 24
+""",
+            "record_not_held-release": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "record_not_held", "status_code": 404, "message": "refusal detail"}
+exit 24
+""",
+            "mark_conflict-renew": """\
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "mark_conflict", "status_code": 409, "message": "refusal detail"}
+exit 25
+""",
+            "mark_conflict-release": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "mark_conflict", "status_code": 409, "message": "refusal detail"}
+exit 25
+""",
+            "too_many_rows-renew": """\
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "too_many_rows", "status_code": 413, "message": "refusal detail"}
+exit 26
+""",
+            "too_many_rows-release": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "too_many_rows", "status_code": 413, "message": "refusal detail"}
+exit 26
+""",
+            "payload_too_large-renew": """\
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "payload_too_large", "status_code": 413, "message": "refusal detail"}
+exit 27
+""",
+            "payload_too_large-release": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "payload_too_large", "status_code": 413, "message": "refusal detail"}
+exit 27
+""",
+            "body_too_large-renew": """\
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "body_too_large", "status_code": 413, "message": "refusal detail"}
+exit 28
+""",
+            "body_too_large-release": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "body_too_large", "status_code": 413, "message": "refusal detail"}
+exit 28
+""",
+            "not_ready-renew": """\
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "not_ready", "status_code": 503, "message": "refusal detail"}
+exit 29
+""",
+            "not_ready-release": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "not_ready", "status_code": 503, "message": "refusal detail"}
+exit 29
+""",
+            "request_timeout-renew": """\
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "request_timeout", "status_code": 408, "message": "refusal detail"}
+exit 30
+""",
+            "request_timeout-release": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "request_timeout", "status_code": 408, "message": "refusal detail"}
+exit 30
+""",
+        }
+    )
     assert cli_transcript(args, res, calls=respx2_router.calls) == expected[case_name(request)]
 
 
@@ -291,7 +605,66 @@ def test_cli_transport_and_protocol_errors_exit_10_11_12(
 
     assert route.call_count == THREE_CALLS
     runs = [(args, conn_res), (args, timeout_res), (args, proto_res)]
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "renew": """\
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "transport_error", "message": "HTTP transport error during POST
+...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew: down"}
+exit 10
+
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "transport_timeout", "message": "HTTP transport timeout during POST
+...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew: slow"}
+exit 11
+
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "protocol_error", "status_code": 200, "message": "Missing integer field
+...|  'expires_at' in HTTP 200 response."}
+exit 12
+""",
+            "release": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "transport_error", "message": "HTTP transport error during POST
+...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release: down"}
+exit 10
+
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "transport_timeout", "message": "HTTP transport timeout during POST
+...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release: slow"}
+exit 11
+
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "protocol_error", "status_code": 200, "message": "Expected string field
+...|  'lease_id' in HTTP 200 response."}
+exit 12
+""",
+        }
+    )
     assert _transcripts(runs, respx2_router.calls) == expected[case_name(request)]
 
 
@@ -314,7 +687,17 @@ def test_cli_release_mismatched_lease_id_exits_12(
     assert err["error"] == "protocol_error"
     assert err["status_code"] == HTTPStatus.OK
     assert route.call_count == 1
-    assert cli_transcript(args, res, calls=respx2_router.calls) == snapshot()
+    assert cli_transcript(args, res, calls=respx2_router.calls) == snapshot("""\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release
+...|  (application/json)
+sent| {"consumer_id":"consumer-1"}
+err| {"error": "protocol_error", "status_code": 200, "message": "Mismatched lease_id in HTTP
+...|  200 release response: expected '01960c90-7c4e-7b2a-9a1b-1234567890ab', got
+...|  '01960c90-7c4e-7b2a-9a1b-ffffffffffff'."}
+exit 12
+""")
 
 
 @pytest.mark.parametrize("command", ["renew", "release"])
@@ -333,7 +716,44 @@ def test_cli_renew_and_release_help_sets_explicit_metavars(
     assert "CONSUMER_ID" in res.stdout
     assert "lease_id" not in res.stdout
     assert "consumer_id" not in res.stdout
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "renew": """\
+$ pachinko-client renew --help
+out|
+out|  Usage: pachinko-client renew [OPTIONS] {LEASE_ID} {CONSUMER_ID}
+out|
+out|  Extend a consumer's active lease.
+out|
+out| ╭─ Arguments ──────────────────────────────────────────────────────────────────────────╮
+out| │ *    LEASE_ID         <str>  Active lease identifier (UUID). [required]              │
+out| │ *    CONSUMER_ID      <str>  Consumer identifier. [required]                         │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out| ╭─ Options ────────────────────────────────────────────────────────────────────────────╮
+out| │ --help        <bool>  Show this message and exit.                                    │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out|
+exit 0
+""",
+            "release": """\
+$ pachinko-client release --help
+out|
+out|  Usage: pachinko-client release [OPTIONS] {LEASE_ID} {CONSUMER_ID}
+out|
+out|  Release a consumer's active lease and reconcile its held records.
+out|
+out| ╭─ Arguments ──────────────────────────────────────────────────────────────────────────╮
+out| │ *    LEASE_ID         <str>  Active lease identifier (UUID). [required]              │
+out| │ *    CONSUMER_ID      <str>  Consumer identifier. [required]                         │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out| ╭─ Options ────────────────────────────────────────────────────────────────────────────╮
+out| │ --help        <bool>  Show this message and exit.                                    │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out|
+exit 0
+""",
+        }
+    )
     assert cli_transcript(args, res) == expected[case_name(request)]
 
 
@@ -380,5 +800,49 @@ def test_cli_renew_and_release_usage_errors_exit_two_with_zero_requests(
     )
     assert reason in res.stderr
     assert respx2_router.calls.call_count == 0
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "renew-missing-lease-id": """\
+$ pachinko-client --base-url http://pachinko.invalid renew
+sent| nothing
+err| Usage: pachinko-client renew [OPTIONS] {LEASE_ID} {CONSUMER_ID}
+err| Try 'pachinko-client renew --help' for help.
+err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
+err| │ Missing argument 'LEASE_ID'.                                                         │
+err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+exit 2
+""",
+            "renew-missing-consumer-id": """\
+$ pachinko-client --base-url http://pachinko.invalid renew 01960c90-7c4e-7b2a-9a1b-1234567890ab
+sent| nothing
+err| Usage: pachinko-client renew [OPTIONS] {LEASE_ID} {CONSUMER_ID}
+err| Try 'pachinko-client renew --help' for help.
+err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
+err| │ Missing argument 'CONSUMER_ID'.                                                      │
+err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+exit 2
+""",
+            "release-missing-lease-id": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+sent| nothing
+err| Usage: pachinko-client release [OPTIONS] {LEASE_ID} {CONSUMER_ID}
+err| Try 'pachinko-client release --help' for help.
+err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
+err| │ Missing argument 'LEASE_ID'.                                                         │
+err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+exit 2
+""",
+            "release-missing-consumer-id": """\
+$ pachinko-client --base-url http://pachinko.invalid release
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab
+sent| nothing
+err| Usage: pachinko-client release [OPTIONS] {LEASE_ID} {CONSUMER_ID}
+err| Try 'pachinko-client release --help' for help.
+err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
+err| │ Missing argument 'CONSUMER_ID'.                                                      │
+err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+exit 2
+""",
+        }
+    )
     assert cli_transcript(args, res, calls=respx2_router.calls) == expected[case_name(request)]
