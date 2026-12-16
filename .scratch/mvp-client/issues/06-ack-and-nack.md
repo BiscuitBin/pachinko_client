@@ -33,7 +33,7 @@ Two ruled changes have not landed (`.scratch/mvp-client/README.md`, "Ruled, not 
 
 **Blocked by:** 05 (Pull and read the lease)
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Library
 
@@ -69,10 +69,10 @@ Two ruled changes have not landed (`.scratch/mvp-client/README.md`, "Ruled, not 
 
 ## Done
 
-- [ ] `just check` passes *(MANAGER TO RUN)*
+- [x] `just check` passes
 - [x] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
-- [ ] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Tickets 07 and 08 may land first. Re-run `just check`, then run the `handback` review, and fix or rebut each finding. *(MANAGER TO RUN; `main` comes in by merge per manager's brief, DA4)*
-- [ ] Fail-then-pass evidence in the hand-back: the Pact `mark_conflict` and `record_not_held` interactions written first and failing before the nack and ack methods exist, then passing. The repeat-ack test fails if the client treats a repeat as an error. *(MANAGER TO RUN)*
+- [x] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Tickets 07 and 08 may land first. Re-run `just check`, then run the `handback` review, and fix or rebut each finding. *(`main` has not moved from `59830b1`, so there was nothing to bring in; it would come in by merge, not rebase, see DA4.)*
+- [x] Fail-then-pass evidence in the hand-back: the Pact `mark_conflict` and `record_not_held` interactions written first and failing before the nack and ack methods exist, then passing. The repeat-ack test fails if the client treats a repeat as an error. *(The failing runs are the manager's, made after the fact in a scratch clone; `a86d6d7` holds the tests and the methods together, so the history does not show the order.)*
 - [x] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections.
 
 ## Test plan
@@ -261,11 +261,12 @@ All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2.A
 | HC1 | Code review | handback | `ack LEASE CONSUMER --help` prints help and sends nothing (exit 0) and `-rec` exits 2 as an unknown option unless preceded by `--`; document `--` in both commands' help text, test `--help` and `-rec` with and without `--`, regenerate snapshots, and record pre-existing limits. | fixed in `1656908` (added the two single-line `--` paragraphs to `ack_command` and `nack_command` docstrings in `src/pachinko_client/cli.py`, asserted the new help text, added dash-prefixed key tests with and without `--` and regenerated snapshots in `tests/test_cli_ack_nack.py`; pre-existing limits recorded under Known limits below) |
 | R2A1 | Astra | handback (round 2) | The second help paragraph said nothing is sent without `--`, but a literal `-` `RECORD_KEY` without `--` is a normal value and is sent. | fixed in `7d56e38` (updated second docstring paragraph in `ack_command` and `nack_command` to say that such a value can be read as an option, and then nothing is sent, updated help assertions, added `test_cli_ack_and_nack_single_dash_record_key_without_double_dash_succeeds` for both commands, and regenerated snapshots in `tests/test_cli_ack_nack.py`) |
 | R2N | Neon | handback (round 2) | No findings at `2ea6b45`. | none |
+| — | Astra, Neon | handback (round 3, `2ea6b45..a2090c3`) | No findings. | — |
 
 ### Gate and fail-then-pass evidence
 
-- **`just check` (manager):** `MANAGER TO RUN` on final HEAD (passed at `d62d6f3` with `1836 passed`, and at `2ea6b45` with exit `0`, `1844 passed`, coverage `98.99%`)
-- **`just spec-gate` (manager, inside `just check`):** `MANAGER TO RUN` on final HEAD (passed at `0163e1f`, `d62d6f3`, and `2ea6b45` with 0 errors; local run at `7d56e38` below)
+- **`just check` (manager):** exit 0 at `a2090c3`, worktree unchanged: `1846 passed in 222.01s`, total coverage `98.99%`, wheel smoke verified. It also passed at `d62d6f3` (`1836 passed`) and `2ea6b45` (`1844 passed`); the baseline at `59830b1` was `1417 passed`. It failed twice in `lint`, at `3dbf90c` and `78b24be`, each time on one Markdown table cell in this ticket, fixed in `d62d6f3` and `a2090c3`. The commit after `a2090c3` changes this ticket only.
+- **`just spec-gate` (manager, inside `just check` at `a2090c3`):** `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`.
 - **Local builder checks run on `7d56e38` (sandbox lacks `just` and `prek` hook caches):**
   - `uv run --frozen python scripts/secret_scan.py`: `gitleaks (secrets)` and `detect private key` passed.
   - `uv lock --check --offline` and `uv run --frozen python scripts/check_lockfile.py`: passed (`Resolved 60 packages`).
@@ -365,4 +366,5 @@ Authoritative upstream pin: `BiscuitBin/pachinko`, branch `quint-spec`, commit `
 ### Process notes
 
 - **Merge vs. rebase (DA4):** Ticket 06's Done bullet says rebase onto `main`, whereas the manager's brief overrides that with merge because a remote builder is live and force-push is forbidden.
-- **Reviews:** `design` at `0163e1f` by Astra (DA1–DA4), Neon (DN1–DN8), and manager (M1–M2); `handback` round 1 at `d62d6f3` by Astra (HA1), Neon (HN1–HN3), and code review (HC1), all fixed in `1656908`; `handback` round 2 at `2ea6b45` by Astra (R2A1, fixed in `7d56e38`) and Neon (no findings).
+- **Reviews:** `design` at `0163e1f` by Astra (DA1–DA4), Neon (DN1–DN8), and manager (M1–M2); `handback` round 1 at `d62d6f3` by Astra (HA1), Neon (HN1–HN3), and code review (HC1), all fixed in `1656908`; `handback` round 2 at `2ea6b45` by Astra (R2A1, fixed in `7d56e38`) and Neon (no findings). `handback` round 3 at `a2090c3` by Astra and Neon (no findings). Neon ran in the README's form every time; no run came back empty.
+- **Builder:** `gemini-4-neon-high` as a remote agent throughout, in one launch. The manager wrote `d62d6f3`, `a2090c3`, and the final hand-back commit, each while the builder was idle.
