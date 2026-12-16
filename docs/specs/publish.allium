@@ -257,7 +257,9 @@ surface PublishCliSurface {
         -- writes `{"error": "invalid_argument", "message": "<detail>"}`
         -- naming the path as given and the reason (OS reason on `OSError`,
         -- closed-buffer or NUL-byte-path `ValueError`, or closed stdin) to
-        -- stderr (empty stdout), sends zero requests, and exits `2`. On
+        -- stderr (empty stdout), sends zero requests, and exits `2`. A
+        -- non-blocking stdin is refused the same way before it is read, because
+        -- a read that stops at the first gap would publish a cut payload. On
         -- success, prints `{"outcome": "<created|new_key|superseded|stale>"}`
         -- to stdout (empty stderr) and exits `0`. `EqualRankError` exits `21`;
         -- other refusals and errors follow `client/CliRouteInvocation`.
