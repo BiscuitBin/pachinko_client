@@ -168,15 +168,16 @@ surface PublishLibrarySurface {
         -- `PachinkoClient.publish_batch(records) -> BatchPublishResult` checks
         -- open client state before validating arguments (`ClientClosedError`
         -- wins on an unentered or closed client, or closed supplied client).
-        -- It takes a non-empty `Sequence` of `PublishRecord` items (each
+        -- It takes a non-empty `Sequence` of `PublishRecord` records (each
         -- validated on construction via the shared wire codecs for non-empty
         -- strict-UTF-8 `pocket_key` and `record_key`, signed 64-bit `rank`,
-        -- and strict `bytes` `payload`). Passing a `records` value that is not
-        -- a `Sequence` (such as a generator, `set`, `dict`, or `None`), a
-        -- `str`/`bytes`/`bytearray`, an empty sequence, or any element that is
-        -- not a `PublishRecord` raises `InvalidArgumentError` before sending.
-        -- `publish_batch` snapshots `records` into an immutable tuple before
-        -- sending `POST /records` with exact JSON body
+        -- and strict `bytes` `payload`, which is encoded as canonical padded
+        -- base64 so empty and non-UTF-8 bytes round-trip). Passing a `records`
+        -- value that is not a `Sequence` (such as a generator, `set`, `dict`,
+        -- or `None`), a `str`/`bytes`/`bytearray`, an empty sequence, or any
+        -- element that is not a `PublishRecord` raises `InvalidArgumentError`
+        -- before sending. `publish_batch` snapshots `records` into an
+        -- immutable tuple before sending `POST /records` with exact JSON body
         -- `{"records": [{"pocket_key", "record_key", "rank", "payload"}, ...]}`
         -- and no extra fields (unknown request fields are refused by the
         -- service with `400 bad_request` for the whole batch). Keys in JSON
@@ -190,15 +191,17 @@ surface PublishLibrarySurface {
         -- differs from the pre-request snapshot tuple's length (even if the
         -- caller mutated a list while the request was in flight), or whose
         -- `outcomes` field is missing, not a list, or contains a non-string or
-        -- unknown entry, fails closed with `ProtocolError`. Whole-batch
-        -- refusals apply before any row takes effect, checked in order:
+        -- unknown entry, fails closed with `ProtocolError`. The route's five
+        -- ordered whole-batch refusals apply before any row takes effect:
         -- (1) `413 body_too_large`, (2) `400 bad_request` (invalid JSON,
         -- unknown/missing/wrongly typed field, out-of-range rank, or empty
         -- `records`), (3) `413 too_many_rows`, (4) `400 bad_request` (first bad
-        -- base64 row), (5) `413 payload_too_large` (first oversized row), plus
-        -- cross-cutting `408 request_timeout` and `503 not_ready`; any refusal
-        -- from the 11-row map maps to its typed `RefusalError` (never
-        -- `PullTimeoutError`) through `client/WireRefusalMappingSurface`.
+        -- base64 row), and (5) `413 payload_too_large` (first oversized row).
+        -- Separately, a batch answered `408 request_timeout` may still have
+        -- been applied (a command already sent to the service's owner is not
+        -- withdrawn), and `503 not_ready` is returned once the owner stops;
+        -- any refusal from the 11-row map maps to its typed `RefusalError`
+        -- (never `PullTimeoutError`) through `client/WireRefusalMappingSurface`.
         -- Refusal `message` text (whether `records[n]` 0-based or `row N`
         -- 1-based) is passed through verbatim without parsing. Retrying after
         -- `408` or transport failure is safe (never automatic); per-row `stale`
@@ -305,29 +308,33 @@ surface PublishCliSurface {
         -- refused the same way before it is read, because a read that stops at
         -- the first gap would read a cut batch (not checked on Windows). Raw
         -- input bytes are split on LF (`\n`, never `splitlines()`, so valid
-        -- rows are not cut at `U+2028` or bare CR while a CRLF trailing CR
-        -- stays as JSON whitespace), decoded as strict UTF-8, and buffered in
-        -- memory as `PublishRecord` rows before sending one `POST /records`
+        -- rows are not cut at `U+2028` or bare CR while a CRLF trailing CR or
+        -- bare CR between JSON tokens stays as JSON whitespace), and each line
+        -- is decoded as strict UTF-8 and parsed in order so the first bad line
+        -- is the one reported (including for invalid UTF-8), buffering all
+        -- `PublishRecord` rows in memory before sending one `POST /records`
         -- request with no client-side row count cap. A blank line contains
         -- only JSON whitespace (space `U+0020`, horizontal tab `U+0009`, and
         -- carriage return `U+000D`, including an empty line) and is skipped;
         -- 1-based line numbers count blank lines too, and lines holding other
         -- whitespace (such as `U+000B`, `U+000C`, `U+00A0`, `U+2028`, or a
-        -- UTF-8 BOM) are not blank and fail JSON parsing on their 1-based
-        -- line. Each non-blank line must be a JSON object with exact keys
-        -- `pocket_key`, `record_key`, `rank`, and `payload` (decoded with
-        -- `decode_payload` and validated via `PublishRecord`), with no
-        -- repeated keys in a JSON object and no non-standard JSON constants
-        -- (`NaN`, `Infinity`, `-Infinity`). Invalid UTF-8, invalid JSON
-        -- (including non-standard constants, over-long integer literals
-        -- raising `ValueError`, and over-deep nesting raising `RecursionError`,
-        -- each reported with stable client-authored detail text rather than
-        -- Python-version-varying exception text), repeated keys, non-object
-        -- JSON, extra or missing keys, wrong types, invalid record fields,
-        -- invalid canonical base64, or zero non-blank lines writes
+        -- UTF-8 BOM, alone or preceding a row) are not blank and fail JSON
+        -- parsing on their 1-based line. Each non-blank line must be a JSON
+        -- object with exact keys `pocket_key`, `record_key`, `rank`, and
+        -- `payload` (decoded with `decode_payload` and validated via
+        -- `PublishRecord`), with no repeated keys in a JSON object and no
+        -- non-standard JSON constants (`NaN`, `Infinity`, `-Infinity`).
+        -- Invalid UTF-8, invalid JSON (including non-standard constants,
+        -- over-long integer literals raising `ValueError`, and over-deep
+        -- nesting raising `RecursionError`), repeated keys (naming the
+        -- repeated key alongside the 1-based line), non-object JSON, extra or
+        -- missing keys, wrong types, invalid record fields, invalid canonical
+        -- base64, or zero non-blank lines writes
         -- `{"error": "invalid_argument", "message": "<detail>"}` (naming the
-        -- 1-based line number for line/row errors) to stderr (empty stdout),
-        -- sends zero requests, and exits `2`. On HTTP `200`, prints
+        -- 1-based line number for line/row errors, with stable client-authored
+        -- detail text rather than Python-version-varying exception text for
+        -- every UTF-8 and JSON error) to stderr (empty stdout), sends zero
+        -- requests, and exits `2`. On HTTP `200`, prints
         -- `{"outcomes": ["<created|new_key|superseded|stale|equal_rank>", ...]}`
         -- to stdout (empty stderr) and exits `0` when no row is `equal_rank`,
         -- or exits `6` when at least one row is `equal_rank`. Refusals and
