@@ -12,6 +12,7 @@ from typing import cast
 import httpx2
 import pytest
 import respx2
+from inline_snapshot import snapshot
 
 from pachinko_client import (
     BadRequestError,
@@ -31,6 +32,7 @@ from pachinko_client import (
     TransportTimeoutError,
     encode_payload,
 )
+from snapshot_views import case_name, error_view, request_view
 
 BASE_URL = "http://pachinko.invalid"
 VALID_UUIDV7 = "01960c90-7c4e-7b2a-9a1b-1234567890ab"
@@ -177,6 +179,54 @@ async def test_get_lease_decodes_all_marks_and_sends_no_body(
     assert route.call_count == 1
     assert route.calls[0].request.method == "GET"
     assert route.calls[0].request.content == b""
+    expected = snapshot(
+        {
+            "01960c90-7c4e-7b2a-9a1b-1234567890ab": Lease(
+                lease_id=LeaseId(value="01960c90-7c4e-7b2a-9a1b-1234567890ab"),
+                pocket_key="orders",
+                expires_at=1700000000000,
+                records=(
+                    HeldRecord(
+                        record_key="rec-1",
+                        rank=-9223372036854775808,
+                        payload=b"\x00\xff",
+                        mark=Mark.UNSETTLED,
+                    ),
+                    HeldRecord(record_key="rec-acked", rank=0, payload=b"", mark=Mark.ACKED),
+                    HeldRecord(
+                        record_key="rec-nacked",
+                        rank=9223372036854775807,
+                        payload=b"dead-letter-candidate",
+                        mark=Mark.NACKED,
+                    ),
+                ),
+            ),
+            "550e8400-e29b-41d4-a716-446655440000": Lease(
+                lease_id=LeaseId(value="550e8400-e29b-41d4-a716-446655440000"),
+                pocket_key="",
+                expires_at=1700000000000,
+                records=(
+                    HeldRecord(
+                        record_key="",
+                        rank=-9223372036854775808,
+                        payload=b"\x00\xff",
+                        mark=Mark.UNSETTLED,
+                    ),
+                    HeldRecord(record_key="rec-acked", rank=0, payload=b"", mark=Mark.ACKED),
+                    HeldRecord(
+                        record_key="rec-nacked",
+                        rank=9223372036854775807,
+                        payload=b"dead-letter-candidate",
+                        mark=Mark.NACKED,
+                    ),
+                ),
+            ),
+        }
+    )
+    assert lease == expected[lease_id_raw]
+    assert request_view(respx2_router.calls) == snapshot(
+        "sent| GET http://pachinko.invalid/consumers/consumer-1/lease\n"
+    )
 
 
 async def test_get_lease_allows_empty_records_list(respx2_router: respx2.MockRouter) -> None:
@@ -200,6 +250,14 @@ async def test_get_lease_allows_empty_records_list(respx2_router: respx2.MockRou
         expires_at=EXPIRES_AT,
         records=(),
     )
+    assert lease == snapshot(
+        Lease(
+            lease_id=LeaseId(value="01960c90-7c4e-7b2a-9a1b-1234567890ab"),
+            pocket_key="orders",
+            expires_at=1700000000000,
+            records=(),
+        )
+    )
 
 
 async def test_get_lease_204_empty_body_returns_none(respx2_router: respx2.MockRouter) -> None:
@@ -211,6 +269,9 @@ async def test_get_lease_204_empty_body_returns_none(respx2_router: respx2.MockR
 
     assert lease is None
     assert route.call_count == 1
+    assert request_view(respx2_router.calls) == snapshot(
+        "sent| GET http://pachinko.invalid/consumers/consumer-1/lease\n"
+    )
 
 
 @pytest.mark.parametrize(
@@ -257,31 +318,60 @@ async def test_get_lease_200_with_hostile_charset_decodes_strictly_as_utf8(
         expires_at=EXPIRES_AT,
         records=(HeldRecord(record_key="日本語", rank=1, payload=b"ok", mark=Mark.ACKED),),
     )
+    assert lease == snapshot(
+        Lease(
+            lease_id=LeaseId(value="01960c90-7c4e-7b2a-9a1b-1234567890ab"),
+            pocket_key="café",
+            expires_at=1700000000000,
+            records=(HeldRecord(record_key="日本語", rank=1, payload=b"ok", mark=Mark.ACKED),),
+        )
+    )
 
 
 async def test_get_lease_lifecycle_check_precedes_argument_validation(
     respx2_router: respx2.MockRouter,
 ) -> None:
     """Unentered, exited, and closed-supplied clients raise `ClientClosedError` on bad inputs."""
+    errors: list[ClientClosedError] = []
     unentered = PachinkoClient(BASE_URL)
-    with pytest.raises(ClientClosedError):
+    with pytest.raises(ClientClosedError) as exc_info:
         await unentered.get_lease("")
-    with pytest.raises(ClientClosedError):
+    errors.append(exc_info.value)
+    with pytest.raises(ClientClosedError) as exc_info:
         await unentered.get_lease("\ud800")
+    errors.append(exc_info.value)
 
     closed_owned = PachinkoClient(BASE_URL)
     async with closed_owned:
         pass
-    with pytest.raises(ClientClosedError):
+    with pytest.raises(ClientClosedError) as exc_info:
         await closed_owned.get_lease("")
+    errors.append(exc_info.value)
 
     supplied = httpx2.AsyncClient(trust_env=False)
     async with PachinkoClient(BASE_URL, http_client=supplied) as client:
         await supplied.aclose()
-        with pytest.raises(ClientClosedError):
+        with pytest.raises(ClientClosedError) as exc_info:
             await client.get_lease("")
+        errors.append(exc_info.value)
 
     assert respx2_router.calls.call_count == 0
+    assert "\n".join(error_view(error) for error in errors) == snapshot("""\
+raised| ClientClosedError: PachinkoClient must be entered as an async context manager and not
+...|  closed.
+cause| None
+
+raised| ClientClosedError: PachinkoClient must be entered as an async context manager and not
+...|  closed.
+cause| None
+
+raised| ClientClosedError: PachinkoClient must be entered as an async context manager and not
+...|  closed.
+cause| None
+
+raised| ClientClosedError: Supplied httpx2.AsyncClient has been closed.
+cause| None
+""")
 
 
 @pytest.mark.parametrize(
@@ -294,15 +384,37 @@ async def test_get_lease_lifecycle_check_precedes_argument_validation(
     ],
 )
 async def test_get_lease_rejects_invalid_consumer_id_before_sending(
+    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     bad_consumer_id: object,
 ) -> None:
     """Invalid `consumer_id` raises `InvalidArgumentError` with zero requests sent."""
     async with PachinkoClient(BASE_URL) as client:
-        with pytest.raises(InvalidArgumentError):
+        with pytest.raises(InvalidArgumentError) as exc_info:
             await client.get_lease(cast("str", bad_consumer_id))
 
     assert respx2_router.calls.call_count == 0
+    expected = snapshot(
+        {
+            "empty": """\
+raised| InvalidArgumentError: consumer_id must not be empty.
+cause| None
+""",
+            "lone-surrogate": """\
+raised| InvalidArgumentError: consumer_id must be valid UTF-8 without lone surrogates.
+cause| UnicodeEncodeError
+""",
+            "int": """\
+raised| InvalidArgumentError: consumer_id must be a str.
+cause| None
+""",
+            "none": """\
+raised| InvalidArgumentError: consumer_id must be a str.
+cause| None
+""",
+        }
+    )
+    assert error_view(exc_info.value) == expected[case_name(request)]
 
 
 @pytest.mark.parametrize(
@@ -350,6 +462,26 @@ async def test_get_lease_encodes_consumer_id_path_segment_verbatim(
 
     assert route.call_count == 1
     assert route.calls[0].request.url.raw_path == expected_raw_path
+    # Both clients must send the same request, so they share one entry.
+    expected = snapshot(
+        {
+            "http://pachinko.invalid a/b": "sent| GET http://pachinko.invalid/consumers/a%2Fb/lease\n",
+            "http://pachinko.invalid/api/v1 a/b": "sent| GET http://pachinko.invalid/api/v1/consumers/a%2Fb/lease\n",
+            "http://pachinko.invalid 100%done": "sent| GET http://pachinko.invalid/consumers/100%25done/lease\n",
+            "http://pachinko.invalid/api/v1 100%done": "sent| GET http://pachinko.invalid/api/v1/consumers/100%25done/lease\n",
+            "http://pachinko.invalid a b": "sent| GET http://pachinko.invalid/consumers/a%20b/lease\n",
+            "http://pachinko.invalid/api/v1 a b": "sent| GET http://pachinko.invalid/api/v1/consumers/a%20b/lease\n",
+            "http://pachinko.invalid é/日本語": "sent| GET http://pachinko.invalid/consumers/%C3%A9%2F%E6%97%A5%E6%9C%AC%E8%AA%9E/lease\n",
+            "http://pachinko.invalid/api/v1 é/日本語": "sent| GET http://pachinko.invalid/api/v1/consumers/%C3%A9%2F%E6%97%A5%E6%9C%AC%E8%AA%9E/lease\n",
+            "http://pachinko.invalid .": "sent| GET http://pachinko.invalid/consumers/%2E/lease\n",
+            "http://pachinko.invalid/api/v1 .": "sent| GET http://pachinko.invalid/api/v1/consumers/%2E/lease\n",
+            "http://pachinko.invalid ..": "sent| GET http://pachinko.invalid/consumers/%2E%2E/lease\n",
+            "http://pachinko.invalid/api/v1 ..": "sent| GET http://pachinko.invalid/api/v1/consumers/%2E%2E/lease\n",
+            "http://pachinko.invalid q?x#y+z": "sent| GET http://pachinko.invalid/consumers/q%3Fx%23y%2Bz/lease\n",
+            "http://pachinko.invalid/api/v1 q?x#y+z": "sent| GET http://pachinko.invalid/api/v1/consumers/q%3Fx%23y%2Bz/lease\n",
+        }
+    )
+    assert request_view(respx2_router.calls) == expected[f"{raw_base} {consumer_id}"]
 
 
 @pytest.mark.parametrize(
@@ -395,6 +527,12 @@ async def test_get_lease_http_414_raises_protocol_error(respx2_router: respx2.Mo
             await client.get_lease("short-id")
 
     assert exc_info.value.status_code == HTTP_URI_TOO_LONG
+    assert error_view(exc_info.value) == snapshot("""\
+raised| ProtocolError: Expected JSON object in HTTP 414 response body.
+status_code| 414
+body_excerpt| 'URI Too Long'
+cause| JSONDecodeError
+""")
 
 
 @pytest.mark.parametrize(
@@ -407,6 +545,7 @@ async def test_get_lease_http_414_raises_protocol_error(respx2_router: respx2.Mo
     ],
 )
 async def test_get_lease_204_with_body_fails_closed_with_protocol_error(
+    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     content: bytes,
     content_type: str,
@@ -424,6 +563,35 @@ async def test_get_lease_204_with_body_fails_closed_with_protocol_error(
 
     assert exc_info.value.status_code == HTTP_NO_CONTENT
     assert exc_info.value.body_excerpt is not None
+    expected = snapshot(
+        {
+            "plain-body": """\
+raised| ProtocolError: Expected empty body on HTTP 204 from GET /consumers/{consumer_id}/lease.
+status_code| 204
+body_excerpt| 'unexpected'
+cause| None
+""",
+            "json-body": """\
+raised| ProtocolError: Expected empty body on HTTP 204 from GET /consumers/{consumer_id}/lease.
+status_code| 204
+body_excerpt| '{}'
+cause| None
+""",
+            "hostile-charset-hex": """\
+raised| ProtocolError: Expected empty body on HTTP 204 from GET /consumers/{consumer_id}/lease.
+status_code| 204
+body_excerpt| 'bad'
+cause| None
+""",
+            "hostile-charset-utf16": """\
+raised| ProtocolError: Expected empty body on HTTP 204 from GET /consumers/{consumer_id}/lease.
+status_code| 204
+body_excerpt| 'x'
+cause| None
+""",
+        }
+    )
+    assert error_view(exc_info.value) == expected[case_name(request)]
 
 
 @pytest.mark.parametrize(
@@ -673,7 +841,7 @@ async def test_get_lease_204_with_body_fails_closed_with_protocol_error(
                     "pocket_key": "orders",
                     "expires_at": EXPIRES_AT,
                     "records": [
-                        {"record_key": "r", "rank": 1, "payload": "YWJj=", "mark": "acked"},
+                        {"record_key": "r", "rank": 1, "payload": "YWJ=", "mark": "acked"},
                     ],
                 }
             ).encode("utf-8"),
@@ -703,6 +871,7 @@ async def test_get_lease_204_with_body_fails_closed_with_protocol_error(
     ],
 )
 async def test_get_lease_fails_closed_with_protocol_error_on_malformed_200(
+    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     bad_body: bytes,
 ) -> None:
@@ -718,6 +887,220 @@ async def test_get_lease_fails_closed_with_protocol_error_on_malformed_200(
             await client.get_lease("consumer-1")
 
     assert exc_info.value.status_code == HTTP_OK
+    expected = snapshot(
+        {
+            "empty-200": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| None
+cause| JSONDecodeError
+""",
+            "non-json": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| 'not-json'
+cause| JSONDecodeError
+""",
+            "invalid-utf8": """\
+raised| ProtocolError: Expected valid UTF-8 JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '��'
+cause| UnicodeDecodeError
+""",
+            "json-array": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '[]'
+cause| None
+""",
+            "missing-lease-id": """\
+raised| ProtocolError: Expected string field 'lease_id' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"pocket_key": "orders", "expires_at": 1700000000000, "records": []}'
+cause| None
+""",
+            "uppercase-lease-id": """\
+raised| ProtocolError: lease_id must be a 36-character hyphenated lower-case UUID.
+status_code| 200
+body_excerpt| '{"lease_id": "01960C90-7C4E-7B2A-9A1B-1234567890AB", "pocket_key": "orders",
+...|  "expires_at": 1700000000000, "records": []}'
+cause| InvalidArgumentError
+""",
+            "newline-lease-id": """\
+raised| ProtocolError: lease_id must be a 36-character hyphenated lower-case UUID.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab\\\\n", "pocket_key":
+...|  "orders", "expires_at": 1700000000000, "records": []}'
+cause| InvalidArgumentError
+""",
+            "missing-pocket-key": """\
+raised| ProtocolError: Expected string field 'pocket_key' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "expires_at":
+...|  1700000000000, "records": []}'
+cause| None
+""",
+            "non-str-pocket-key": """\
+raised| ProtocolError: Expected string field 'pocket_key' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": 99,
+...|  "expires_at": 1700000000000, "records": []}'
+cause| None
+""",
+            "missing-expires-at": """\
+raised| ProtocolError: Missing integer field 'expires_at' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "records": []}'
+cause| None
+""",
+            "negative-expires-at": """\
+raised| ProtocolError: Expected non-negative integer field 'expires_at' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": -1, "records": []}'
+cause| None
+""",
+            "bool-expires-at": """\
+raised| ProtocolError: Expected integer field 'expires_at' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": false, "records": []}'
+cause| None
+""",
+            "missing-records": """\
+raised| ProtocolError: Expected array field 'records' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1700000000000}'
+cause| None
+""",
+            "non-list-records": """\
+raised| ProtocolError: Expected array field 'records' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1700000000000, "records": "not-a-list"}'
+cause| None
+""",
+            "non-object-record-item": """\
+raised| ProtocolError: Expected JSON object at records[0] in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1700000000000, "records": ["not-an-object"]}'
+cause| None
+""",
+            "missing-record-key": """\
+raised| ProtocolError: Expected string field 'record_key' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1700000000000, "records": [{"rank": 1, "payload": "", "mark":
+...|  "unsettled"}]}'
+cause| None
+""",
+            "non-str-record-key": """\
+raised| ProtocolError: Expected string field 'record_key' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1700000000000, "records": [{"record_key": 123, "rank": 1, "payload": "",
+...|  "mark": "unsettled"}]}'
+cause| None
+""",
+            "unknown-mark-queued": """\
+raised| ProtocolError: Unknown value 'queued' for enum field 'mark' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1700000000000, "records": [{"record_key": "r", "rank": 1, "payload": "",
+...|  "mark": "queued"}]}'
+cause| ValueError
+""",
+            "unknown-mark-held": """\
+raised| ProtocolError: Unknown value 'held' for enum field 'mark' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1700000000000, "records": [{"record_key": "r", "rank": 1, "payload": "",
+...|  "mark": "held"}]}'
+cause| ValueError
+""",
+            "missing-mark": """\
+raised| ProtocolError: Expected string field 'mark' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1700000000000, "records": [{"record_key": "r", "rank": 1, "payload": ""}]}'
+cause| None
+""",
+            "non-str-mark": """\
+raised| ProtocolError: Expected string field 'mark' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1700000000000, "records": [{"record_key": "r", "rank": 1, "payload": "",
+...|  "mark": 1}]}'
+cause| None
+""",
+            "missing-rank": """\
+raised| ProtocolError: Missing integer field 'rank' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1700000000000, "records": [{"record_key": "r", "payload": "", "mark":
+...|  "acked"}]}'
+cause| None
+""",
+            "bool-rank": """\
+raised| ProtocolError: Expected integer field 'rank' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1700000000000, "records": [{"record_key": "r", "rank": true, "payload": "",
+...|  "mark": "acked"}]}'
+cause| None
+""",
+            "rank-overflow": """\
+raised| ProtocolError: rank is outside signed 64-bit range [-9223372036854775808,
+...|  9223372036854775807].
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1700000000000, "records": [{"record_key": "r", "rank": 9223372036854775808,
+...|  "payload": "", "mark": "acked"}]}'
+cause| InvalidArgumentError
+""",
+            "missing-payload": """\
+raised| ProtocolError: Expected string field 'payload' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1700000000000, "records": [{"record_key": "r", "rank": 1, "mark":
+...|  "acked"}]}'
+cause| None
+""",
+            "non-canonical-base64": """\
+raised| ProtocolError: encoded payload is not canonical padded RFC 4648 standard base64.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1700000000000, "records": [{"record_key": "r", "rank": 1, "payload":
+...|  "YWJ=", "mark": "acked"}]}'
+cause| InvalidArgumentError
+""",
+            "json-nan": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1, "records": [], "extra": NaN}'
+cause| ValueError
+""",
+            "json-infinity": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1, "records": [], "extra": Infinity}'
+cause| ValueError
+""",
+            "json-neg-infinity": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ab", "pocket_key": "orders",
+...|  "expires_at": 1, "records": [], "extra": -Infinity}'
+cause| ValueError
+""",
+        }
+    )
+    assert error_view(exc_info.value) == expected[case_name(request)]
 
 
 async def test_get_lease_408_raises_request_timeout_never_pull_timeout(
@@ -739,6 +1122,15 @@ async def test_get_lease_408_raises_request_timeout_never_pull_timeout(
     assert exc_info.value.status_code == HTTPStatus.REQUEST_TIMEOUT
     assert exc_info.value.code == "request_timeout"
     assert exc_info.value.message == "owner timed out"
+    sequence = request_view(respx2_router.calls) + error_view(exc_info.value)
+    assert sequence == snapshot("""\
+sent| GET http://pachinko.invalid/consumers/consumer-1/lease
+raised| RequestTimeoutError: 408 request_timeout: owner timed out
+status_code| 408
+code| 'request_timeout'
+message| 'owner timed out'
+cause| None
+""")
 
 
 @pytest.mark.parametrize(
@@ -768,6 +1160,25 @@ async def test_get_lease_maps_refusals_without_retrying(
     assert exc_info.value.status_code == status_code
     assert exc_info.value.code == wire_code
     assert exc_info.value.message == "wire detail"
+    expected = snapshot(
+        {
+            "not_ready": """\
+raised| NotReadyError: 503 not_ready: wire detail
+status_code| 503
+code| 'not_ready'
+message| 'wire detail'
+cause| None
+""",
+            "bad_request": """\
+raised| BadRequestError: 400 bad_request: wire detail
+status_code| 400
+code| 'bad_request'
+message| 'wire detail'
+cause| None
+""",
+        }
+    )
+    assert error_view(exc_info.value) == expected[wire_code]
 
 
 @pytest.mark.parametrize(
@@ -779,6 +1190,7 @@ async def test_get_lease_maps_refusals_without_retrying(
     ],
 )
 async def test_get_lease_maps_transport_errors_without_retrying(
+    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     wire_exc: Exception,
     expected_cls: type[TransportError],
@@ -794,3 +1206,22 @@ async def test_get_lease_maps_transport_errors_without_retrying(
 
     assert route.call_count == 1
     assert exc_info.value.__cause__ is wire_exc
+    expected = snapshot(
+        {
+            "connect-error": """\
+raised| TransportError: HTTP transport error during GET /consumers/consumer-1/lease: refused
+cause| ConnectError
+""",
+            "read-error": """\
+raised| TransportError: HTTP transport error during GET /consumers/consumer-1/lease:
+...|  disconnected
+cause| ReadError
+""",
+            "read-timeout": """\
+raised| TransportTimeoutError: HTTP transport timeout during GET /consumers/consumer-1/lease:
+...|  timed out
+cause| ReadTimeout
+""",
+        }
+    )
+    assert error_view(exc_info.value) == expected[case_name(request)]
