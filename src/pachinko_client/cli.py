@@ -455,7 +455,7 @@ def ack_command(
 
     If a value starts with `-`, put `--` first: `ack -- LEASE_ID CONSUMER_ID RECORD_KEY`.
 
-    Without `--`, it is read as an option and nothing is sent.
+    Without `--`, it can be read as an option, and then nothing is sent.
     """
 
     async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
@@ -485,7 +485,7 @@ def nack_command(
 
     If a value starts with `-`, put `--` first: `nack -- LEASE_ID CONSUMER_ID RECORD_KEY`.
 
-    Without `--`, it is read as an option and nothing is sent.
+    Without `--`, it can be read as an option, and then nothing is sent.
     """
 
     async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:

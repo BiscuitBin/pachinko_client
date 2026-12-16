@@ -843,7 +843,7 @@ def test_cli_ack_and_nack_help_lists_explicit_metavars(
         f"If a value starts with `-`, put `--` first: `{command} -- LEASE_ID CONSUMER_ID"
         " RECORD_KEY`." in res.stdout
     )
-    assert "Without `--`, it is read as an option and nothing is sent." in res.stdout
+    assert "Without `--`, it can be read as an option, and then nothing is sent." in res.stdout
     for metavar in ("LEASE_ID", "CONSUMER_ID", "RECORD_KEY"):
         assert metavar in res.stdout
     for lower_name in ("lease_id", "consumer_id", "record_key"):
@@ -859,7 +859,7 @@ out|  Ack a held record.
 out|
 out|  If a value starts with `-`, put `--` first: `ack -- LEASE_ID CONSUMER_ID RECORD_KEY`.
 out|
-out|  Without `--`, it is read as an option and nothing is sent.
+out|  Without `--`, it can be read as an option, and then nothing is sent.
 out|
 out| ╭─ Arguments ──────────────────────────────────────────────────────────────────────────╮
 out| │ *    LEASE_ID         <str>  Active lease identifier. [required]                     │
@@ -881,7 +881,7 @@ out|  Nack a held record.
 out|
 out|  If a value starts with `-`, put `--` first: `nack -- LEASE_ID CONSUMER_ID RECORD_KEY`.
 out|
-out|  Without `--`, it is read as an option and nothing is sent.
+out|  Without `--`, it can be read as an option, and then nothing is sent.
 out|
 out| ╭─ Arguments ──────────────────────────────────────────────────────────────────────────╮
 out| │ *    LEASE_ID         <str>  Active lease identifier. [required]                     │
@@ -1109,7 +1109,7 @@ def test_cli_ack_and_nack_dash_prefixed_keys_without_double_dash_send_nothing(
             f"Usage: pachinko-client {action} [OPTIONS] "
             "{LEASE_ID} {CONSUMER_ID} {RECORD_KEY}" in res.stdout
         )
-        assert "Without `--`, it is read as an option and nothing is sent." in res.stdout
+        assert "Without `--`, it can be read as an option, and then nothing is sent." in res.stdout
     else:
         assert res.stdout == ""
         assert "No such option: -r" in res.stderr
@@ -1126,7 +1126,7 @@ out|  Ack a held record.
 out|
 out|  If a value starts with `-`, put `--` first: `ack -- LEASE_ID CONSUMER_ID RECORD_KEY`.
 out|
-out|  Without `--`, it is read as an option and nothing is sent.
+out|  Without `--`, it can be read as an option, and then nothing is sent.
 out|
 out| ╭─ Arguments ──────────────────────────────────────────────────────────────────────────╮
 out| │ *    LEASE_ID         <str>  Active lease identifier. [required]                     │
@@ -1150,7 +1150,7 @@ out|  Nack a held record.
 out|
 out|  If a value starts with `-`, put `--` first: `nack -- LEASE_ID CONSUMER_ID RECORD_KEY`.
 out|
-out|  Without `--`, it is read as an option and nothing is sent.
+out|  Without `--`, it can be read as an option, and then nothing is sent.
 out|
 out| ╭─ Arguments ──────────────────────────────────────────────────────────────────────────╮
 out| │ *    LEASE_ID         <str>  Active lease identifier. [required]                     │
@@ -1188,3 +1188,55 @@ exit 2
         }
     )
     assert cli_transcript(args, res, calls=respx2_router.calls) == expected[case_name(request)]
+
+
+@pytest.mark.parametrize("action", ["ack", "nack"])
+def test_cli_ack_and_nack_single_dash_record_key_without_double_dash_succeeds(
+    request: pytest.FixtureRequest,
+    respx2_router: respx2.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    action: MarkAction,
+) -> None:
+    """A literal `-` `RECORD_KEY` without `--` is parsed as a normal value and sent as `"-"`."""
+    monkeypatch.delenv("PACHINKO_BASE_URL", raising=False)
+    route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/{action}").respond(
+        HTTPStatus.OK,
+        json={"expires_at": EXPIRES_AT},
+    )
+
+    args = ["--base-url", BASE_URL, action, VALID_UUIDV7, "consumer-1", "-"]
+    result = _runner().invoke(app, args, prog_name="pachinko-client")
+
+    assert result.exit_code == EXIT_OK, result.output
+    assert result.stderr == ""
+    assert _parse_single_utf8_json_line(result.stdout) == {"expires_at": EXPIRES_AT}
+    assert route.call_count == 1
+    assert respx2_router.calls.call_count == 1
+    _assert_mark_body(
+        route.calls[0].request,
+        consumer_id="consumer-1",
+        record_key="-",
+    )
+    expected = snapshot(
+        {
+            "ack": """\
+$ pachinko-client --base-url http://pachinko.invalid ack 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1 -
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/ack
+...|  (application/json)
+sent| {"consumer_id":"consumer-1","record_key":"-"}
+out| {"expires_at": 1700000000000}
+exit 0
+""",
+            "nack": """\
+$ pachinko-client --base-url http://pachinko.invalid nack 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1 -
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/nack
+...|  (application/json)
+sent| {"consumer_id":"consumer-1","record_key":"-"}
+out| {"expires_at": 1700000000000}
+exit 0
+""",
+        }
+    )
+    assert cli_transcript(args, result, calls=respx2_router.calls) == expected[case_name(request)]
