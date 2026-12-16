@@ -3,6 +3,7 @@
 """Tests for the snapshot text views in `snapshot_views`."""
 
 import re
+import shlex
 import subprocess
 import tomllib
 from http import HTTPStatus
@@ -83,8 +84,15 @@ def test_cli_transcript_decodes_bytes_and_marks_a_missing_final_newline() -> Non
     result = subprocess.CompletedProcess([], 0, "é\nend".encode(), b"")
 
     assert cli_transcript([], result) == (
-        "$ pachinko-client\nout| é\nout| end\nout| (no final newline)\nexit 0\n"
+        "$ pachinko-client\nout| é\nout| end\n(out has no final newline)\nexit 0\n"
     )
+
+
+def test_bytes_that_are_not_utf8_are_labelled_as_bytes() -> None:
+    """Undecodable output is shown as bytes, not mistaken for text that looks the same."""
+    raw = subprocess.CompletedProcess([], 0, b"\xff\n", b"")
+
+    assert cli_transcript([], raw) == ("$ pachinko-client\nout bytes| b'\\xff\\n'\nexit 0\n")
 
 
 @pytest.mark.parametrize(
@@ -94,9 +102,17 @@ def test_cli_transcript_decodes_bytes_and_marks_a_missing_final_newline() -> Non
         "x" * 400,
         "\\" * 200,
         "a" + " " * 10 + "b" * 200,
+        "a" + " " * 88 + "b" * 200,
         " ".join("y" * n for n in range(1, 40)),
     ],
-    ids=["words", "unbroken", "backslashes", "run-of-spaces", "growing-words"],
+    ids=[
+        "words",
+        "unbroken",
+        "backslashes",
+        "run-of-spaces",
+        "long-run-of-spaces",
+        "growing-words",
+    ],
 )
 def test_long_lines_wrap_to_the_source_width_and_unwrap_exactly(line: str) -> None:
     """Wrapped lines fit the limit as source, carry no trailing space, and lose nothing."""
@@ -111,11 +127,35 @@ def test_long_lines_wrap_to_the_source_width_and_unwrap_exactly(line: str) -> No
     assert _unwrap(text) == f"$ pachinko-client\nout| {body}\nexit 0\n"
 
 
-def test_unprintable_characters_are_escaped() -> None:
-    """Control characters and lone surrogates appear as escapes the source file can hold."""
-    text = cli_transcript(["bad\x00\udcffkey"], _finished(stdout="a\tb\rc\x1b[0m\n"))
+def test_unprintable_characters_are_named_by_code_point() -> None:
+    """Control characters, lone surrogates, and very long gaps are visible in the source."""
+    text = cli_transcript(
+        ["bad\x00\udcffkey"],
+        _finished(stdout="a\tb\x1b[0m\n" + "x" + " " * 89 + "y\n"),
+    )
 
-    assert text == "$ pachinko-client 'bad\\x00\\udcffkey'\nout| a\\tb\\rc\\x1b[0m\nexit 0\n"
+    assert text == (
+        "$ pachinko-client 'bad⟨U+0000⟩⟨U+DCFF⟩key'\n"
+        "out| a⟨U+0009⟩b⟨U+001B⟩[0m\n"
+        "out| x⟨89 spaces⟩y\n"
+        "exit 0\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        ("a\tb\n", "a\\tb\n"),
+        ("\ud800\n", "\\ud800\n"),
+        ("a\tb\n", "a⟨U+0009⟩b\n"),
+        ("end", "end\n(out has no final newline)\n"),
+        ("a" + " " * 89 + "b\n", "a⟨89 spaces⟩b\n"),
+    ],
+    ids=["tab", "surrogate", "code-point", "final-newline", "spaces"],
+)
+def test_different_outputs_never_look_the_same(one: str, other: str) -> None:
+    """A change the reader cares about always changes the transcript."""
+    assert cli_transcript([], _finished(stdout=one)) != cli_transcript([], _finished(stdout=other))
 
 
 def test_replacements_apply_everywhere_longest_first_and_before_wrapping() -> None:
@@ -134,6 +174,15 @@ def test_replacements_apply_everywhere_longest_first_and_before_wrapping() -> No
     )
 
 
+def test_a_path_that_needs_quoting_does_not_change_the_command_line() -> None:
+    """A placeholder looks the same whatever characters the real path has."""
+    args = ["--payload-file", "/scratch/it's a root/file", "a b"]
+
+    text = cli_transcript(args, _finished(), replace={"/scratch/it's a root": "<root>"})
+
+    assert text == "$ pachinko-client --payload-file <root>/file 'a b'\nexit 0\n"
+
+
 def test_request_view_shows_each_request_without_a_body_line_for_an_empty_body(
     respx2_router: respx2.MockRouter,
 ) -> None:
@@ -142,11 +191,13 @@ def test_request_view_shows_each_request_without_a_body_line_for_an_empty_body(
     with httpx2.Client() as client:
         client.get("http://pachinko.invalid:8080/healthz")
         client.put(URL, content=b"\xff")
+        client.put(URL, headers={"content-type": "text/plain"})
 
     assert request_view(respx2_router.calls) == (
         "sent| GET http://pachinko.invalid:8080/healthz\n"
         f"sent| PUT {URL} (no content type)\n"
-        "sent| b'\\xff'\n"
+        "sent bytes| b'\\xff'\n"
+        f"sent| PUT {URL} (text/plain)\n"
     )
 
 
@@ -200,3 +251,15 @@ def test_only_the_snapshots_recipe_writes_snapshots() -> None:
     assert config["default-flags-tui"] == ["report"]
     assert re.search(r"coverage run\b[^\n]* --inline-snapshot=disable\n", justfile_text)
     assert justfile_text.count("--inline-snapshot=create,fix") == 1
+    # The library lets this variable override `default-flags`.
+    assert "\nunexport INLINE_SNAPSHOT_DEFAULT_FLAGS\n" in justfile_text
+
+
+def test_snapshots_are_formatted_in_a_worktree_whose_path_has_spaces() -> None:
+    """The library runs `format-command` in a shell, so the file name has to be quoted."""
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    command = pyproject["tool"]["inline-snapshot"]["format-command"]
+
+    words = shlex.split(command.format(filename="/a b/test_x.py"))
+
+    assert words == ["ruff", "format", "--stdin-filename", "/a b/test_x.py"]

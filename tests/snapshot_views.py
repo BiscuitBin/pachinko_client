@@ -4,10 +4,15 @@
 
 Every line starts at column 0 with a label naming where it came from, so captured output never
 looks like misindented source. A line too long for the source file continues on `...|` lines, and
-joining those to it gives the original back. Trailing spaces are dropped, because the repository
-allows none, and unprintable characters appear as escapes.
+joining those to it gives the original back. Characters that cannot be printed appear as their
+code point, such as `⟨U+0009⟩` for a tab, and a gap too long to wrap as `⟨120 spaces⟩`.
+
+The views hide three things: trailing spaces, which the repository does not allow in files; text
+that `replace` turns into a placeholder; and a carriage return before a newline, which `CliRunner`
+itself drops.
 """
 
+import re
 import shlex
 import subprocess
 from collections.abc import Iterable, Mapping, Sequence
@@ -22,6 +27,8 @@ LINE_WIDTH = 95
 # Help and usage errors are rendered this wide, which fits `LINE_WIDTH` with its label.
 HELP_WIDTH = 88
 _CONTINUED = "...| "
+# A shorter gap always shares its line with other text, so wrapping cannot drop it.
+_LONG_GAP = re.compile(" {89,}")
 
 
 class _RunnerResult(Protocol):
@@ -43,10 +50,27 @@ class _Call(Protocol):
 
 
 def _printable(text: str) -> str:
-    return "".join(
-        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+    """Name what the source file cannot show, marking it with brackets that `text` cannot hold."""
+    named = "".join(
+        char if char.isprintable() and char not in "⟨⟩" else f"⟨U+{ord(char):04X}⟩"
         for char in text
     )
+    return _LONG_GAP.sub(lambda gap: f"⟨{len(gap[0])} spaces⟩", named)
+
+
+def _replaced(text: str, replace: Mapping[str, str]) -> str:
+    for old in sorted(replace, key=len, reverse=True):
+        text = text.replace(old, replace[old])
+    return text
+
+
+def _shell_word(text: str, replace: Mapping[str, str]) -> str:
+    """Quote `text` for a shell, judging by what is left once placeholders stand in for paths."""
+    word = _replaced(text, replace)
+    plain = word
+    for placeholder in replace.values():
+        plain = plain.replace(placeholder, "x")
+    return word if shlex.quote(plain) == plain else shlex.quote(word)
 
 
 def _fitting(text: str, budget: int) -> int:
@@ -58,15 +82,13 @@ def _fitting(text: str, budget: int) -> int:
         if used > budget:
             space = text.rfind(" ", 1, index + 1)
             end = len(text[:space].rstrip()) if space > 0 else 0
-            return end or index
+            return end or max(index, 1)
     return len(text)
 
 
-def _labelled(prefix: str, text: str, replace: Mapping[str, str]) -> list[str]:
+def _labelled(prefix: str, text: str) -> list[str]:
     """Return `text` as lines starting with `prefix`, wrapped to `LINE_WIDTH`."""
-    for old in sorted(replace, key=len, reverse=True):
-        text = text.replace(old, replace[old])
-    rest = _printable(text).rstrip()
+    rest = _printable(text.rstrip(" "))
     lines: list[str] = []
     while True:
         end = _fitting(rest, LINE_WIDTH - len(prefix))
@@ -78,34 +100,34 @@ def _labelled(prefix: str, text: str, replace: Mapping[str, str]) -> list[str]:
 
 
 def _stream(label: str, output: str | bytes, replace: Mapping[str, str]) -> list[str]:
-    text = output.decode("utf-8") if isinstance(output, bytes) else output
-    if not text:
+    if not output:
         return []
-    rows = text.split("\n")
-    if rows[-1] == "":
-        rows.pop()
-    else:
-        rows.append("(no final newline)")
-    return [line for row in rows for line in _labelled(f"{label}| ", row, replace)]
+    try:
+        text = output.decode("utf-8") if isinstance(output, bytes) else output
+    except UnicodeDecodeError:
+        return _labelled(f"{label} bytes| ", repr(output))
+    ended = text.endswith("\n")
+    rows = _replaced(text, replace).removesuffix("\n").split("\n")
+    lines = [line for row in rows for line in _labelled(f"{label}| ", row)]
+    return lines if ended else [*lines, f"({label} has no final newline)"]
 
 
-def _requests(calls: Iterable[_Call], replace: Mapping[str, str]) -> list[str]:
+def _requests(calls: Iterable[_Call]) -> list[str]:
     lines: list[str] = []
     for call in calls:
         request = call.request
         url = request.url
         target = f"{url.scheme}://{url.netloc.decode('ascii')}{url.raw_path.decode('ascii')}"
         head = f"{request.method} {target}"
-        if not request.content:
-            lines += _labelled("sent| ", head, replace)
-            continue
-        content_type = request.headers.get("content-type", "no content type")
-        try:
-            body = request.content.decode("utf-8")
-        except UnicodeDecodeError:
-            body = repr(request.content)
-        lines += _labelled("sent| ", f"{head} ({content_type})", replace)
-        lines += _labelled("sent| ", body, replace)
+        content_type = request.headers.get("content-type")
+        if request.content or content_type is not None:
+            head += f" ({content_type or 'no content type'})"
+        lines += _labelled("sent| ", head)
+        if request.content:
+            try:
+                lines += _labelled("sent| ", request.content.decode("utf-8"))
+            except UnicodeDecodeError:
+                lines += _labelled("sent bytes| ", repr(request.content))
     return lines or ["sent| nothing"]
 
 
@@ -122,18 +144,19 @@ def cli_transcript(  # noqa: PLR0913 -- each keyword is one optional part of the
     """Render one `pachinko-client` run like a pasted terminal session.
 
     Leave `calls` out when the test cannot see the requests, as with a subprocess: an empty list
-    is reported as nothing sent. `replace` maps text that varies between runs to a placeholder.
+    is reported as nothing sent. `replace` maps text in the command and its output that varies
+    between runs to a placeholder.
     """
     replace = replace or {}
-    words = [f"{name}={shlex.quote(value)}" for name, value in (env or {}).items()]
-    words += ["pachinko-client", *(shlex.quote(arg) for arg in args)]
+    words = [f"{name}={_shell_word(value, replace)}" for name, value in (env or {}).items()]
+    words += ["pachinko-client", *(_shell_word(arg, replace) for arg in args)]
     if redirect:
         words.append(redirect)
-    lines = _labelled("$ ", " ".join(words), replace)
+    lines = _labelled("$ ", " ".join(words))
     if stdin is not None:
-        lines += _labelled("stdin| ", repr(stdin), replace)
+        lines += _labelled("stdin| ", repr(stdin))
     if calls is not None:
-        lines += _requests(calls, replace)
+        lines += _requests(calls)
     lines += _stream("out", result.stdout, replace)
     lines += _stream("err", result.stderr, replace)
     if isinstance(result, subprocess.CompletedProcess):
@@ -145,18 +168,18 @@ def cli_transcript(  # noqa: PLR0913 -- each keyword is one optional part of the
 
 def request_view(calls: Iterable[_Call]) -> str:
     """Render each request's method, encoded target, content type, and body."""
-    return "\n".join(_requests(calls, {})) + "\n"
+    return "\n".join(_requests(calls)) + "\n"
 
 
 def error_view(exc: BaseException) -> str:
     """Render an error's class, message, public fields, and the class of its cause."""
-    lines = _labelled("raised| ", f"{type(exc).__name__}: {exc}", {})
+    lines = _labelled("raised| ", f"{type(exc).__name__}: {exc}")
     for name, value in vars(exc).items():
         if name.startswith("_") or (name == "detail" and value == str(exc)):
             continue
         # `HTTPStatus` member names differ between Python versions; the number does not.
         shown = int(value) if isinstance(value, HTTPStatus) else value
-        lines += _labelled(f"{name}| ", repr(shown), {})
+        lines += _labelled(f"{name}| ", repr(shown))
     cause = exc.__cause__
     lines.append(f"cause| {None if cause is None else type(cause).__name__}")
     return "\n".join(lines) + "\n"
