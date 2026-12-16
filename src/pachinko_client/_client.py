@@ -4,7 +4,7 @@
 
 import json
 import socket
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from enum import Enum, StrEnum
 from http import HTTPStatus
 from types import TracebackType
@@ -36,6 +36,8 @@ from pachinko_client._refusals import decode_refusal
 from pachinko_client._types import (
     DEFAULT_TIMEOUT,
     Batch,
+    BatchPublishOutcome,
+    BatchPublishResult,
     ClientTimeout,
     HealthStatus,
     HeldRecord,
@@ -43,6 +45,7 @@ from pachinko_client._types import (
     Mark,
     NoPocket,
     PublishOutcome,
+    PublishRecord,
     PulledRecord,
     PullResult,
     ReadinessStatus,
@@ -529,6 +532,49 @@ class PachinkoClient:
             return reader.require_enum("outcome", PublishOutcome)
         raise self._decode_refusal(response)
 
+    async def publish_batch(
+        self,
+        records: Sequence[PublishRecord],
+    ) -> BatchPublishResult:
+        """Publish many records in one `POST /records` request.
+
+        Rows apply in order and independently, and per-row `equal_rank` is returned as
+        `BatchPublishOutcome.EQUAL_RANK` data rather than raising `EqualRankError`. The client
+        never retries automatically. Retrying after `RequestTimeoutError` (HTTP 408),
+        `TransportError`, or `TransportTimeoutError` is safe, because a batch that timed out may
+        still have been applied; per-row `BatchPublishOutcome.STALE` or
+        `BatchPublishOutcome.EQUAL_RANK` on retry shows that the rank or a higher one is stored,
+        not that the first attempt landed. Note that `ClientTimeout.write` covers the whole JSON
+        upload (not just an idle stall), and batch bodies are the largest requests the client
+        sends, so a large batch on a slow link that hits the write timeout will fail again on
+        retry unless the caller passes a larger `ClientTimeout(write=...)`.
+        """
+        self._active_http_client()
+        snapshot_records = _snapshot_batch_records(records)
+        body: dict[str, object] = {
+            "records": [
+                {
+                    "pocket_key": record.pocket_key,
+                    "record_key": record.record_key,
+                    "rank": record.rank,
+                    "payload": encode_payload(record.payload),
+                }
+                for record in snapshot_records
+            ]
+        }
+        response = await self._request("POST", "/records", json_body=body)
+        if response.status_code == HTTPStatus.OK:
+            reader = parse_json_object(response.content, status_code=response.status_code)
+            outcomes = reader.require_enum_list("outcomes", BatchPublishOutcome)
+            if len(outcomes) != len(snapshot_records):
+                msg = (
+                    f"Expected {len(snapshot_records)} batch publish outcomes, "
+                    f"got {len(outcomes)}."
+                )
+                raise reader.protocol_error(msg)
+            return BatchPublishResult(outcomes=outcomes)
+        raise self._decode_refusal(response)
+
     async def pull(self, consumer_id: str, limit: int) -> PullResult:
         """Call `POST /consumers/{consumer_id}/pull` and return `Batch` or `NoPocket`.
 
@@ -597,6 +643,25 @@ class PachinkoClient:
         if response.status_code == HTTPStatus.OK:
             return _decode_lease_response(response)
         raise self._decode_refusal(response)
+
+
+def _snapshot_batch_records(records: Sequence[PublishRecord]) -> tuple[PublishRecord, ...]:
+    """Validate and snapshot `records` into a non-empty immutable tuple before sending."""
+    raw: object = records
+    if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, Sequence):
+        msg = "records must be a non-empty Sequence of PublishRecord instances."
+        raise InvalidArgumentError(msg)
+    snapshot_records = tuple(raw)
+    if not snapshot_records:
+        msg = "records must not be empty."
+        raise InvalidArgumentError(msg)
+    validated: list[PublishRecord] = []
+    for idx, record in enumerate(snapshot_records):
+        if not isinstance(record, PublishRecord):
+            msg = f"records[{idx}] must be a PublishRecord."
+            raise InvalidArgumentError(msg)
+        validated.append(record)
+    return tuple(validated)
 
 
 def _response_body_excerpt(response: httpx2.Response) -> str | None:

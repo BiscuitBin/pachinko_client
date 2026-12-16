@@ -454,7 +454,6 @@ async def test_publish_batch_mixed_outcomes_and_exact_wire_body(
 @pytest.mark.parametrize("client_mode", ["owned", "supplied"])
 @pytest.mark.parametrize("base_url", [BASE_URL, PREFIX_BASE_URL], ids=["root", "prefix"])
 async def test_publish_batch_owned_and_supplied_clients_with_prefix(
-    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     client_mode: str,
     base_url: str,
@@ -478,8 +477,9 @@ async def test_publish_batch_owned_and_supplied_clients_with_prefix(
     assert result == BatchPublishResult(outcomes=(BatchPublishOutcome.CREATED,))
     assert route.call_count == 1
     assert str(route.calls[0].request.url) == expected_url
+    url_key = "prefix" if base_url == PREFIX_BASE_URL else "root"
     expected = snapshot()
-    assert request_view(respx2_router.calls) == expected[case_name(request)]
+    assert request_view(respx2_router.calls) == expected[url_key]
 
 
 async def test_publish_batch_has_no_client_row_cap(respx2_router: respx2.MockRouter) -> None:
@@ -598,7 +598,6 @@ async def test_publish_batch_rejects_generator_without_consuming_it(
     ids=["empty", "none", "non-record-element"],
 )
 async def test_publish_batch_closed_client_precedes_argument_validation(
-    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     state: str,
     bad_records: object,
@@ -624,7 +623,7 @@ async def test_publish_batch_closed_client_precedes_argument_validation(
 
     assert len(respx2_router.calls) == 0
     expected = snapshot()
-    assert error_view(exc_info.value) == expected[case_name(request)]
+    assert error_view(exc_info.value) == expected[state]
 
 
 @pytest.mark.parametrize(
