@@ -325,7 +325,50 @@ def test_publish_record_rejects_invalid_keys(
         )
 
     assert field in str(exc_info.value)
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "empty-pocket_key": """\
+raised| InvalidArgumentError: pocket_key must not be empty.
+cause| None
+""",
+            "empty-record_key": """\
+raised| InvalidArgumentError: record_key must not be empty.
+cause| None
+""",
+            "int-pocket_key": """\
+raised| InvalidArgumentError: pocket_key must be a str.
+cause| None
+""",
+            "int-record_key": """\
+raised| InvalidArgumentError: record_key must be a str.
+cause| None
+""",
+            "none-pocket_key": """\
+raised| InvalidArgumentError: pocket_key must be a str.
+cause| None
+""",
+            "none-record_key": """\
+raised| InvalidArgumentError: record_key must be a str.
+cause| None
+""",
+            "bytes-pocket_key": """\
+raised| InvalidArgumentError: pocket_key must be a str.
+cause| None
+""",
+            "bytes-record_key": """\
+raised| InvalidArgumentError: record_key must be a str.
+cause| None
+""",
+            "lone-surrogate-pocket_key": """\
+raised| InvalidArgumentError: pocket_key must be valid UTF-8 without lone surrogates.
+cause| UnicodeEncodeError
+""",
+            "lone-surrogate-record_key": """\
+raised| InvalidArgumentError: record_key must be valid UTF-8 without lone surrogates.
+cause| UnicodeEncodeError
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case_name(request)]
 
 
@@ -348,7 +391,40 @@ def test_publish_record_rejects_invalid_rank(
         )
 
     assert "rank" in str(exc_info.value).lower()
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "below-min": """\
+raised| InvalidArgumentError: rank is outside signed 64-bit range [-9223372036854775808,
+...|  9223372036854775807].
+cause| None
+""",
+            "above-max": """\
+raised| InvalidArgumentError: rank is outside signed 64-bit range [-9223372036854775808,
+...|  9223372036854775807].
+cause| None
+""",
+            "bool-true": """\
+raised| InvalidArgumentError: rank must be an int, not bool or another type.
+cause| None
+""",
+            "bool-false": """\
+raised| InvalidArgumentError: rank must be an int, not bool or another type.
+cause| None
+""",
+            "float": """\
+raised| InvalidArgumentError: rank must be an int, not bool or another type.
+cause| None
+""",
+            "str": """\
+raised| InvalidArgumentError: rank must be an int, not bool or another type.
+cause| None
+""",
+            "none": """\
+raised| InvalidArgumentError: rank must be an int, not bool or another type.
+cause| None
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case_name(request)]
 
 
@@ -371,7 +447,30 @@ def test_publish_record_rejects_non_bytes_payload(
         )
 
     assert "payload" in str(exc_info.value).lower()
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "str": """\
+raised| InvalidArgumentError: payload must be bytes.
+cause| None
+""",
+            "bytearray": """\
+raised| InvalidArgumentError: payload must be bytes.
+cause| None
+""",
+            "memoryview": """\
+raised| InvalidArgumentError: payload must be bytes.
+cause| None
+""",
+            "none": """\
+raised| InvalidArgumentError: payload must be bytes.
+cause| None
+""",
+            "int": """\
+raised| InvalidArgumentError: payload must be bytes.
+cause| None
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case_name(request)]
 
 
@@ -448,7 +547,14 @@ async def test_publish_batch_mixed_outcomes_and_exact_wire_body(
     }
     for row in decoded_body["records"]:
         assert set(row.keys()) == {"pocket_key", "record_key", "rank", "payload"}
-    assert request_view(respx2_router.calls) == snapshot()
+    assert request_view(respx2_router.calls) == snapshot("""\
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders/2026","record_key":"rec-1","rank":-9223372036854775808,
+...| "payload":""},{"pocket_key":"orders/2026","record_key":"rec-2","rank":0,"payload":"aGVsbG8
+...| ="},{"pocket_key":"orders/2026","record_key":"rec-1","rank":10,"payload":"bmV3"},{"pocket_
+...| key":"orders/2026","record_key":"rec-1","rank":5,"payload":"AP/+DQo="},{"pocket_key":"orde
+...| rs/2026","record_key":"rec-1","rank":9223372036854775807,"payload":"ZHVw"}]}
+""")
 
 
 @pytest.mark.parametrize("client_mode", ["owned", "supplied"])
@@ -478,7 +584,18 @@ async def test_publish_batch_owned_and_supplied_clients_with_prefix(
     assert route.call_count == 1
     assert str(route.calls[0].request.url) == expected_url
     url_key = "prefix" if base_url == PREFIX_BASE_URL else "root"
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "root": """\
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"rec-1","rank":1,"payload":"aGVsbG8="}]}
+""",
+            "prefix": """\
+sent| POST http://pachinko.invalid/api/v1/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"rec-1","rank":1,"payload":"aGVsbG8="}]}
+""",
+        }
+    )
     assert request_view(respx2_router.calls) == expected[url_key]
 
 
@@ -567,7 +684,58 @@ async def test_publish_batch_rejects_invalid_records_before_sending(
             await client.publish_batch(cast("Sequence[PublishRecord]", bad_records))
 
     assert len(respx2_router.calls) == 0
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "empty-list": """\
+raised| InvalidArgumentError: records must not be empty.
+cause| None
+""",
+            "empty-tuple": """\
+raised| InvalidArgumentError: records must not be empty.
+cause| None
+""",
+            "none": """\
+raised| InvalidArgumentError: records must be a non-empty Sequence of PublishRecord instances.
+cause| None
+""",
+            "set": """\
+raised| InvalidArgumentError: records must be a non-empty Sequence of PublishRecord instances.
+cause| None
+""",
+            "dict": """\
+raised| InvalidArgumentError: records must be a non-empty Sequence of PublishRecord instances.
+cause| None
+""",
+            "int": """\
+raised| InvalidArgumentError: records must be a non-empty Sequence of PublishRecord instances.
+cause| None
+""",
+            "str": """\
+raised| InvalidArgumentError: records must be a non-empty Sequence of PublishRecord instances.
+cause| None
+""",
+            "bytes": """\
+raised| InvalidArgumentError: records must be a non-empty Sequence of PublishRecord instances.
+cause| None
+""",
+            "bytearray": """\
+raised| InvalidArgumentError: records must be a non-empty Sequence of PublishRecord instances.
+cause| None
+""",
+            "element-dict-at-0": """\
+raised| InvalidArgumentError: records[0] must be a PublishRecord.
+cause| None
+""",
+            "element-none-at-1": """\
+raised| InvalidArgumentError: records[1] must be a PublishRecord.
+cause| None
+""",
+            "element-tuple-at-1": """\
+raised| InvalidArgumentError: records[1] must be a PublishRecord.
+cause| None
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case_name(request)]
 
 
@@ -588,7 +756,10 @@ async def test_publish_batch_rejects_generator_without_consuming_it(
 
     assert consumed is False
     assert len(respx2_router.calls) == 0
-    assert error_view(exc_info.value) == snapshot()
+    assert error_view(exc_info.value) == snapshot("""\
+raised| InvalidArgumentError: records must be a non-empty Sequence of PublishRecord instances.
+cause| None
+""")
 
 
 @pytest.mark.parametrize("state", ["unentered", "exited", "closed-supplied"])
@@ -622,7 +793,24 @@ async def test_publish_batch_closed_client_precedes_argument_validation(
                 await client.publish_batch(cast("Sequence[PublishRecord]", bad_records))
 
     assert len(respx2_router.calls) == 0
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "unentered": """\
+raised| ClientClosedError: PachinkoClient must be entered as an async context manager and not
+...|  closed.
+cause| None
+""",
+            "exited": """\
+raised| ClientClosedError: PachinkoClient must be entered as an async context manager and not
+...|  closed.
+cause| None
+""",
+            "closed-supplied": """\
+raised| ClientClosedError: Supplied httpx2.AsyncClient has been closed.
+cause| None
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[state]
 
 
@@ -651,7 +839,28 @@ async def test_publish_batch_outcome_count_mismatch_raises_protocol_error(
             await client.publish_batch(records)
 
     assert exc_info.value.status_code == HTTPStatus.OK
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "empty-outcomes": """\
+raised| ProtocolError: Expected 2 batch publish outcomes, got 0.
+status_code| 200
+body_excerpt| '{"outcomes":[]}'
+cause| None
+""",
+            "too-few-outcomes": """\
+raised| ProtocolError: Expected 2 batch publish outcomes, got 1.
+status_code| 200
+body_excerpt| '{"outcomes":["created"]}'
+cause| None
+""",
+            "too-many-outcomes": """\
+raised| ProtocolError: Expected 2 batch publish outcomes, got 3.
+status_code| 200
+body_excerpt| '{"outcomes":["created","new_key","stale"]}'
+cause| None
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case_name(request)]
 
 
@@ -692,7 +901,12 @@ async def test_publish_batch_uses_pre_request_snapshot_when_caller_mutates_list(
             await client.publish_batch(records_mismatch)
 
     assert exc_info.value.status_code == HTTPStatus.OK
-    assert error_view(exc_info.value) == snapshot()
+    assert error_view(exc_info.value) == snapshot("""\
+raised| ProtocolError: Expected 2 batch publish outcomes, got 3.
+status_code| 200
+body_excerpt| '{"outcomes":["created","new_key","stale"]}'
+cause| None
+""")
 
 
 @pytest.mark.parametrize(
@@ -713,7 +927,112 @@ async def test_publish_batch_protocol_failures_fail_closed(
             await client.publish_batch(records)
 
     assert exc_info.value.status_code == case.response.status_code
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "outcomes-unknown": """\
+raised| ProtocolError: Unknown value 'acked' at outcomes[1] in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"outcomes":["created","acked"]}'
+cause| ValueError
+""",
+            "outcomes-empty-string": """\
+raised| ProtocolError: Unknown value '' at outcomes[1] in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"outcomes":["created",""]}'
+cause| ValueError
+""",
+            "outcomes-non-string-int": """\
+raised| ProtocolError: Expected string at outcomes[1] in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"outcomes":["created",123]}'
+cause| None
+""",
+            "outcomes-non-string-none": """\
+raised| ProtocolError: Expected string at outcomes[1] in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"outcomes":["created",null]}'
+cause| None
+""",
+            "outcomes-non-string-bool": """\
+raised| ProtocolError: Expected string at outcomes[1] in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"outcomes":["created",true]}'
+cause| None
+""",
+            "outcomes-non-string-object": """\
+raised| ProtocolError: Expected string at outcomes[1] in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"outcomes":["created",{}]}'
+cause| None
+""",
+            "outcomes-missing": """\
+raised| ProtocolError: Expected array field 'outcomes' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{}'
+cause| None
+""",
+            "outcomes-string-not-list": """\
+raised| ProtocolError: Expected array field 'outcomes' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"outcomes":"created"}'
+cause| None
+""",
+            "outcomes-object-not-list": """\
+raised| ProtocolError: Expected array field 'outcomes' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"outcomes":{}}'
+cause| None
+""",
+            "outcomes-none-not-list": """\
+raised| ProtocolError: Expected array field 'outcomes' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"outcomes":null}'
+cause| None
+""",
+            "200-json-array": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '["created","new_key"]'
+cause| None
+""",
+            "200-invalid-json": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| 'not-json'
+cause| JSONDecodeError
+""",
+            "status-201": """\
+raised| ProtocolError: Expected string field 'error' in HTTP 201 response.
+status_code| 201
+body_excerpt| '{"outcomes":["created","new_key"]}'
+cause| None
+""",
+            "status-mismatch-400-too-many-rows": """\
+raised| ProtocolError: Unexpected refusal pair (400, 'too_many_rows') from service.
+status_code| 400
+body_excerpt| '{"error":"too_many_rows","message":"wrong status"}'
+cause| None
+""",
+            "status-mismatch-413-bad-request": """\
+raised| ProtocolError: Unexpected refusal pair (413, 'bad_request') from service.
+status_code| 413
+body_excerpt| '{"error":"bad_request","message":"wrong status"}'
+cause| None
+""",
+            "status-mismatch-409-bad-request": """\
+raised| ProtocolError: Unexpected refusal pair (409, 'bad_request') from service.
+status_code| 409
+body_excerpt| '{"error":"bad_request","message":"wrong status"}'
+cause| None
+""",
+            "unknown-refusal-code": """\
+raised| ProtocolError: Unexpected refusal pair (400, 'invalid_record_name') from service.
+status_code| 400
+body_excerpt| '{"error":"invalid_record_name","message":"future T60 code"}'
+cause| None
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case.label]
 
 
@@ -744,7 +1063,40 @@ async def test_publish_batch_strict_utf8_json_constants_and_204_fail_closed(
                 await client.publish_batch([_sample_record()])
 
     assert exc_info.value.status_code == case.response.status_code
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "invalid-utf8-latin1": """\
+raised| ProtocolError: Expected valid UTF-8 JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"outcomes": ["created"], "extra": "�"}'
+cause| UnicodeDecodeError
+""",
+            "json-nan": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"outcomes": ["created"], "extra": NaN}'
+cause| ValueError
+""",
+            "json-infinity": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"outcomes": ["created"], "extra": Infinity}'
+cause| ValueError
+""",
+            "json-neg-infinity": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"outcomes": ["created"], "extra": -Infinity}'
+cause| ValueError
+""",
+            "status-204": """\
+raised| ProtocolError: Expected JSON object in HTTP 204 response body.
+status_code| 204
+body_excerpt| None
+cause| JSONDecodeError
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case.label]
 
 
@@ -778,7 +1130,12 @@ async def test_publish_batch_does_not_follow_307_redirect(
     assert exc_info.value.status_code == HTTPStatus.TEMPORARY_REDIRECT
     assert route.call_count == 1
     assert [str(call.request.url) for call in respx2_router.calls] == [records_url]
-    assert error_view(exc_info.value) == snapshot()
+    assert error_view(exc_info.value) == snapshot("""\
+raised| ProtocolError: Expected JSON object in HTTP 307 response body.
+status_code| 307
+body_excerpt| None
+cause| JSONDecodeError
+""")
 
 
 @pytest.mark.parametrize(
@@ -808,7 +1165,87 @@ async def test_publish_batch_maps_all_eleven_refusals_without_retry(
     assert exc_info.value.code == case.code
     assert exc_info.value.message == case.message
     assert route.call_count == 1
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "bad_request": """\
+raised| BadRequestError: 400 bad_request: invalid json body
+status_code| 400
+code| 'bad_request'
+message| 'invalid json body'
+cause| None
+""",
+            "lease_not_yours": """\
+raised| LeaseNotYoursError: 403 lease_not_yours: lease belongs to another consumer
+status_code| 403
+code| 'lease_not_yours'
+message| 'lease belongs to another consumer'
+cause| None
+""",
+            "record_not_held": """\
+raised| RecordNotHeldError: 404 record_not_held: record is not in held set
+status_code| 404
+code| 'record_not_held'
+message| 'record is not in held set'
+cause| None
+""",
+            "request_timeout": """\
+raised| RequestTimeoutError: 408 request_timeout: request timed out waiting for owner
+status_code| 408
+code| 'request_timeout'
+message| 'request timed out waiting for owner'
+cause| None
+""",
+            "equal_rank": """\
+raised| EqualRankError: 409 equal_rank: record already exists at rank 10
+status_code| 409
+code| 'equal_rank'
+message| 'record already exists at rank 10'
+cause| None
+""",
+            "lease_not_active": """\
+raised| LeaseNotActiveError: 409 lease_not_active: lease has already ended
+status_code| 409
+code| 'lease_not_active'
+message| 'lease has already ended'
+cause| None
+""",
+            "mark_conflict": """\
+raised| MarkConflictError: 409 mark_conflict: record already marked differently
+status_code| 409
+code| 'mark_conflict'
+message| 'record already marked differently'
+cause| None
+""",
+            "too_many_rows": """\
+raised| TooManyRowsError: 413 too_many_rows: batch exceeds max rows
+status_code| 413
+code| 'too_many_rows'
+message| 'batch exceeds max rows'
+cause| None
+""",
+            "payload_too_large": """\
+raised| PayloadTooLargeError: 413 payload_too_large: row 2 payload exceeds limit
+status_code| 413
+code| 'payload_too_large'
+message| 'row 2 payload exceeds limit'
+cause| None
+""",
+            "body_too_large": """\
+raised| BodyTooLargeError: 413 body_too_large: request body exceeds 16 MiB
+status_code| 413
+code| 'body_too_large'
+message| 'request body exceeds 16 MiB'
+cause| None
+""",
+            "not_ready": """\
+raised| NotReadyError: 503 not_ready: stopping
+status_code| 503
+code| 'not_ready'
+message| 'stopping'
+cause| None
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case.code]
 
 
@@ -856,7 +1293,31 @@ async def test_publish_batch_preserves_row_naming_messages_verbatim(
     assert exc_info.value.status_code == case.status_code
     assert exc_info.value.code == case.code
     assert exc_info.value.message == case.message
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "serde-zero-based": """\
+raised| BadRequestError: 400 bad_request: records[1].publisher_id: unknown field `publisher_id`
+status_code| 400
+code| 'bad_request'
+message| 'records[1].publisher_id: unknown field `publisher_id`'
+cause| None
+""",
+            "route-base64-one-based": """\
+raised| BadRequestError: 400 bad_request: row 2: invalid base64 payload
+status_code| 400
+code| 'bad_request'
+message| 'row 2: invalid base64 payload'
+cause| None
+""",
+            "route-size-one-based": """\
+raised| PayloadTooLargeError: 413 payload_too_large: row 2 payload exceeds limit
+status_code| 413
+code| 'payload_too_large'
+message| 'row 2 payload exceeds limit'
+cause| None
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case_name(request)]
 
 
@@ -884,7 +1345,18 @@ async def test_publish_batch_maps_transport_errors_without_retry(
     assert type(exc_info.value) is expected_exc
     assert exc_info.value.__cause__ is transport_exc
     assert route.call_count == 1
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "connect-error": """\
+raised| TransportError: HTTP transport error during POST /records: connection refused
+cause| ConnectError
+""",
+            "read-timeout": """\
+raised| TransportTimeoutError: HTTP transport timeout during POST /records: timed out reading
+cause| ReadTimeout
+""",
+        }
+    )
     assert error_view(exc_info.value) == expected[case_name(request)]
 
 
@@ -914,7 +1386,58 @@ async def test_publish_batch_sends_unlanded_t60_keys_unencoded(
     assert route.call_count == 1
     decoded = json.loads(route.calls[0].request.content.decode("utf-8"))
     assert decoded["records"][0][position] == t60_key
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "nul-pocket_key": """\
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"a\\u0000b","record_key":"rec-1","rank":1,"payload":"b2s="}]}
+""",
+            "nul-record_key": """\
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"a\\u0000b","rank":1,"payload":"b2s="}]}
+""",
+            "cr-pocket_key": """\
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"a\\rb","record_key":"rec-1","rank":1,"payload":"b2s="}]}
+""",
+            "cr-record_key": """\
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"a\\rb","rank":1,"payload":"b2s="}]}
+""",
+            "lf-pocket_key": """\
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"a\\nb","record_key":"rec-1","rank":1,"payload":"b2s="}]}
+""",
+            "lf-record_key": """\
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"a\\nb","rank":1,"payload":"b2s="}]}
+""",
+            "slash-pocket_key": """\
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"a/b","record_key":"rec-1","rank":1,"payload":"b2s="}]}
+""",
+            "slash-record_key": """\
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"a/b","rank":1,"payload":"b2s="}]}
+""",
+            "dot-pocket_key": """\
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":".","record_key":"rec-1","rank":1,"payload":"b2s="}]}
+""",
+            "dot-record_key": """\
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":".","rank":1,"payload":"b2s="}]}
+""",
+            "dotdot-pocket_key": """\
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"..","record_key":"rec-1","rank":1,"payload":"b2s="}]}
+""",
+            "dotdot-record_key": """\
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"..","rank":1,"payload":"b2s="}]}
+""",
+        }
+    )
     assert request_view(respx2_router.calls) == expected[case_name(request)]
 
 
@@ -947,7 +1470,7 @@ async def test_publish_batch_sends_t60_overlong_1025_byte_key(
         ("a/b", "a%2Fb"),
         ("100%ok", "100%25ok"),
         ("a b", "a%20b"),
-        ("café", "caf%C3%A9"),
+        ("é", "%C3%A9"),
         (".", "%2E"),
         ("..", "%2E%2E"),
     ],
@@ -997,7 +1520,82 @@ async def test_cross_route_unusual_keys_encoded_in_path_but_not_in_batch_json(
             }
         ]
     }
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "slash-pocket_key": """\
+sent| PUT http://pachinko.invalid/pockets/a%2Fb/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"a/b","record_key":"rec-1","rank":1,"payload":"b2s="}]}
+""",
+            "slash-record_key": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/a%2Fb (application/json)
+sent| {"rank":1,"payload":"b2s="}
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"a/b","rank":1,"payload":"b2s="}]}
+""",
+            "percent-pocket_key": """\
+sent| PUT http://pachinko.invalid/pockets/100%25ok/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"100%ok","record_key":"rec-1","rank":1,"payload":"b2s="}]}
+""",
+            "percent-record_key": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/100%25ok (application/json)
+sent| {"rank":1,"payload":"b2s="}
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"100%ok","rank":1,"payload":"b2s="}]}
+""",
+            "space-pocket_key": """\
+sent| PUT http://pachinko.invalid/pockets/a%20b/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"a b","record_key":"rec-1","rank":1,"payload":"b2s="}]}
+""",
+            "space-record_key": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/a%20b (application/json)
+sent| {"rank":1,"payload":"b2s="}
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"a b","rank":1,"payload":"b2s="}]}
+""",
+            "non-ascii-pocket_key": """\
+sent| PUT http://pachinko.invalid/pockets/%C3%A9/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"é","record_key":"rec-1","rank":1,"payload":"b2s="}]}
+""",
+            "non-ascii-record_key": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/%C3%A9 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"é","rank":1,"payload":"b2s="}]}
+""",
+            "dot-pocket_key": """\
+sent| PUT http://pachinko.invalid/pockets/%2E/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":".","record_key":"rec-1","rank":1,"payload":"b2s="}]}
+""",
+            "dot-record_key": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/%2E (application/json)
+sent| {"rank":1,"payload":"b2s="}
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":".","rank":1,"payload":"b2s="}]}
+""",
+            "dotdot-pocket_key": """\
+sent| PUT http://pachinko.invalid/pockets/%2E%2E/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"..","record_key":"rec-1","rank":1,"payload":"b2s="}]}
+""",
+            "dotdot-record_key": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/%2E%2E (application/json)
+sent| {"rank":1,"payload":"b2s="}
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"..","rank":1,"payload":"b2s="}]}
+""",
+        }
+    )
     assert request_view(respx2_router.calls) == expected[case_name(request)]
 
 
@@ -1025,5 +1623,32 @@ async def test_cross_route_refused_keys_fail_before_sending_on_both_routes(
 
     assert str(single_exc.value) == str(batch_exc.value)
     assert len(respx2_router.calls) == 0
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "empty-pocket_key": """\
+raised| InvalidArgumentError: pocket_key must not be empty.
+cause| None
+""",
+            "empty-record_key": """\
+raised| InvalidArgumentError: record_key must not be empty.
+cause| None
+""",
+            "lone-surrogate-pocket_key": """\
+raised| InvalidArgumentError: pocket_key must be valid UTF-8 without lone surrogates.
+cause| UnicodeEncodeError
+""",
+            "lone-surrogate-record_key": """\
+raised| InvalidArgumentError: record_key must be valid UTF-8 without lone surrogates.
+cause| UnicodeEncodeError
+""",
+            "non-str-pocket_key": """\
+raised| InvalidArgumentError: pocket_key must be a str.
+cause| None
+""",
+            "non-str-record_key": """\
+raised| InvalidArgumentError: record_key must be a str.
+cause| None
+""",
+        }
+    )
     assert error_view(batch_exc.value) == expected[case_name(request)]
