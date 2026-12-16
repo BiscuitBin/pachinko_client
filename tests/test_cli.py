@@ -68,8 +68,13 @@ exit 0
     assert cli_transcript(args, result, replace=replace) == expected[args[0]]
 
 
+def _has_help_token(text: str, token: str) -> bool:
+    """Return True iff `token` appears in `text` as a whole token (not inside another word)."""
+    return re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", text) is not None
+
+
 def test_help_lists_version_option_and_command() -> None:
-    """`--help` prints usage naming shared options, version, and probe commands, and exits 0."""
+    """`--help` prints usage naming shared options, version, and shipped commands, and exits 0."""
     result = runner().invoke(app, ["--help"], prog_name="pachinko-client")
 
     assert result.exit_code == 0, result.output
@@ -86,8 +91,10 @@ def test_help_lists_version_option_and_command() -> None:
         "readyz",
         "pull",
         "lease",
+        "ack",
+        "nack",
     ):
-        assert token in result.stdout
+        assert _has_help_token(result.stdout, token), f"missing whole token {token!r}"
     assert result.stderr == ""
     assert cli_transcript(["--help"], result) == snapshot("""\
 $ pachinko-client --help
@@ -115,10 +122,28 @@ out| │ readyz   Check whether the pachinko service is ready to serve requests.
 out| │ publish  Publish one record to a pocket.                                             │
 out| │ pull     Pull a batch of records for a consumer.                                     │
 out| │ lease    Read a consumer's active lease without extending it.                        │
+out| │ ack      Ack a held record.                                                          │
+out| │ nack     Nack a held record.                                                         │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 out|
 exit 0
 """)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["healthz", "readyz", "publish", "pull", "lease", "ack", "nack"],
+)
+def test_help_token_check_catches_any_missing_route_command(command: str) -> None:
+    """Dropping any route command's row from real `--help` causes `_has_help_token` to fail."""
+    result = runner().invoke(app, ["--help"], prog_name="pachinko-client")
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines(keepends=True)
+    row_pattern = re.compile(rf"^\s*│\s*{re.escape(command)}\s+")
+    kept = [line for line in lines if not row_pattern.match(line)]
+    assert len(kept) == len(lines) - 1, f"expected one help row for {command!r}"
+    without_command = "".join(kept)
+    assert not _has_help_token(without_command, command)
 
 
 def test_no_arguments_prints_help_and_exits_2() -> None:
@@ -136,8 +161,10 @@ def test_no_arguments_prints_help_and_exits_2() -> None:
         "readyz",
         "pull",
         "lease",
+        "ack",
+        "nack",
     ):
-        assert token in result.stdout
+        assert _has_help_token(result.stdout, token), f"missing whole token {token!r}"
     assert result.stderr == ""
     assert cli_transcript([], result) == snapshot("""\
 $ pachinko-client
@@ -165,6 +192,8 @@ out| │ readyz   Check whether the pachinko service is ready to serve requests.
 out| │ publish  Publish one record to a pocket.                                             │
 out| │ pull     Pull a batch of records for a consumer.                                     │
 out| │ lease    Read a consumer's active lease without extending it.                        │
+out| │ ack      Ack a held record.                                                          │
+out| │ nack     Nack a held record.                                                         │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 exit 2
 """)
