@@ -105,8 +105,12 @@ def _stream(label: str, output: str | bytes, replace: Mapping[str, str]) -> list
         return []
     try:
         text = output.decode("utf-8") if isinstance(output, bytes) else output
-    except UnicodeDecodeError:
-        return _labelled(f"{label} bytes| ", _replaced(repr(output), replace))
+    except UnicodeDecodeError as exc:
+        raw = exc.object
+        # Before `repr`, which escapes part of a path that is not plain ASCII.
+        for old in sorted(replace, key=len, reverse=True):
+            raw = raw.replace(old.encode(), replace[old].encode())
+        return _labelled(f"{label} bytes| ", repr(raw))
     ended = text.endswith("\n")
     rows = _replaced(text, replace).removesuffix("\n").split("\n")
     lines = [line for row in rows for line in _labelled(f"{label}| ", row)]

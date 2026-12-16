@@ -88,11 +88,12 @@ def test_cli_transcript_decodes_bytes_and_marks_a_missing_final_newline() -> Non
     )
 
 
-def test_replacements_apply_to_undecodable_output() -> None:
-    """A path in output that is not UTF-8 becomes a placeholder too."""
-    raw = subprocess.CompletedProcess([], 1, b"", b"no /scratch/x\xff\n")
+@pytest.mark.parametrize("root", ["/scratch", "/scratch/José", '/scratch/it\'s a "root"'])
+def test_replacements_apply_to_undecodable_output(root: str) -> None:
+    """A path in output that is not UTF-8 becomes the same placeholder, whatever it holds."""
+    raw = subprocess.CompletedProcess([], 1, b"", f"no {root}/x".encode() + b"\xff\n")
 
-    text = cli_transcript([], raw, replace={"/scratch": "<root>"})
+    text = cli_transcript([], raw, replace={root: "<root>"})
 
     assert text == "$ pachinko-client\nerr bytes| b'no <root>/x\\xff\\n'\nexit 1\n"
 
