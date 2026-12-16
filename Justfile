@@ -3,6 +3,8 @@ set shell := ["sh", "-eu", "-c"]
 
 # Do not let an activated virtualenv or environment override from another worktree leak into uv.
 unexport VIRTUAL_ENV
+# Do not let a developer's own default make a plain test run write snapshots.
+unexport INLINE_SNAPSHOT_DEFAULT_FLAGS
 export UV_PROJECT_ENVIRONMENT := justfile_directory() / ".venv"
 
 # uv manages Python and the per-worktree .venv; uv.lock is the pin and
@@ -89,7 +91,7 @@ snapshots *args:
     #!/bin/sh
     set -eu
     if [ "$#" -eq 0 ]; then
-        set -- $(grep -l "^from inline_snapshot import" tests/*.py)
+        set -- $(grep -rlE --include="*.py" "^(from|import) inline_snapshot" tests)
     fi
     # pytest exits 1 for every snapshot this rewrites, so the second run gives the verdict.
     uv run --frozen pytest "$@" --inline-snapshot=create,fix || [ "$?" -eq 1 ]

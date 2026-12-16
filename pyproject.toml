@@ -69,4 +69,4 @@ exclude = ["fixtures/"]
 # Only `just snapshots` writes snapshots; a plain test run reports and never prompts.
 default-flags = ["report"]
 default-flags-tui = ["report"]
-format-command = "ruff format --stdin-filename {filename}"
+format-command = 'ruff format --stdin-filename "{filename}"'
