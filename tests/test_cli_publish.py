@@ -6,10 +6,12 @@ import base64
 import io
 import json
 import os
+import select
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
@@ -21,8 +23,7 @@ from typer import rich_utils
 from typer.testing import CliRunner
 
 from pachinko_client import InvalidArgumentError
-from pachinko_client import cli as cli_module
-from pachinko_client.cli import _read_payload_bytes, _wait_until_readable, app
+from pachinko_client.cli import _read_payload_bytes, app
 from pact_harness import managed_pact_harness
 
 BASE_URL = "http://pachinko.invalid"
@@ -33,6 +34,7 @@ EXIT_INVALID_ARGUMENT = 2
 EXIT_TRANSPORT_ERROR = 10
 EXIT_TRANSPORT_TIMEOUT = 11
 EXIT_PROTOCOL_ERROR = 12
+PIPE_DEADLINE_S = 5.0
 BINARY_PAYLOAD = b"\xff\x00\xfe\r\nabc"
 BINARY_PAYLOAD_B64 = base64.b64encode(BINARY_PAYLOAD).decode("ascii")
 MISSING_BASE_URL_MSG = "Missing required --base-url option or PACHINKO_BASE_URL."
@@ -367,75 +369,60 @@ def test_cli_publish_subprocess_binary_stdin_round_trips_byte_for_byte_against_p
     assert proc.stderr == b""
 
 
-@pytest.mark.parametrize(
-    "first_chunk",
-    [b"part1", b""],
-    ids=["partial-then-gap", "empty-then-gap"],
-)
-def test_read_payload_bytes_nonblocking_pipe_waits_without_changing_flag(
+class _GappedPipe:
+    """A non-blocking stdin pipe whose writer pauses until the reader waits in `select`."""
+
+    def __init__(self, first_chunk: bytes) -> None:
+        self.read_fd, self._write_fd = os.pipe()
+        self._write_lock = threading.Lock()
+        self._write_open = True
+        self.waits: list[tuple[object, ...]] = []
+        os.set_blocking(self.read_fd, False)
+        os.write(self._write_fd, first_chunk)
+
+    def close_writer(self, last_chunk: bytes = b"") -> None:
+        """Write `last_chunk` and close the write end once, from the fake or the watchdog."""
+        with self._write_lock:
+            if self._write_open:
+                self._write_open = False
+                os.write(self._write_fd, last_chunk)
+                os.close(self._write_fd)
+
+    def select(self, *args: object) -> tuple[list[int], list[int], list[int]]:
+        """Stand in for `select.select`: record the wait, then let the writer finish."""
+        self.waits.append(args)
+        self.close_writer(b"part2")
+        return [self.read_fd], [], []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX non-blocking pipes")
+@pytest.mark.parametrize("peek_first", [False, True], ids=["unbuffered", "already-buffered"])
+@pytest.mark.parametrize("first_chunk", [b"part1", b""], ids=["gap", "nothing-yet"])
+def test_read_payload_bytes_reads_non_blocking_stdin_to_end_of_file(
     monkeypatch: pytest.MonkeyPatch,
     first_chunk: bytes,
+    *,
+    peek_first: bool,
 ) -> None:
-    """Non-blocking stdin pipe is read across gaps via readiness wait without mutating flags."""
-    if sys.platform == "win32":
-        pytest.skip("POSIX non-blocking pipe test requires os.set_blocking")
-    read_fd, write_fd = os.pipe()
-    write_closed = False
-    read_fd_owned = True
-    raw_stream: io.BufferedReader | None = None
-    wrapper: io.TextIOWrapper | None = None
+    """A gap loses no bytes, waits in `select` without a timeout, and keeps the shared flag."""
+    pipe = _GappedPipe(first_chunk)
+    # A reader that never waits sees end of file at the deadline and fails, so it cannot hang.
+    watchdog = threading.Timer(PIPE_DEADLINE_S, pipe.close_writer)
+    watchdog.daemon = True
+    watchdog.start()
+    monkeypatch.setattr(select, "select", pipe.select)
     try:
-        os.set_blocking(read_fd, False)
-        if first_chunk:
-            os.write(write_fd, first_chunk)
+        with io.TextIOWrapper(os.fdopen(pipe.read_fd, "rb")) as stdin:
+            monkeypatch.setattr(sys, "stdin", stdin)
+            if peek_first:
+                stdin.buffer.peek(1)
 
-        waited_fds: list[int] = []
-
-        def _fake_wait(fd: int) -> None:
-            nonlocal write_closed
-            waited_fds.append(fd)
-            os.write(write_fd, b"part2")
-            os.close(write_fd)
-            write_closed = True
-
-        def _forbid_set_blocking(*_args: object) -> None:
-            pytest.fail("changed the shared blocking flag")
-
-        monkeypatch.setattr(cli_module, "_wait_until_readable", _fake_wait)
-        monkeypatch.setattr(os, "set_blocking", _forbid_set_blocking)
-
-        raw_stream = os.fdopen(read_fd, "rb")
-        read_fd_owned = False
-        wrapper = io.TextIOWrapper(raw_stream)
-        monkeypatch.setattr(sys, "stdin", wrapper)
-
-        payload = _read_payload_bytes("-")
-
-        assert payload == first_chunk + b"part2"
-        assert waited_fds == [read_fd]
-        assert os.get_blocking(read_fd) is False
+            assert _read_payload_bytes("-") == first_chunk + b"part2"
+            assert pipe.waits == [([pipe.read_fd], [], [])]
+            assert os.get_blocking(pipe.read_fd) is False
     finally:
-        if not write_closed:
-            os.close(write_fd)
-        if wrapper is not None:
-            wrapper.close()
-        elif raw_stream is not None:
-            raw_stream.close()
-        elif read_fd_owned:
-            os.close(read_fd)
-
-
-def test_wait_until_readable_returns_when_pipe_has_data() -> None:
-    """`_wait_until_readable` returns immediately when bytes are buffered on a pipe."""
-    if sys.platform == "win32":
-        pytest.skip("POSIX pipe readiness test")
-    read_fd, write_fd = os.pipe()
-    try:
-        os.write(write_fd, b"x")
-        _wait_until_readable(read_fd)
-    finally:
-        os.close(write_fd)
-        os.close(read_fd)
+        watchdog.cancel()
+        pipe.close_writer()
 
 
 @pytest.mark.parametrize(
