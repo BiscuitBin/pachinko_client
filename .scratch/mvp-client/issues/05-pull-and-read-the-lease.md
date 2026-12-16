@@ -236,6 +236,14 @@ All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2`,
    - `lease` with `408 request_timeout` -> exit `30` (NOT `31`, no `"consumer_id"` key), every other refusal class, `TransportError` (`10`), `TransportTimeoutError` (`11`), `ProtocolError` (`12`).
 5. **Updated shared test files:** `tests/test_api.py`, `tests/test_boundaries.py`, `tests/test_cli.py`, `tests/test_cli_probes.py`, `tests/test_wheel_smoke.py` (as inventoried above).
 
+### Inline snapshots (maintainer request, 2026-12-15)
+
+Added after the hand-back, under [decision 0020](../../../docs/decisions/0020-inline-snapshots.md). Every assertion above stays, and the snapshots sit beside them. The setup and `tests/snapshot_views.py` come unchanged from ticket 04's setup commit.
+
+- **`tests/test_cli_pull.py`:** a transcript of every command run. New tests cover `pull --help`, `lease --help`, a missing consumer id on each command, and a non-integer `--limit`.
+- **`tests/test_pull.py` and `tests/test_lease.py`:** requests sent, decoded results, and every error's class, message, fields, and cause. The lost-batch tests show the pull, its error, and the lease read as one sequence.
+- **Left out:** Pact tests, the overlong consumer ids, the docstring and type-shape tests, and `UNIFIED_EXIT_CODE_CASES`, whose rows already hold the full JSON.
+
 ### Order of red-green steps (Phase 2)
 
 1. **Public types & exports:**
@@ -288,6 +296,8 @@ All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2`,
 | HN2 | Neon | handback | Malformed-200 test matrices missed single-fault required-field cases (`missing-expires-at`, `missing-records`, `missing-rank`, `missing-payload`, `non-str-record-key` on `pull`; `missing-rank`, `missing-payload` on `get_lease`). | fixed in `5f56c14` (added all seven single-fault cases in `tests/test_pull.py` and `tests/test_lease.py`) |
 | — | Astra | handback, round 2 (`243b464..884deb0`) | No findings. | — |
 | — | Neon | handback, round 2 (`243b464..884deb0`) | No findings. | — |
+| SN1 | Manager | snapshots | `pull --help`, `lease --help`, and their usage errors showed `{consumer_id}` and `<int>`, where decision 0018 and `PullCliCommand` / `LeaseCliCommand` say `CONSUMER_ID` and `INT`. | fixed in `6dee5b8` after the maintainer's ruling of 2026-12-15 (explicit `metavar` values, with assertions that failed first) |
+| SN2 | Manager | snapshots | `non-canonical-base64` (`pull` and `get_lease`) and `invalid-base64` (`pull`) all failed the base64 length check, so they never reached the check they are named after. | fixed in `3f3a753` after the maintainer's ruling of 2026-12-15 (inputs are now `YWJ=` and `not valid!!!`; the assertions are unchanged) |
 
 ### Gate and fail-then-pass evidence
 
@@ -327,6 +337,14 @@ At `243b464`, unchanged, the tests named below pass: `6 passed`.
 `243b464` restored: `6 passed`.
 
 For HN2, each of the seven fields was given a permissive default in the decoder at `884deb0`, one at a time. Each time only the new case for that field failed, on both backends.
+
+#### Snapshot proofs (manager, at `6dee5b8`)
+
+- **A changed message fails the gate:** with the `lease` help string and the negative-limit message reworded, `just coverage` exited 1 with `6 failed, 1130 passed`. The six failures are the tests that show those two texts, each with a line diff. Nothing was written to the test files, in that mode or in a plain `pytest` run in a terminal.
+- **`just snapshots` updates only those entries:** it exited 0 and changed four lines. With the code restored, it changed nothing.
+- **Assertions still decide:** with the no-pocket exit code changed from 4 to 7, `just snapshots` exited 1 on `assert result.exit_code == EXIT_NO_POCKET`.
+- **No assertion lost:** `git diff 5f9e733 6dee5b8` removes no `assert` line from the three files. The `pytest.raises` lines it changes only gain `as exc_info`.
+- **Same output everywhere tried:** the three files and `tests/test_snapshot_views.py` gave `441 passed` on Python 3.11, 3.14, and 3.15, each with a plain environment, with `GITHUB_ACTIONS=true`, and with `COLUMNS=41 TERMINAL_WIDTH=37 FORCE_COLOR=1`.
 
 ### Wire facts and risks
 
