@@ -259,12 +259,14 @@ All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2.A
 | HN2 | Neon | handback | Same finding as HA1: the three `200` Pact interactions pinned literal `expires_at` values instead of `match.int(...)`. | fixed in `1656908` (same fix as HA1) |
 | HN3 | Neon | handback | `test_ack_and_nack_in_flight_close_raises_client_closed_and_retry_succeeds` could hang if the call raised before sending (leaving `_closer` waiting forever) and called `__aenter__` by hand in the owned branch. | fixed in `1656908` (single `PachinkoClient(BASE_URL, http_client=supplied)`, single `_closer`, `async with client, anyio.create_task_group() as tg:`, and `tg.cancel_scope.cancel()` in `finally:` after `pytest.raises(ClientClosedError)`) |
 | HC1 | Code review | handback | `ack LEASE CONSUMER --help` prints help and sends nothing (exit 0) and `-rec` exits 2 as an unknown option unless preceded by `--`; document `--` in both commands' help text, test `--help` and `-rec` with and without `--`, regenerate snapshots, and record pre-existing limits. | fixed in `1656908` (added the two single-line `--` paragraphs to `ack_command` and `nack_command` docstrings in `src/pachinko_client/cli.py`, asserted the new help text, added dash-prefixed key tests with and without `--` and regenerated snapshots in `tests/test_cli_ack_nack.py`; pre-existing limits recorded under Known limits below) |
+| R2A1 | Astra | handback (round 2) | The second help paragraph said nothing is sent without `--`, but a literal `-` `RECORD_KEY` without `--` is a normal value and is sent. | fixed in `7d56e38` (updated second docstring paragraph in `ack_command` and `nack_command` to `"Without \`--\`, it can be read as an option, and then nothing is sent."`, updated help assertions, added `test_cli_ack_and_nack_single_dash_record_key_without_double_dash_succeeds` for both commands, and regenerated snapshots in `tests/test_cli_ack_nack.py`) |
+| R2N | Neon | handback (round 2) | No findings at `2ea6b45`. | none |
 
 ### Gate and fail-then-pass evidence
 
-- **`just check` (manager):** `MANAGER TO RUN` on final HEAD (passed at `d62d6f3`: exit `0`, `1836 passed`, coverage `98.99%`)
-- **`just spec-gate` (manager, inside `just check`):** `MANAGER TO RUN` on final HEAD (passed at `0163e1f` and `d62d6f3` with 0 errors; local run at `1656908` below)
-- **Local builder checks run on `1656908` (sandbox lacks `just` and `prek` hook caches):**
+- **`just check` (manager):** `MANAGER TO RUN` on final HEAD (passed at `d62d6f3` with `1836 passed`, and at `2ea6b45` with exit `0`, `1844 passed`, coverage `98.99%`)
+- **`just spec-gate` (manager, inside `just check`):** `MANAGER TO RUN` on final HEAD (passed at `0163e1f`, `d62d6f3`, and `2ea6b45` with 0 errors; local run at `7d56e38` below)
+- **Local builder checks run on `7d56e38` (sandbox lacks `just` and `prek` hook caches):**
   - `uv run --frozen python scripts/secret_scan.py`: `gitleaks (secrets)` and `detect private key` passed.
   - `uv lock --check --offline` and `uv run --frozen python scripts/check_lockfile.py`: passed (`Resolved 60 packages`).
   - `uv run --frozen ruff check .`, `uv run --frozen ruff format --check .`, `uv run --frozen python scripts/check_py_lint.py`: `All checks passed!`, `55 files already formatted`.
@@ -273,7 +275,7 @@ All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2.A
   - `uv run --frozen python scripts/check_toml.py`: passed.
   - `UV_OFFLINE=1 uv run --frozen python scripts/spec_gate.py`: `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`.
   - `uv run --frozen python scripts/wheel_smoke.py`: passed (`sdist`, `api`, `cli` probes verified).
-  - `uv run --frozen coverage run --rcfile=.coveragerc -m pytest --inline-snapshot=disable` across all 20 client, CLI, Pact, and snapshot suites (`tests/test_api.py`, `test_async.py`, `test_client.py`, `test_codecs.py`, `test_refusals.py`, `test_respx2.py`, `test_pact.py`, `test_publish.py`, `test_publish_pact.py`, `test_pull.py`, `test_lease.py`, `test_pact_lease.py`, `test_ack_nack.py`, `test_pact_ack_nack.py`, `test_cli.py`, `test_cli_probes.py`, `test_cli_publish.py`, `test_cli_pull.py`, `test_cli_ack_nack.py`, `test_snapshot_views.py`): `1601 passed in 44.90s`, total line+branch coverage `98.99%` (`100%` on all new lines and branches in `_types.py`, `__init__.py`, `_client.py`, and `cli.py`).
+  - `uv run --frozen coverage run --rcfile=.coveragerc -m pytest --inline-snapshot=disable` across all 20 client, CLI, Pact, and snapshot suites (`tests/test_api.py`, `test_async.py`, `test_client.py`, `test_codecs.py`, `test_refusals.py`, `test_respx2.py`, `test_pact.py`, `test_publish.py`, `test_publish_pact.py`, `test_pull.py`, `test_lease.py`, `test_pact_lease.py`, `test_ack_nack.py`, `test_pact_ack_nack.py`, `test_cli.py`, `test_cli_probes.py`, `test_cli_publish.py`, `test_cli_pull.py`, `test_cli_ack_nack.py`, `test_snapshot_views.py`): `1603 passed in 39.13s`, total line+branch coverage `98.99%` (`100%` on all new lines and branches in `_types.py`, `__init__.py`, `_client.py`, and `cli.py`).
 
 #### Fail-then-pass proofs (manager, in a scratch clone with its own environment)
 
@@ -363,4 +365,4 @@ Authoritative upstream pin: `BiscuitBin/pachinko`, branch `quint-spec`, commit `
 ### Process notes
 
 - **Merge vs. rebase (DA4):** Ticket 06's Done bullet says rebase onto `main`, whereas the manager's brief overrides that with merge because a remote builder is live and force-push is forbidden.
-- **Reviews:** `design` at `0163e1f` by Astra (DA1–DA4), Neon (DN1–DN8), and manager (M1–M2); `handback` at `d62d6f3` by Astra (HA1), Neon (HN1–HN3), and code review (HC1), all fixed in `1656908`.
+- **Reviews:** `design` at `0163e1f` by Astra (DA1–DA4), Neon (DN1–DN8), and manager (M1–M2); `handback` round 1 at `d62d6f3` by Astra (HA1), Neon (HN1–HN3), and code review (HC1), all fixed in `1656908`; `handback` round 2 at `2ea6b45` by Astra (R2A1, fixed in `7d56e38`) and Neon (no findings).
