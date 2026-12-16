@@ -653,6 +653,22 @@ def _trigger_lease_204(router: respx2.MockRouter) -> _CliResult:
     return _runner().invoke(app, ["--base-url", BASE_URL, "lease", "consumer-1"])
 
 
+def _trigger_batch_equal_rank(router: respx2.MockRouter) -> _CliResult:
+    router.post(f"{BASE_URL}/records").respond(
+        HTTPStatus.OK,
+        json={"outcomes": ["created", "equal_rank"]},
+    )
+    rows = (
+        '{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "YQ=="}\n'
+        '{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "YQ=="}\n'
+    )
+    return _runner().invoke(
+        app,
+        ["--base-url", BASE_URL, "publish-batch"],
+        input=rows.encode("utf-8"),
+    )
+
+
 def _trigger_direct_exception(exc: Exception) -> Callable[[respx2.MockRouter], _CliResult]:
     def _run(_router: respx2.MockRouter) -> _CliResult:
         return _invoke_runner_raising(exc)
@@ -701,6 +717,13 @@ UNIFIED_EXIT_CODE_CASES: list[_ExitCodeCase] = [
         "stdout",
         {"lease": None},
         _trigger_lease_204,
+    ),
+    _ExitCodeCase(
+        _DataOutcome.BATCH_EQUAL_RANK,
+        6,
+        "stdout",
+        {"outcomes": ["created", "equal_rank"]},
+        _trigger_batch_equal_rank,
     ),
     _ExitCodeCase(
         TransportError,

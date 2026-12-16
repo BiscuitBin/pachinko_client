@@ -591,6 +591,7 @@ def _run_cli_checks(venv_dir: Path, repo_root: Path) -> str:
         "--trust-env",
         "healthz",
         "publish",
+        "publish-batch",
         "readyz",
         "pull",
         "lease",
