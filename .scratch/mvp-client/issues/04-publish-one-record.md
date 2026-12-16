@@ -256,13 +256,19 @@ HTTP test doubles are Pact and `respx2` only (no monkeypatched `httpx2.AsyncClie
 | 6N3 | Neon | `handback round 6` | Same fault as 6A4. | Fixed (`9e1c6c1`). |
 | 6N4 | Neon | `handback round 6` | `format-command` does not quote the file name, so a worktree path with a space gets unformatted snapshots. | Fixed (`9e1c6c1`). Reproduced first; after the fix the rewritten file is identical to the committed one. |
 | 6N5 | Neon | `handback round 6` | A `Content-Type` on a request with no body is not shown. | Fixed (`9e1c6c1`). |
-| 6N6 | Neon | `handback round 6` | Three faults in recipes: same as 6A3; `just snapshots` finds only `from` imports at the top level of `tests/`; `just snapshots -- -k name` fails. | First two fixed (`9e1c6c1`). The third is rebutted: `--` makes pytest itself read `-k` as a file name, wherever the recipe puts its flag. `just snapshots -k name` works. |
+| 6N6 | Neon | `handback round 6` | Three faults in recipes: same as 6A3; `just snapshots` finds only `from` imports at the top level of `tests/`; `just snapshots -- -k name` fails. | First two fixed (`9e1c6c1`). The third was rebutted with a claim nobody had run, that `just snapshots -k name` works; see 7N1. |
 | 6N7 | Neon | `handback round 6` | Operating-system messages are translated on a Linux host with another locale. | Rebutted: Python does not load the message locale unless a program calls `setlocale`. With `LC_ALL=fr_FR.UTF-8` in a Debian container where `ls` answers in French, all 301 tests pass on Python 3.15. |
 | 6N8 | Neon | `handback round 6` | `case_name` fails if another parametrized autouse fixture comes before the backend, or if an async test has no cases. | No change: no such fixture exists, a test without cases has no case name, and both stop the test with a clear assertion. |
 | 6N9 | Neon | `handback round 6` | `"""` in output is escaped and can pass 99 columns; a very long label loops forever. | The loop is fixed (`9e1c6c1`). The first part is rebutted: `inline-snapshot` switches to `'''`, and Ruff accepts the line from the example. |
 | 6N10 | Neon | `handback round 6` | Output that is not UTF-8 raises an error in the view; same fault as 6A5. | Fixed (`9e1c6c1`). |
 | 6N11 | Neon | `handback round 6` | This ticket still lists `pyproject.toml` and `uv.lock` as untouched, and the `runner()` docstring is out of date. | Fixed (`bd3e7ac` and this commit). |
 | 6M1 | Ticket 05's manager | `handback round 6` | The usage-error test proves the reason for the error only through its snapshot. | Fixed (`bd3e7ac`): each case asserts its reason. |
+| 7A1 | Astra | `handback round 7` | An empty `Content-Type` looks the same as none. | Fixed (`2c68105`). |
+| 7A2 | Astra | `handback round 7` | A temporary path holding `'` or `"` still changes the message in stderr, because the product prints the path with `repr`. | No change, known limit: the transcript shows what the product printed. The test fails with a visible diff, and only under such a path. |
+| 7A3 | Astra | `handback round 7` | A worktree path holding `"` still breaks `format-command`. | No change, known limit: the library offers no escaping, and `just check` reports the unformatted file. |
+| 7N1 | Neon | `handback round 7` | `just snapshots -k name` fails when it leaves out async tests; `just snapshots -- FILE` fails too. | Reproduced; the claim in 6N6 was wrong. The both-backends audit refuses a run that leaves out async tests, as it does for `just py-test`. `CONTRIBUTING.md` now says to pass whole files, and `-- FILE` works (`2c68105`). |
+| 7N2 | Neon | `handback round 7` | A request body that starts with 88 spaces and a backslash loses the spaces. | Fixed (`2c68105`): gaps of 87 and more are named, and a test covers every size from 80 to 94. |
+| 7N3 | Neon | `handback round 7` | Placeholders are not applied to output that is not UTF-8. | Fixed (`2c68105`). |
 
 Rows 2A1 to 2A3, 2N1, 3A1 to 3A3 and 3N1 to 3N3 concern readers and tests that `fd187cc` and `441e64a` later removed. Their dispositions name the commits that answered them at the time.
 
@@ -298,8 +304,8 @@ Run by the manager in a scratch clone with its own environment (plus builder red
    - **Assertions still decide (at `cb83b94`):** with `EqualRankError: 21` changed to `61` in `cli.py`, `just snapshots` exits `1`: `2 failed, 280 passed`, both on ordinary assertions.
    - **No stray writes (with the setup of `0284aff`):** with a wrong snapshot, `just py-test` in a terminal exits `1`, does not prompt, and leaves the file as it was.
    - **No assertion lost:** comparing every `assert` statement of the four files at `da320e2` and `cb83b94` by syntax tree finds none missing. Six `pytest.raises(...)` lines gained `as <name>`. `bd3e7ac` only adds an assertion.
-   - **Same output everywhere tried:** the four files and `tests/test_snapshot_views.py` pass on Python 3.11, 3.14 and 3.15 on macOS (301 tests), both plainly and with `GITHUB_ACTIONS=true FORCE_COLOR=1 COLUMNS=40 TERMINAL_WIDTH=61`. They also pass at `f3b8558` in a Linux container on 3.11 and 3.15.
-   - **Full gate:** `just check` passes at `cb83b94` (969 tests).
+   - **Same output everywhere tried:** the four files and `tests/test_snapshot_views.py` pass on Python 3.11, 3.14 and 3.15 on macOS (301 tests), both plainly and with `GITHUB_ACTIONS=true FORCE_COLOR=1 COLUMNS=40 TERMINAL_WIDTH=61`. They also pass at `51b7682` in a Linux container on 3.11 and 3.15 (310 tests).
+   - **Full gate:** `just check` passes at `cb83b94` (969 tests) and `51b7682` (978 tests).
 
 ### Wire facts relied on
 
