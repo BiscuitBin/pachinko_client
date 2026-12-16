@@ -821,7 +821,7 @@ exit 0
         ),
         pytest.param(
             ["pull", "consumer-1", "--limit", "many"],
-            "Invalid value for '--limit'",
+            "Invalid value for '--limit': Input should be a valid integer",
             id="pull-non-integer-limit",
         ),
     ],
