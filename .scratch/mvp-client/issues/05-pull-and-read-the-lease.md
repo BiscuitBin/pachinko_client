@@ -304,6 +304,7 @@ Added after the hand-back, under [decision 0020](../../../docs/decisions/0020-in
 | SR4 | Neon | snapshots | Thirteen lines in `tests/test_lease.py` run past 99 columns, so `just py-lint` fails (blocker). | rebutted: `just py-lint` passes, because Ruff's E501 skips lines that end in a URL. The lines were hard to read, so `dc722df` gives each request its own line |
 | SR5 | Astra | snapshots | Rich draws square box corners on legacy Windows consoles, so the help snapshots would differ there. | rebutted: CI and the gate run on Linux and macOS only |
 | SR6 | Astra, Neon | snapshots, round 2 (`d4b6f23..f2e6c40`) | The fix for SR1 named only the option for a non-integer `--limit`, so any other bad-value reason would still pass. | fixed in `7fcf3cc` (asserts `Input should be a valid integer`; making `--limit` a `float` now fails that assertion) |
+| — | Astra, Neon | snapshots, round 3 (`f2e6c40..0139c74`) | No findings. | — |
 
 ### Gate and fail-then-pass evidence
 
@@ -401,5 +402,6 @@ Authoritative upstream pin: `BiscuitBin/pachinko`, branch `quint-spec`, commit `
 - **For ticket 09:** `CallerOwnedLostBatchRecovery` in `docs/specs/helper.allium` still lists the recover-first errors without `ClientClosedError`. Ticket 09 should add it, as `d97c493` did here.
 - **Testing note:** `respx2` re-parses the full URL, so it rejects a 65,535-character path that `httpx2` itself accepts. The manager confirmed decision 0018's limits without a double. The tests use ids clearly over the limit and do not assert the boundary.
 - **Builder:** remote Antigravity agent, model `gemini-4-neon-high`, one session, no relaunch. The manager accepted its workspace trust prompt once, as the brief allows.
-- **Session name:** the manager renamed its Rex session by mistake at the start, and the design review run renamed it once more. The manager restored the name both times.
+- **Session name:** the manager renamed its Rex session by mistake at the start, and the design review run renamed it once more. The manager restored the name both times. It happened twice more during the snapshot work, once by the manager and once by a review run, and was restored each time.
+- **Snapshots:** the manager wrote the snapshot commits instead of the builder, because snapshots have to come from real local runs. Whichever of PR #20 and PR #21 merges second must bring in `main` and run `just snapshots`, even without a conflict, because both change the root help.
 - **Authorization:** the maintainer authorized pushing this branch and opening its pull request on 2026-12-11.
