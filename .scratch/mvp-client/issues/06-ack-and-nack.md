@@ -271,13 +271,43 @@ All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2.A
   - `uv run --frozen coverage run --rcfile=.coveragerc -m pytest --inline-snapshot=disable` across all 20 client, CLI, Pact, and snapshot suites (`tests/test_api.py`, `test_async.py`, `test_client.py`, `test_codecs.py`, `test_refusals.py`, `test_respx2.py`, `test_pact.py`, `test_publish.py`, `test_publish_pact.py`, `test_pull.py`, `test_lease.py`, `test_pact_lease.py`, `test_ack_nack.py`, `test_pact_ack_nack.py`, `test_cli.py`, `test_cli_probes.py`, `test_cli_publish.py`, `test_cli_pull.py`, `test_cli_ack_nack.py`, `test_snapshot_views.py`): `1593 passed in 40.41s`, total line+branch coverage `98.99%` (`100%` on all new lines and branches in `_types.py`, `__init__.py`, `_client.py`, and `cli.py`).
   - `uv run --frozen pytest tests/test_boundaries.py tests/test_copyright.py tests/test_policy_checks.py tests/test_specs.py -k "not just and not prek"`: `96 passed, 9 deselected in 115.27s`.
 
-#### Fail-then-pass proofs
+#### Fail-then-pass proofs (manager, in a scratch clone with its own environment)
 
-`MANAGER TO RUN`
+At `3dbf90c`, unchanged, the tests of proofs 1 and 2 pass: `12 passed`.
 
-1. **Pact `mark_conflict` and `record_not_held` written first:** `tests/test_pact_ack_nack.py::test_pact_nack_mark_conflict_refusal` and `tests/test_pact_ack_nack.py::test_pact_ack_record_not_held_refusal` failing before `PachinkoClient.nack` and `PachinkoClient.ack` exist, then passing.
-2. **Repeat `ack` and repeat `nack`:** `tests/test_ack_nack.py::test_repeat_ack_and_nack_through_one_client_both_return_mark_result` failing if the client treats a repeat mark as an error, then passing.
-3. **Whole-token help check (`ack` not masked by `nack`):** `tests/test_cli.py::test_help_token_check_catches_any_missing_route_command` and `tests/test_wheel_smoke.py::test_smoke_fails_when_help_lists_nack_without_ack`.
+1. **Pact `mark_conflict` and `record_not_held`.** Tests: `test_pact_nack_mark_conflict_refusal` and `test_pact_ack_record_not_held_refusal` in `tests/test_pact_ack_nack.py`.
+   - `520c798` (`src/` before ack and nack) with the test file of `3dbf90c`: collection fails.
+
+     ```text
+     ImportError: cannot import name 'MarkResult' from 'pachinko_client'
+     ```
+
+   - `3dbf90c` with only the `ack` and `nack` methods removed, so that the tests reach the missing methods: `4 failed, 4 errors` (each test on `asyncio` and `trio`; the errors are Pact reporting the request it never received).
+
+     ```text
+     AttributeError: 'PachinkoClient' object has no attribute 'ack'
+     AttributeError: 'PachinkoClient' object has no attribute 'nack'
+     ```
+
+2. **Repeat ack and repeat nack.** Test: `test_repeat_ack_and_nack_through_one_client_both_return_mark_result` in `tests/test_ack_nack.py`.
+   - `3dbf90c` with `_settle` raising on a mark it has already sent: `8 failed`.
+
+     ```text
+     pachinko_client._errors.ProtocolError: repeat mark
+     ```
+
+3. **Whole-token help check.**
+   - `3dbf90c` with the `ack` command unregistered: `3 failed, 18 passed` in `tests/test_cli.py`.
+   - `3dbf90c` with `scripts/wheel_smoke.py` matching tokens by plain `in` again: `test_smoke_fails_when_help_lists_nack_without_ack` fails (`1 failed`).
+
+Other faults put into `3dbf90c`, run against the three new test files (unchanged: `411 passed`):
+
+| Fault | Result |
+| --- | --- |
+| The request runs in a shielded cancel scope (DA1) | `4 failed, 407 passed` |
+| The body also carries `pocket_key` | `120 failed, 291 passed, 14 errors` |
+| The lease id's variant bits are checked (DA2, DN2) | `8 failed, 403 passed, 8 errors` |
+| A `408` is decoded as `PullTimeoutError` | `6 failed, 405 passed` |
 
 ### Wire facts and risks
 
@@ -288,7 +318,7 @@ Authoritative upstream pin: `BiscuitBin/pachinko`, branch `quint-spec`, commit `
 | Wire fact | `http-api.md` section |
 | --- | --- |
 | `POST /leases/{lease_id}/ack` and `POST /leases/{lease_id}/nack` each take exact JSON body `{"consumer_id": "...", "record_key": "..."}`; unknown fields (including `pocket_key` before T60) are refused with `400 bad_request` (T54) | Routes |
-| Both routes answer `200 {"expires_at": <int>}` (`at + --lease-ttl-ms`, where `at = max(clock, queue.latest)`); pre-T51 `{"outcome": "acked" | "nacked"}` is superseded by T51 | Routes (table and mark paragraph) |
+| Both routes answer `200 {"expires_at": <int>}` (`at + --lease-ttl-ms`, where `at = max(clock, queue.latest)`); pre-T51 `{"outcome": "acked"}` or `{"outcome": "nacked"}` is superseded by T51 | Routes (table and mark paragraph) |
 | First mark stands: a repeat `ack` or `nack` sets `expires_at` to `at + --lease-ttl-ms` just as a first mark does and answers that `expires_at`, changing nothing else; a repeat may answer the same `expires_at`, and nothing in the answer tells a repeat from a first mark; the opposite mark is refused with `409 mark_conflict` | Routes (mark paragraph) |
 | Refusal check order: (1) `400 bad_request` (`lease_id` shape `8-4-4-4-12` lower-case hex UUID checked first, or invalid JSON/unknown field), (2) `409 lease_not_active` (ended or never-existed lease, including valid-shape non-v7 UUIDs such as UUIDv4), (3) `403 lease_not_yours`, (4) `404 record_not_held`, (5) `409 mark_conflict`; a refused action changes and resets nothing | Routes, Errors |
 | Cross-cutting refusals and 11-row `(status_code, error)` refusal map with body `{"error": "<code>", "message": "<text>"}`, including `413 body_too_large`, `408 request_timeout`, and `503 not_ready` | Errors |
