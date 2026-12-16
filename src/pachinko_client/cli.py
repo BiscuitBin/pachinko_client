@@ -274,11 +274,14 @@ def readyz_command(ctx: typer.Context) -> None:
 @app.command("pull")
 def pull_command(
     ctx: typer.Context,
-    consumer_id: Annotated[str, typer.Argument(help="Consumer identifier.")],
+    consumer_id: Annotated[
+        str,
+        typer.Argument(metavar="CONSUMER_ID", help="Consumer identifier."),
+    ],
     *,
     limit: Annotated[
         int,
-        typer.Option("--limit", help="Maximum number of records to pull."),
+        typer.Option("--limit", metavar="INT", help="Maximum number of records to pull."),
     ] = 1,
 ) -> None:
     """Pull a batch of records for a consumer."""
@@ -311,7 +314,10 @@ def pull_command(
 @app.command("lease")
 def lease_command(
     ctx: typer.Context,
-    consumer_id: Annotated[str, typer.Argument(help="Consumer identifier.")],
+    consumer_id: Annotated[
+        str,
+        typer.Argument(metavar="CONSUMER_ID", help="Consumer identifier."),
+    ],
 ) -> None:
     """Read a consumer's active lease without extending it."""
 

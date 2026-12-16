@@ -755,27 +755,31 @@ exit 12
 
 @pytest.mark.parametrize("command", ["pull", "lease"])
 def test_cli_pull_and_lease_help(command: str) -> None:
-    """`pull --help` and `lease --help` exit 0 and describe the consumer id argument."""
+    """`pull --help` and `lease --help` exit 0 and name `CONSUMER_ID` and `--limit INT`."""
     args = [command, "--help"]
     res = _runner().invoke(app, args, prog_name="pachinko-client")
 
     assert res.exit_code == EXIT_OK, res.output
     assert res.stderr == ""
-    assert f"Usage: pachinko-client {command} [OPTIONS]" in res.stdout
+    assert f"Usage: pachinko-client {command} [OPTIONS] {{CONSUMER_ID}}" in res.stdout
+    assert "consumer_id" not in res.stdout
+    assert "<int>" not in res.stdout
+    limit_rows = [row.split() for row in res.stdout.splitlines() if "--limit" in row]
+    assert [row[1:3] for row in limit_rows] == ([["--limit", "INT"]] if command == "pull" else [])
     expected = snapshot(
         {
             "pull": """\
 $ pachinko-client pull --help
 out|
-out|  Usage: pachinko-client pull [OPTIONS] {consumer_id}
+out|  Usage: pachinko-client pull [OPTIONS] {CONSUMER_ID}
 out|
 out|  Pull a batch of records for a consumer.
 out|
 out| ╭─ Arguments ──────────────────────────────────────────────────────────────────────────╮
-out| │ *    consumer_id      <str>  Consumer identifier. [required]                         │
+out| │ *    CONSUMER_ID      <str>  Consumer identifier. [required]                         │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 out| ╭─ Options ────────────────────────────────────────────────────────────────────────────╮
-out| │ --limit        <int>   Maximum number of records to pull. [default: 1]               │
+out| │ --limit        INT     Maximum number of records to pull. [default: 1]               │
 out| │ --help         <bool>  Show this message and exit.                                   │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 out|
@@ -784,12 +788,12 @@ exit 0
             "lease": """\
 $ pachinko-client lease --help
 out|
-out|  Usage: pachinko-client lease [OPTIONS] {consumer_id}
+out|  Usage: pachinko-client lease [OPTIONS] {CONSUMER_ID}
 out|
 out|  Read a consumer's active lease without extending it.
 out|
 out| ╭─ Arguments ──────────────────────────────────────────────────────────────────────────╮
-out| │ *    consumer_id      <str>  Consumer identifier. [required]                         │
+out| │ *    CONSUMER_ID      <str>  Consumer identifier. [required]                         │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 out| ╭─ Options ────────────────────────────────────────────────────────────────────────────╮
 out| │ --help        <bool>  Show this message and exit.                                    │
@@ -821,34 +825,34 @@ def test_cli_pull_and_lease_usage_errors_exit_two_with_zero_requests(
 
     assert res.exit_code == EXIT_INVALID_ARGUMENT, res.output
     assert res.stdout == ""
-    assert f"Usage: pachinko-client {command_args[0]} [OPTIONS]" in res.stderr
+    assert f"Usage: pachinko-client {command_args[0]} [OPTIONS] {{CONSUMER_ID}}" in res.stderr
     assert respx2_router.calls.call_count == 0
     expected = snapshot(
         {
             "pull-missing-consumer-id": """\
 $ pachinko-client --base-url http://pachinko.invalid pull
 sent| nothing
-err| Usage: pachinko-client pull [OPTIONS] {consumer_id}
+err| Usage: pachinko-client pull [OPTIONS] {CONSUMER_ID}
 err| Try 'pachinko-client pull --help' for help.
 err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
-err| │ Missing argument 'consumer_id'.                                                      │
+err| │ Missing argument 'CONSUMER_ID'.                                                      │
 err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 exit 2
 """,
             "lease-missing-consumer-id": """\
 $ pachinko-client --base-url http://pachinko.invalid lease
 sent| nothing
-err| Usage: pachinko-client lease [OPTIONS] {consumer_id}
+err| Usage: pachinko-client lease [OPTIONS] {CONSUMER_ID}
 err| Try 'pachinko-client lease --help' for help.
 err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
-err| │ Missing argument 'consumer_id'.                                                      │
+err| │ Missing argument 'CONSUMER_ID'.                                                      │
 err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 exit 2
 """,
             "pull-non-integer-limit": """\
 $ pachinko-client --base-url http://pachinko.invalid pull consumer-1 --limit many
 sent| nothing
-err| Usage: pachinko-client pull [OPTIONS] {consumer_id}
+err| Usage: pachinko-client pull [OPTIONS] {CONSUMER_ID}
 err| Try 'pachinko-client pull --help' for help.
 err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
 err| │ Invalid value for '--limit': Input should be a valid integer, unable to parse string │
