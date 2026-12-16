@@ -109,10 +109,11 @@ surface SettleLibrarySurface {
         -- pre-T51 `{"outcome": "acked"}` or `{"outcome": "nacked"}`, missing,
         -- negative, boolean, or non-integer `expires_at`, or malformed JSON
         -- fails closed with `ProtocolError`. The first mark stands: repeating
-        -- the same mark extends `expires_at` and answers `MarkResult`
-        -- indistinguishably from a first mark; the opposite mark is refused
-        -- with `409 mark_conflict`. Retrying the same mark (with a working
-        -- client) after `408` (`RequestTimeoutError`), `TransportError` or
+        -- the same mark sets `expires_at` just as a first mark does, may
+        -- answer the same value, and returns `MarkResult` with nothing telling
+        -- a repeat from a first mark; the opposite mark is refused with
+        -- `409 mark_conflict`. Retrying the same mark (with a working client)
+        -- after `408` (`RequestTimeoutError`), `TransportError` or
         -- `TransportTimeoutError`, `ProtocolError` (such as a proxy `502`/`504`
         -- after the service applied the mark, or a malformed `200` body), or
         -- `ClientClosedError` (when an owned or caller-supplied HTTP client is
@@ -136,7 +137,7 @@ surface SettleLibrarySurface {
         -- through `client/WireRefusalMappingSurface`. The two `409` codes
         -- (`lease_not_active` and `mark_conflict`) are distinguished strictly
         -- by refusal `code`, never by HTTP status alone. A refused action
-        -- extends and resets nothing.
+        -- changes and resets nothing.
 }
 
 -- Service replies observed on the wire for an in-flight ack call.
