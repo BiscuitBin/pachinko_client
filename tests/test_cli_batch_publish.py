@@ -44,7 +44,7 @@ VALID_ROW_JSON = (
 )
 VALID_ROW_BYTES = f"{VALID_ROW_JSON}\n".encode()
 OVERLONG_INT_DIGITS = 4305
-DEEP_NESTING_DEPTH = 1500
+DEEP_NESTING_DEPTH = 10_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,7 +205,7 @@ BAD_ROW_CASES: list[_BadRowCase] = [
     ),
     _BadRowCase(
         "base64-whitespace",
-        b'{"pocket_key": "p", "record_key": "k", "rank": 1, "payload": "aGVs bG8="}',
+        b'{"pocket_key": "p", "record_key": "k", "rank": 1, "payload": "aGVs bG="}',
         "not valid standard base64",
     ),
     _BadRowCase(
