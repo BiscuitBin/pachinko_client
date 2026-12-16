@@ -127,7 +127,7 @@ Ticket 05 runs in parallel on another branch and edits overlapping shared files;
 | `README.md` | Update the Status paragraph to name `publish` alongside `healthz` and `readyz` and drop `publish` from the remaining routes list. |
 | `AGENTS.md` | Update line 3 to name `publish` alongside `healthz` and `readyz`. |
 
-Shared files explicitly left untouched: `tach.toml`, `docs/boundaries.md`, `tests/test_boundaries.py`, `scripts/check_boundaries.py`, `REQUIRED_PACKAGE_FILES` / `REQUIRED_SDIST_FILES` in `scripts/wheel_smoke.py`, `tests/conftest.py` (both-backends audit untouched; no empty-argname parametrization), `docs/decisions/0018-mvp-client-scope.md`, `docs/decisions/0019-client-spec-layout-and-wire-imports.md`, `tests/test_pact.py`, `tests/test_respx2.py`, `pyproject.toml`, and `uv.lock`.
+Shared files explicitly left untouched: `tach.toml`, `docs/boundaries.md`, `tests/test_boundaries.py`, `scripts/check_boundaries.py`, `REQUIRED_PACKAGE_FILES` / `REQUIRED_SDIST_FILES` in `scripts/wheel_smoke.py`, `tests/conftest.py` (both-backends audit untouched; no empty-argname parametrization), `docs/decisions/0018-mvp-client-scope.md`, `docs/decisions/0019-client-spec-layout-and-wire-imports.md`, `tests/test_pact.py`, and `tests/test_respx2.py`. (`pyproject.toml` and `uv.lock` were on this list until item 5 of the test files below added `inline-snapshot`.)
 
 ### New test files and cases mapped to ticket checkboxes
 
@@ -245,6 +245,24 @@ HTTP test doubles are Pact and `respx2` only (no monkeypatched `httpx2.AsyncClie
 | 4N2 | Neon | `handback round 4` | Same fault as 4A2. | Fixed (`fd187cc`). |
 | 5A1 | Astra | `handback round 5` | The refusal of a non-blocking stdin is skipped on Windows, but the spec and the hand-back state it without that exception. | Fixed in the records (`9be31a2` and this commit): the spec, Spec divergence (d) and Known limits now say so. No code change: CI runs on Linux and macOS only, so a Windows check would ship untested. |
 | — | Neon | `handback round 5` | Reviewed `44d9749`: no findings. | — |
+| 6A1 | Astra | `handback round 6` | A tab and a literal `\t` render the same. | Fixed (`9e1c6c1`): unprintable characters show as code points in brackets that output cannot hold. |
+| 6A2 | Astra | `handback round 6` | A binary request body renders the same as its text representation. | Fixed (`9e1c6c1`): undecodable bytes get their own `sent bytes` label. |
+| 6A3 | Astra | `handback round 6` | `INLINE_SNAPSHOT_DEFAULT_FLAGS` overrides the `report` defaults, so a plain run can write. | Fixed (`9e1c6c1`): the `Justfile` unexports it. Tried with the variable set to `create,fix`: `just py-test` fails and rewrites nothing. |
+| 6A4 | Astra | `handback round 6` | A temporary path that needs shell quoting changes the transcript. | Fixed (`9e1c6c1`): placeholders apply before quoting. `tests/test_cli_publish.py` passes under a `--basetemp` with a space. |
+| 6A5 | Astra | `handback round 6` | The missing-final-newline marker looks like output. | Fixed (`9e1c6c1`): it has no stream label. |
+| 6A6 | Astra | `handback round 6` | A gap of about 90 spaces is lost when a line wraps. | Fixed (`9e1c6c1`): such a gap shows as `⟨90 spaces⟩`. |
+| 6N1 | Neon | `handback round 6` | Same fault as 6A6. | Fixed (`9e1c6c1`). |
+| 6N2 | Neon | `handback round 6` | Same fault as 6A1, also for raw lone surrogates in JSON output. | Fixed (`9e1c6c1`). |
+| 6N3 | Neon | `handback round 6` | Same fault as 6A4. | Fixed (`9e1c6c1`). |
+| 6N4 | Neon | `handback round 6` | `format-command` does not quote the file name, so a worktree path with a space gets unformatted snapshots. | Fixed (`9e1c6c1`). Reproduced first; after the fix the rewritten file is identical to the committed one. |
+| 6N5 | Neon | `handback round 6` | A `Content-Type` on a request with no body is not shown. | Fixed (`9e1c6c1`). |
+| 6N6 | Neon | `handback round 6` | Three faults in recipes: same as 6A3; `just snapshots` finds only `from` imports at the top level of `tests/`; `just snapshots -- -k name` fails. | First two fixed (`9e1c6c1`). The third is rebutted: `--` makes pytest itself read `-k` as a file name, wherever the recipe puts its flag. `just snapshots -k name` works. |
+| 6N7 | Neon | `handback round 6` | Operating-system messages are translated on a Linux host with another locale. | Rebutted: Python does not load the message locale unless a program calls `setlocale`. With `LC_ALL=fr_FR.UTF-8` in a Debian container where `ls` answers in French, all 301 tests pass on Python 3.15. |
+| 6N8 | Neon | `handback round 6` | `case_name` fails if another parametrized autouse fixture comes before the backend, or if an async test has no cases. | No change: no such fixture exists, a test without cases has no case name, and both stop the test with a clear assertion. |
+| 6N9 | Neon | `handback round 6` | `"""` in output is escaped and can pass 99 columns; a very long label loops forever. | The loop is fixed (`9e1c6c1`). The first part is rebutted: `inline-snapshot` switches to `'''`, and Ruff accepts the line from the example. |
+| 6N10 | Neon | `handback round 6` | Output that is not UTF-8 raises an error in the view; same fault as 6A5. | Fixed (`9e1c6c1`). |
+| 6N11 | Neon | `handback round 6` | This ticket still lists `pyproject.toml` and `uv.lock` as untouched, and the `runner()` docstring is out of date. | Fixed (`bd3e7ac` and this commit). |
+| 6M1 | Ticket 05's manager | `handback round 6` | The usage-error test proves the reason for the error only through its snapshot. | Fixed (`bd3e7ac`): each case asserts its reason. |
 
 Rows 2A1 to 2A3, 2N1, 3A1 to 3A3 and 3N1 to 3N3 concern readers and tests that `fd187cc` and `441e64a` later removed. Their dispositions name the commits that answered them at the time.
 
@@ -279,8 +297,8 @@ Run by the manager in a scratch clone with its own environment (plus builder red
    - **Changed text is caught (at `cb83b94`):** with "must not be empty" changed to "cannot be empty" in `_codecs.py`, and "within the pocket" to "inside the pocket" in the `--help` text, the four files with snapshots fail under `--inline-snapshot=disable`, for example `"- ocket_key must not be empty."` and `"+ ocket_key cannot be empty."`. `just snapshots` exits `0` and changes only the five lines with that text. With the code and the snapshots restored: `282 passed`.
    - **Assertions still decide (at `cb83b94`):** with `EqualRankError: 21` changed to `61` in `cli.py`, `just snapshots` exits `1`: `2 failed, 280 passed`, both on ordinary assertions.
    - **No stray writes (with the setup of `0284aff`):** with a wrong snapshot, `just py-test` in a terminal exits `1`, does not prompt, and leaves the file as it was.
-   - **No assertion lost:** comparing every `assert` statement of the four files at `da320e2` and `cb83b94` by syntax tree finds none missing. Six `pytest.raises(...)` lines gained `as <name>`.
-   - **Same output everywhere tried:** the four files and `tests/test_snapshot_views.py` pass on Python 3.11, 3.14 and 3.15 on macOS (301 tests), both plainly and with `GITHUB_ACTIONS=true FORCE_COLOR=1 COLUMNS=40 TERMINAL_WIDTH=61`.
+   - **No assertion lost:** comparing every `assert` statement of the four files at `da320e2` and `cb83b94` by syntax tree finds none missing. Six `pytest.raises(...)` lines gained `as <name>`. `bd3e7ac` only adds an assertion.
+   - **Same output everywhere tried:** the four files and `tests/test_snapshot_views.py` pass on Python 3.11, 3.14 and 3.15 on macOS (301 tests), both plainly and with `GITHUB_ACTIONS=true FORCE_COLOR=1 COLUMNS=40 TERMINAL_WIDTH=61`. They also pass at `f3b8558` in a Linux container on 3.11 and 3.15.
    - **Full gate:** `just check` passes at `cb83b94` (969 tests).
 
 ### Wire facts relied on
