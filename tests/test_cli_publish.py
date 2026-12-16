@@ -17,12 +17,14 @@ from pathlib import Path
 import httpx2
 import pytest
 import respx2
+from inline_snapshot import snapshot
 from typer import rich_utils
 from typer.testing import CliRunner
 
 from pachinko_client import InvalidArgumentError
 from pachinko_client.cli import _read_payload_bytes, app
 from pact_harness import managed_pact_harness
+from snapshot_views import HELP_WIDTH, case_name, cli_transcript
 
 BASE_URL = "http://pachinko.invalid"
 MIN_INT64 = -(2**63)
@@ -125,8 +127,9 @@ def _parse_single_utf8_json_line(stream: str | bytes) -> dict[str, object]:
 
 @pytest.fixture(autouse=True)
 def plain_help_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Force plain text help output regardless of terminal or CI color settings."""
+    """Force plain help of one width regardless of terminal size or CI color settings."""
     monkeypatch.setattr(rich_utils, "FORCE_TERMINAL", False)
+    monkeypatch.setattr(rich_utils, "MAX_WIDTH", HELP_WIDTH)
 
 
 def test_cli_publish_help_matches_spec_metavars() -> None:
@@ -141,6 +144,42 @@ def test_cli_publish_help_matches_spec_metavars() -> None:
     assert "{pocket_key}" not in result.stdout
     assert "{record_key}" not in result.stdout
     assert "<int>" not in result.stdout
+    assert cli_transcript(["publish", "--help"], result) == snapshot("""\
+$ pachinko-client publish --help
+out|
+out|  Usage: pachinko-client publish [OPTIONS] {POCKET_KEY} {RECORD_KEY}
+out|
+out|  Publish one record to a pocket.
+out|
+out|  The default write timeout (10 s) covers the whole JSON upload, not an idle stall. For
+out|  large
+out|  payloads on slow links, pass the root `--timeout` option before the command (for
+out|  example
+out|  `pachinko-client --timeout 60 publish ...`); it sets every HTTP phase, and a value
+out|  below 35 s
+out|  also lowers the 35 s read timeout sitting above the service's default 30 s request
+out|  timeout.
+out|
+out| ╭─ Arguments ──────────────────────────────────────────────────────────────────────────╮
+out| │ *    POCKET_KEY      <str>  Pocket key to publish into. [required]                   │
+out| │ *    RECORD_KEY      <str>  Record key within the pocket. [required]                 │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out| ╭─ Options ────────────────────────────────────────────────────────────────────────────╮
+out| │ *  --rank                INT     Signed 64-bit integer rank. [required]              │
+out| │    --payload-file        PATH    File path to read raw payload bytes from, or '-'    │
+out| │                                  for binary stdin. For large payloads on slow links, │
+out| │                                  pass the root --timeout option before the command   │
+out| │                                  (e.g. `pachinko-client --timeout 60 publish ...`):  │
+out| │                                  it sets every HTTP phase, including the             │
+out| │                                  whole-upload write timeout, and a value below 35 s  │
+out| │                                  also lowers the 35 s read timeout sitting above the │
+out| │                                  service's default 30 s request timeout.             │
+out| │                                  [default: -]                                        │
+out| │    --help                <bool>  Show this message and exit.                         │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out|
+exit 0
+""")
 
 
 @pytest.mark.parametrize("wire_outcome", ["created", "new_key", "superseded", "stale"])
@@ -155,11 +194,8 @@ def test_cli_publish_outcomes(
         return_value=httpx2.Response(HTTPStatus.OK, json={"outcome": wire_outcome})
     )
 
-    result = _runner().invoke(
-        app,
-        ["--base-url", BASE_URL, "publish", "orders", "rec-1", "--rank", "7"],
-        input=b"hello",
-    )
+    args = ["--base-url", BASE_URL, "publish", "orders", "rec-1", "--rank", "7"]
+    result = _runner().invoke(app, args, input=b"hello")
 
     assert result.exit_code == EXIT_OK, result.output
     assert _parse_single_utf8_json_line(result.stdout) == {"outcome": wire_outcome}
@@ -169,6 +205,44 @@ def test_cli_publish_outcomes(
         "rank": 7,
         "payload": "aGVsbG8=",
     }
+    expected = snapshot(
+        {
+            "created": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 7
+stdin| b'hello'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":7,"payload":"aGVsbG8="}
+out| {"outcome": "created"}
+exit 0
+""",
+            "new_key": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 7
+stdin| b'hello'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":7,"payload":"aGVsbG8="}
+out| {"outcome": "new_key"}
+exit 0
+""",
+            "superseded": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 7
+stdin| b'hello'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":7,"payload":"aGVsbG8="}
+out| {"outcome": "superseded"}
+exit 0
+""",
+            "stale": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 7
+stdin| b'hello'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":7,"payload":"aGVsbG8="}
+out| {"outcome": "stale"}
+exit 0
+""",
+        }
+    )
+    transcript = cli_transcript(args, result, stdin=b"hello", calls=respx2_router.calls)
+    assert transcript == expected[wire_outcome]
 
 
 @pytest.mark.parametrize(
@@ -190,11 +264,8 @@ def test_cli_publish_all_eleven_refusal_classes(
         )
     )
 
-    result = _runner().invoke(
-        app,
-        ["--base-url", BASE_URL, "publish", "orders", "rec-1", "--rank", "1"],
-        input=b"ok",
-    )
+    args = ["--base-url", BASE_URL, "publish", "orders", "rec-1", "--rank", "1"]
+    result = _runner().invoke(app, args, input=b"ok")
 
     assert result.exit_code == case.exit_code
     assert result.stdout == ""
@@ -203,6 +274,101 @@ def test_cli_publish_all_eleven_refusal_classes(
         "status_code": int(case.status_code),
         "message": case.message,
     }
+    expected = snapshot(
+        {
+            "bad_request": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+stdin| b'ok'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+err| {"error": "bad_request", "status_code": 400, "message": "invalid json body"}
+exit 20
+""",
+            "equal_rank": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+stdin| b'ok'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+err| {"error": "equal_rank", "status_code": 409, "message": "record already exists at rank 10"}
+exit 21
+""",
+            "lease_not_active": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+stdin| b'ok'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+err| {"error": "lease_not_active", "status_code": 409, "message": "lease ended"}
+exit 22
+""",
+            "lease_not_yours": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+stdin| b'ok'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+err| {"error": "lease_not_yours", "status_code": 403, "message": "owned by another consumer"}
+exit 23
+""",
+            "record_not_held": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+stdin| b'ok'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+err| {"error": "record_not_held", "status_code": 404, "message": "record not held"}
+exit 24
+""",
+            "mark_conflict": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+stdin| b'ok'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+err| {"error": "mark_conflict", "status_code": 409, "message": "already acked"}
+exit 25
+""",
+            "too_many_rows": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+stdin| b'ok'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+err| {"error": "too_many_rows", "status_code": 413, "message": "too many rows"}
+exit 26
+""",
+            "payload_too_large": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+stdin| b'ok'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+err| {"error": "payload_too_large", "status_code": 413, "message": "row 1 payload exceeds
+...|  limit"}
+exit 27
+""",
+            "body_too_large": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+stdin| b'ok'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+err| {"error": "body_too_large", "status_code": 413, "message": "body > 16 MiB"}
+exit 28
+""",
+            "not_ready": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+stdin| b'ok'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+err| {"error": "not_ready", "status_code": 503, "message": "stopping"}
+exit 29
+""",
+            "request_timeout": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+stdin| b'ok'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"b2s="}
+err| {"error": "request_timeout", "status_code": 408, "message": "owner queue timed out"}
+exit 30
+""",
+        }
+    )
+    transcript = cli_transcript(args, result, stdin=b"ok", calls=respx2_router.calls)
+    assert transcript == expected[case.code]
 
 
 def test_cli_publish_transport_and_protocol_errors(
@@ -220,37 +386,69 @@ def test_cli_publish_transport_and_protocol_errors(
         ]
     )
 
-    conn = _runner().invoke(
-        app, ["--base-url", BASE_URL, "publish", "orders", "rec-1", "--rank", "1"], input=b"x"
-    )
+    args = ["--base-url", BASE_URL, "publish", "orders", "rec-1", "--rank", "1"]
+
+    conn = _runner().invoke(app, args, input=b"x")
     assert conn.exit_code == EXIT_TRANSPORT_ERROR
     assert conn.stdout == ""
     assert _parse_single_utf8_json_line(conn.stderr)["error"] == "transport_error"
 
-    timeout = _runner().invoke(
-        app, ["--base-url", BASE_URL, "publish", "orders", "rec-1", "--rank", "1"], input=b"x"
-    )
+    timeout = _runner().invoke(app, args, input=b"x")
     assert timeout.exit_code == EXIT_TRANSPORT_TIMEOUT
     assert timeout.stdout == ""
     assert _parse_single_utf8_json_line(timeout.stderr)["error"] == "transport_timeout"
 
-    bad_outcome = _runner().invoke(
-        app, ["--base-url", BASE_URL, "publish", "orders", "rec-1", "--rank", "1"], input=b"x"
-    )
+    bad_outcome = _runner().invoke(app, args, input=b"x")
     assert bad_outcome.exit_code == EXIT_PROTOCOL_ERROR
     assert bad_outcome.stdout == ""
     bad_outcome_err = _parse_single_utf8_json_line(bad_outcome.stderr)
     assert bad_outcome_err["error"] == "protocol_error"
     assert bad_outcome_err["status_code"] == HTTPStatus.OK
 
-    uri_too_long = _runner().invoke(
-        app, ["--base-url", BASE_URL, "publish", "orders", "rec-1", "--rank", "1"], input=b"x"
-    )
+    uri_too_long = _runner().invoke(app, args, input=b"x")
     assert uri_too_long.exit_code == EXIT_PROTOCOL_ERROR
     assert uri_too_long.stdout == ""
     uri_err = _parse_single_utf8_json_line(uri_too_long.stderr)
     assert uri_err["error"] == "protocol_error"
     assert uri_err["status_code"] == HTTPStatus.REQUEST_URI_TOO_LONG
+
+    runs = (conn, timeout, bad_outcome, uri_too_long)
+    assert "\n".join(
+        cli_transcript(args, run, stdin=b"x", calls=[call])
+        for run, call in zip(runs, respx2_router.calls, strict=True)
+    ) == snapshot("""\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+stdin| b'x'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"eA=="}
+err| {"error": "transport_error", "message": "HTTP transport error during PUT
+...|  /pockets/orders/records/rec-1: connection refused"}
+exit 10
+
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+stdin| b'x'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"eA=="}
+err| {"error": "transport_timeout", "message": "HTTP transport timeout during PUT
+...|  /pockets/orders/records/rec-1: timed out"}
+exit 11
+
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+stdin| b'x'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"eA=="}
+err| {"error": "protocol_error", "status_code": 200, "message": "Unknown value 'bogus' for enum
+...|  field 'outcome' in HTTP 200 response."}
+exit 12
+
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+stdin| b'x'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"eA=="}
+err| {"error": "protocol_error", "status_code": 414, "message": "Expected JSON object in HTTP
+...|  414 response body."}
+exit 12
+""")
 
 
 @pytest.mark.parametrize("source", ["default-stdin", "explicit-dash", "file"])
@@ -287,6 +485,43 @@ def test_cli_publish_binary_payload_sources(
         "rank": 3,
         "payload": BINARY_PAYLOAD_B64,
     }
+    expected = snapshot(
+        {
+            "default-stdin": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders bin-1 --rank 3
+stdin| b'\\xff\\x00\\xfe\\r\\nabc'
+sent| PUT http://pachinko.invalid/pockets/orders/records/bin-1 (application/json)
+sent| {"rank":3,"payload":"/wD+DQphYmM="}
+out| {"outcome": "created"}
+exit 0
+""",
+            "explicit-dash": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders bin-1 --rank 3
+...|  --payload-file -
+stdin| b'\\xff\\x00\\xfe\\r\\nabc'
+sent| PUT http://pachinko.invalid/pockets/orders/records/bin-1 (application/json)
+sent| {"rank":3,"payload":"/wD+DQphYmM="}
+out| {"outcome": "created"}
+exit 0
+""",
+            "file": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders bin-1 --rank 3
+...|  --payload-file <tmp_path>/payload.bin
+sent| PUT http://pachinko.invalid/pockets/orders/records/bin-1 (application/json)
+sent| {"rank":3,"payload":"/wD+DQphYmM="}
+out| {"outcome": "created"}
+exit 0
+""",
+        }
+    )
+    transcript = cli_transcript(
+        args,
+        result,
+        stdin=stdin_bytes,
+        calls=respx2_router.calls,
+        replace={str(tmp_path): "<tmp_path>"},
+    )
+    assert transcript == expected[source]
 
 
 @pytest.mark.parametrize("source", ["default-stdin", "explicit-dash", "empty-file"])
@@ -323,6 +558,43 @@ def test_cli_publish_empty_payload_sources(
         "rank": 0,
         "payload": "",
     }
+    expected = snapshot(
+        {
+            "default-stdin": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders empty-1 --rank 0
+stdin| b''
+sent| PUT http://pachinko.invalid/pockets/orders/records/empty-1 (application/json)
+sent| {"rank":0,"payload":""}
+out| {"outcome": "created"}
+exit 0
+""",
+            "explicit-dash": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders empty-1 --rank 0
+...|  --payload-file -
+stdin| b''
+sent| PUT http://pachinko.invalid/pockets/orders/records/empty-1 (application/json)
+sent| {"rank":0,"payload":""}
+out| {"outcome": "created"}
+exit 0
+""",
+            "empty-file": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders empty-1 --rank 0
+...|  --payload-file <tmp_path>/empty.bin
+sent| PUT http://pachinko.invalid/pockets/orders/records/empty-1 (application/json)
+sent| {"rank":0,"payload":""}
+out| {"outcome": "created"}
+exit 0
+""",
+        }
+    )
+    transcript = cli_transcript(
+        args,
+        result,
+        stdin=stdin_bytes,
+        calls=respx2_router.calls,
+        replace={str(tmp_path): "<tmp_path>"},
+    )
+    assert transcript == expected[source]
 
 
 def test_cli_publish_subprocess_binary_stdin_round_trips_byte_for_byte_against_pact(
@@ -390,22 +662,15 @@ def test_read_payload_bytes_refuses_non_blocking_stdin_unread(
 @pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX non-blocking pipes")
 def test_cli_publish_subprocess_non_blocking_stdin_exits_2_without_request() -> None:
     """The console script refuses non-blocking stdin with `invalid_argument` JSON and exit 2."""
+    base_url = f"http://127.0.0.1:{_closed_loopback_port()}"
+    args = ["--base-url", base_url, "publish", "orders", "rec-1", "--rank", "1"]
     read_fd, write_fd = os.pipe()
     try:
         os.set_blocking(read_fd, False)
         os.write(write_fd, b"part1")
         os.close(write_fd)
         proc = subprocess.run(
-            [
-                _console_script(),
-                "--base-url",
-                f"http://127.0.0.1:{_closed_loopback_port()}",
-                "publish",
-                "orders",
-                "rec-1",
-                "--rank",
-                "1",
-            ],
+            [_console_script(), *args],
             stdin=read_fd,
             env=_subprocess_env(),
             capture_output=True,
@@ -420,6 +685,13 @@ def test_cli_publish_subprocess_non_blocking_stdin_exits_2_without_request() -> 
         "error": "invalid_argument",
         "message": "Cannot read payload from '-': stdin is non-blocking; pass a file instead.",
     }
+    transcript = cli_transcript(args, proc, replace={base_url: "http://127.0.0.1:<port>"})
+    assert transcript == snapshot("""\
+$ pachinko-client --base-url http://127.0.0.1:<port> publish orders rec-1 --rank 1
+err| {"error": "invalid_argument", "message": "Cannot read payload from '-': stdin is
+...|  non-blocking; pass a file instead."}
+exit 2
+""")
 
 
 @pytest.mark.parametrize(
@@ -446,20 +718,9 @@ def test_cli_publish_unreadable_payload_file_names_path_as_given_and_sends_nothi
     else:
         raw_path = str(tmp_path)
 
-    result = _runner().invoke(
-        app,
-        [
-            "--base-url",
-            BASE_URL,
-            "publish",
-            "orders",
-            "rec-1",
-            "--rank",
-            "1",
-            "--payload-file",
-            raw_path,
-        ],
-    )
+    args = ["--base-url", BASE_URL, "publish", "orders", "rec-1", "--rank", "1"]
+    args.extend(["--payload-file", raw_path])
+    result = _runner().invoke(app, args)
 
     assert result.exit_code == EXIT_INVALID_ARGUMENT
     assert result.stdout == ""
@@ -469,33 +730,72 @@ def test_cli_publish_unreadable_payload_file_names_path_as_given_and_sends_nothi
     assert isinstance(message, str)
     assert repr(raw_path) in message
     assert len(respx2_router.calls) == 0
+    expected = snapshot(
+        {
+            "missing": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+...|  --payload-file <tmp_path>/does-not-exist.bin
+sent| nothing
+err| {"error": "invalid_argument", "message": "Cannot read payload from
+...|  '<tmp_path>/does-not-exist.bin': No such file or directory"}
+exit 2
+""",
+            "unnormalized-missing": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+...|  --payload-file ./missing//file.bin
+sent| nothing
+err| {"error": "invalid_argument", "message": "Cannot read payload from './missing//file.bin':
+...|  No such file or directory"}
+exit 2
+""",
+            "empty": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+...|  --payload-file ''
+sent| nothing
+err| {"error": "invalid_argument", "message": "Cannot read payload from '': Is a directory"}
+exit 2
+""",
+            "nul-byte": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+...|  --payload-file 'bad\\x00path'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Cannot read payload from 'bad\\\\x00path':
+...|  embedded null byte"}
+exit 2
+""",
+            "directory": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1
+...|  --payload-file <tmp_path>
+sent| nothing
+err| {"error": "invalid_argument", "message": "Cannot read payload from '<tmp_path>': Is a
+...|  directory"}
+exit 2
+""",
+        }
+    )
+    transcript = cli_transcript(
+        args,
+        result,
+        calls=respx2_router.calls,
+        replace={str(tmp_path): "<tmp_path>"},
+    )
+    assert transcript == expected[path_kind]
 
 
 @pytest.mark.parametrize("fd0_mode", ["closed", "write-only"])
 @pytest.mark.parametrize("payload_args", [[], ["--payload-file", "-"]], ids=["default", "dash"])
 def test_cli_publish_subprocess_closed_or_write_only_stdin_exits_2_without_request(
+    request: pytest.FixtureRequest,
     fd0_mode: str,
     payload_args: list[str],
 ) -> None:
     """Closed (`<&-`) and write-only (`0>/dev/null`) stdin exit 2 with `invalid_argument` JSON."""
     script = _console_script()
-    closed_port = _closed_loopback_port()
+    base_url = f"http://127.0.0.1:{_closed_loopback_port()}"
+    args = ["--base-url", base_url, "publish", "orders", "rec-1", "--rank", "1", *payload_args]
     redir = "<&-" if fd0_mode == "closed" else "0>/dev/null"
     proc = subprocess.run(
-        [
-            "/bin/sh",
-            "-c",
-            f'exec "$0" "$@" {redir}',
-            script,
-            "--base-url",
-            f"http://127.0.0.1:{closed_port}",
-            "publish",
-            "orders",
-            "rec-1",
-            "--rank",
-            "1",
-            *payload_args,
-        ],
+        ["/bin/sh", "-c", f'exec "$0" "$@" {redir}', script, *args],
         env=_subprocess_env(),
         capture_output=True,
         check=False,
@@ -512,6 +812,41 @@ def test_cli_publish_subprocess_closed_or_write_only_stdin_exits_2_without_reque
     assert "'-'" in message
     if fd0_mode == "write-only":
         assert "Bad file descriptor" in message
+    expected = snapshot(
+        {
+            "default-closed": """\
+$ pachinko-client --base-url http://127.0.0.1:<port> publish orders rec-1 --rank 1 <&-
+err| {"error": "invalid_argument", "message": "Cannot read payload from '-': stdin is closed."}
+exit 2
+""",
+            "default-write-only": """\
+$ pachinko-client --base-url http://127.0.0.1:<port> publish orders rec-1 --rank 1 0>/dev/null
+err| {"error": "invalid_argument", "message": "Cannot read payload from '-': Bad file
+...|  descriptor"}
+exit 2
+""",
+            "dash-closed": """\
+$ pachinko-client --base-url http://127.0.0.1:<port> publish orders rec-1 --rank 1
+...|  --payload-file - <&-
+err| {"error": "invalid_argument", "message": "Cannot read payload from '-': stdin is closed."}
+exit 2
+""",
+            "dash-write-only": """\
+$ pachinko-client --base-url http://127.0.0.1:<port> publish orders rec-1 --rank 1
+...|  --payload-file - 0>/dev/null
+err| {"error": "invalid_argument", "message": "Cannot read payload from '-': Bad file
+...|  descriptor"}
+exit 2
+""",
+        }
+    )
+    transcript = cli_transcript(
+        args,
+        proc,
+        redirect=redir,
+        replace={base_url: "http://127.0.0.1:<port>"},
+    )
+    assert transcript == expected[case_name(request)]
 
 
 def test_read_payload_bytes_closed_stdin_buffer_raises_invalid_argument(
@@ -533,6 +868,7 @@ def test_read_payload_bytes_closed_stdin_buffer_raises_invalid_argument(
 @pytest.mark.parametrize("base_url_mode", ["omitted", "empty-flag", "empty-env"])
 @pytest.mark.parametrize("payload_args", [[], ["--payload-file", "-"]], ids=["default", "dash"])
 def test_cli_publish_subprocess_requires_base_url_before_reading_closed_stdin(
+    request: pytest.FixtureRequest,
     base_url_mode: str,
     payload_args: list[str],
 ) -> None:
@@ -545,20 +881,9 @@ def test_cli_publish_subprocess_requires_base_url_before_reading_closed_stdin(
     elif base_url_mode == "empty-env":
         extra_env = {"PACHINKO_BASE_URL": ""}
 
+    args = [*root_args, "publish", "orders", "rec-1", "--rank", "1", *payload_args]
     proc = subprocess.run(
-        [
-            "/bin/sh",
-            "-c",
-            'exec "$0" "$@" <&-',
-            script,
-            *root_args,
-            "publish",
-            "orders",
-            "rec-1",
-            "--rank",
-            "1",
-            *payload_args,
-        ],
+        ["/bin/sh", "-c", 'exec "$0" "$@" <&-', script, *args],
         env=_subprocess_env(extra=extra_env),
         capture_output=True,
         check=False,
@@ -570,6 +895,48 @@ def test_cli_publish_subprocess_requires_base_url_before_reading_closed_stdin(
         "error": "invalid_argument",
         "message": MISSING_BASE_URL_MSG,
     }
+    expected = snapshot(
+        {
+            "default-omitted": """\
+$ pachinko-client publish orders rec-1 --rank 1 <&-
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+""",
+            "default-empty-flag": """\
+$ pachinko-client --base-url '' publish orders rec-1 --rank 1 <&-
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+""",
+            "default-empty-env": """\
+$ PACHINKO_BASE_URL='' pachinko-client publish orders rec-1 --rank 1 <&-
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+""",
+            "dash-omitted": """\
+$ pachinko-client publish orders rec-1 --rank 1 --payload-file - <&-
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+""",
+            "dash-empty-flag": """\
+$ pachinko-client --base-url '' publish orders rec-1 --rank 1 --payload-file - <&-
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+""",
+            "dash-empty-env": """\
+$ PACHINKO_BASE_URL='' pachinko-client publish orders rec-1 --rank 1 --payload-file - <&-
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+""",
+        }
+    )
+    transcript = cli_transcript(args, proc, env=extra_env, redirect="<&-")
+    assert transcript == expected[case_name(request)]
 
 
 @pytest.mark.parametrize(
@@ -592,6 +959,7 @@ def test_cli_publish_subprocess_requires_base_url_before_reading_closed_stdin(
     ids=["missing-rank", "unknown-payload-flag", "extra-positional-arg"],
 )
 def test_cli_publish_typer_syntax_errors_exit_2_with_zero_requests(
+    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     bad_args: list[str],
@@ -605,6 +973,43 @@ def test_cli_publish_typer_syntax_errors_exit_2_with_zero_requests(
     assert result.stdout == ""
     assert "Usage: pachinko-client publish" in result.stderr
     assert len(respx2_router.calls) == 0
+    expected = snapshot(
+        {
+            "missing-rank": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1
+sent| nothing
+err| Usage: pachinko-client publish [OPTIONS] {POCKET_KEY} {RECORD_KEY}
+err| Try 'pachinko-client publish --help' for help.
+err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
+err| │ Missing option '--rank'.                                                             │
+err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+exit 2
+""",
+            "unknown-payload-flag": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank 1 --payload
+...|  inline
+sent| nothing
+err| Usage: pachinko-client publish [OPTIONS] {POCKET_KEY} {RECORD_KEY}
+err| Try 'pachinko-client publish --help' for help.
+err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
+err| │ No such option: --payload (Possible options: --payload-file)                         │
+err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+exit 2
+""",
+            "extra-positional-arg": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 extra-arg --rank 1
+sent| nothing
+err| Usage: pachinko-client publish [OPTIONS] {POCKET_KEY} {RECORD_KEY}
+err| Try 'pachinko-client publish --help' for help.
+err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
+err| │ Got unexpected extra argument(s) (extra-arg)                                         │
+err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+exit 2
+""",
+        }
+    )
+    transcript = cli_transcript(bad_args, result, calls=respx2_router.calls)
+    assert transcript == expected[case_name(request)]
 
 
 @pytest.mark.parametrize(
@@ -613,6 +1018,7 @@ def test_cli_publish_typer_syntax_errors_exit_2_with_zero_requests(
     ids=["negative", "min-i64", "max-i64"],
 )
 def test_cli_publish_signed_64_bit_ranks_succeed(
+    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     rank: int,
@@ -623,16 +1029,45 @@ def test_cli_publish_signed_64_bit_ranks_succeed(
         return_value=httpx2.Response(HTTPStatus.OK, json={"outcome": "created"})
     )
 
-    result = _runner().invoke(
-        app,
-        ["--base-url", BASE_URL, "publish", "orders", "rec-1", "--rank", str(rank)],
-        input=b"ok",
-    )
+    args = ["--base-url", BASE_URL, "publish", "orders", "rec-1", "--rank", str(rank)]
+    result = _runner().invoke(app, args, input=b"ok")
 
     assert result.exit_code == EXIT_OK, result.output
     assert _parse_single_utf8_json_line(result.stdout) == {"outcome": "created"}
     assert result.stderr == ""
     assert json.loads(route.calls.last.request.content.decode("utf-8"))["rank"] == rank
+    expected = snapshot(
+        {
+            "negative": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank -42
+stdin| b'ok'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":-42,"payload":"b2s="}
+out| {"outcome": "created"}
+exit 0
+""",
+            "min-i64": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank
+...|  -9223372036854775808
+stdin| b'ok'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":-9223372036854775808,"payload":"b2s="}
+out| {"outcome": "created"}
+exit 0
+""",
+            "max-i64": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank
+...|  9223372036854775807
+stdin| b'ok'
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":9223372036854775807,"payload":"b2s="}
+out| {"outcome": "created"}
+exit 0
+""",
+        }
+    )
+    transcript = cli_transcript(args, result, stdin=b"ok", calls=respx2_router.calls)
+    assert transcript == expected[case_name(request)]
 
 
 @pytest.mark.parametrize(
@@ -641,6 +1076,7 @@ def test_cli_publish_signed_64_bit_ranks_succeed(
     ids=["below-min-i64", "above-max-i64"],
 )
 def test_cli_publish_out_of_range_ranks_exit_2_with_zero_requests(
+    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     rank: int,
@@ -648,20 +1084,42 @@ def test_cli_publish_out_of_range_ranks_exit_2_with_zero_requests(
     """Out-of-range signed 64-bit ranks fail fast with `invalid_argument` JSON and exit 2."""
     monkeypatch.delenv("PACHINKO_BASE_URL", raising=False)
 
-    result = _runner().invoke(
-        app,
-        ["--base-url", BASE_URL, "publish", "orders", "rec-1", "--rank", str(rank)],
-        input=b"ok",
-    )
+    args = ["--base-url", BASE_URL, "publish", "orders", "rec-1", "--rank", str(rank)]
+    result = _runner().invoke(app, args, input=b"ok")
 
     assert result.exit_code == EXIT_INVALID_ARGUMENT
     assert result.stdout == ""
     assert _parse_single_utf8_json_line(result.stderr)["error"] == "invalid_argument"
     assert len(respx2_router.calls) == 0
+    expected = snapshot(
+        {
+            "below-min-i64": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank
+...|  -9223372036854775809
+stdin| b'ok'
+sent| nothing
+err| {"error": "invalid_argument", "message": "rank is outside signed 64-bit range
+...|  [-9223372036854775808, 9223372036854775807]."}
+exit 2
+""",
+            "above-max-i64": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders rec-1 --rank
+...|  9223372036854775808
+stdin| b'ok'
+sent| nothing
+err| {"error": "invalid_argument", "message": "rank is outside signed 64-bit range
+...|  [-9223372036854775808, 9223372036854775807]."}
+exit 2
+""",
+        }
+    )
+    transcript = cli_transcript(args, result, stdin=b"ok", calls=respx2_router.calls)
+    assert transcript == expected[case_name(request)]
 
 
 @pytest.mark.parametrize("position", ["pocket_key", "record_key"])
 def test_cli_publish_empty_keys_exit_2_with_zero_requests(
+    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     position: str,
@@ -671,11 +1129,8 @@ def test_cli_publish_empty_keys_exit_2_with_zero_requests(
     pocket_key = "" if position == "pocket_key" else "orders"
     record_key = "" if position == "record_key" else "rec-1"
 
-    result = _runner().invoke(
-        app,
-        ["--base-url", BASE_URL, "publish", pocket_key, record_key, "--rank", "1"],
-        input=b"ok",
-    )
+    args = ["--base-url", BASE_URL, "publish", pocket_key, record_key, "--rank", "1"]
+    result = _runner().invoke(app, args, input=b"ok")
 
     assert result.exit_code == EXIT_INVALID_ARGUMENT
     assert result.stdout == ""
@@ -683,6 +1138,26 @@ def test_cli_publish_empty_keys_exit_2_with_zero_requests(
     assert err["error"] == "invalid_argument"
     assert position in str(err["message"])
     assert len(respx2_router.calls) == 0
+    expected = snapshot(
+        {
+            "pocket_key": """\
+$ pachinko-client --base-url http://pachinko.invalid publish '' rec-1 --rank 1
+stdin| b'ok'
+sent| nothing
+err| {"error": "invalid_argument", "message": "pocket_key must not be empty."}
+exit 2
+""",
+            "record_key": """\
+$ pachinko-client --base-url http://pachinko.invalid publish orders '' --rank 1
+stdin| b'ok'
+sent| nothing
+err| {"error": "invalid_argument", "message": "record_key must not be empty."}
+exit 2
+""",
+        }
+    )
+    transcript = cli_transcript(args, result, stdin=b"ok", calls=respx2_router.calls)
+    assert transcript == expected[case_name(request)]
 
 
 @pytest.mark.parametrize("position", ["pocket_key", "record_key"])
@@ -691,22 +1166,15 @@ def test_cli_publish_subprocess_non_utf8_argv_keys_exit_2_without_request(
 ) -> None:
     """Non-UTF-8 raw argv bytes in either key exit 2 with `invalid_argument` JSON."""
     script = _console_script()
-    closed_port = _closed_loopback_port()
+    base_url = f"http://127.0.0.1:{_closed_loopback_port()}"
     bad_bytes = b"bad\xffkey"
     pocket_arg = bad_bytes if position == "pocket_key" else b"orders"
     record_arg = bad_bytes if position == "record_key" else b"rec-1"
 
+    args = [b"--base-url", base_url.encode("ascii"), b"publish", pocket_arg, record_arg]
+    args.extend([b"--rank", b"1"])
     proc = subprocess.run(
-        [
-            os.fsencode(script),
-            b"--base-url",
-            f"http://127.0.0.1:{closed_port}".encode("ascii"),
-            b"publish",
-            pocket_arg,
-            record_arg,
-            b"--rank",
-            b"1",
-        ],
+        [os.fsencode(script), *args],
         input=b"ok",
         env=_subprocess_env(),
         capture_output=True,
@@ -720,3 +1188,28 @@ def test_cli_publish_subprocess_non_utf8_argv_keys_exit_2_without_request(
     err = _parse_single_utf8_json_line(proc.stderr)
     assert err["error"] == "invalid_argument"
     assert position in str(err["message"])
+    expected = snapshot(
+        {
+            "pocket_key": """\
+$ pachinko-client --base-url http://127.0.0.1:<port> publish 'bad\\udcffkey' rec-1 --rank 1
+stdin| b'ok'
+err| {"error": "invalid_argument", "message": "pocket_key must be valid UTF-8 without lone
+...|  surrogates."}
+exit 2
+""",
+            "record_key": """\
+$ pachinko-client --base-url http://127.0.0.1:<port> publish orders 'bad\\udcffkey' --rank 1
+stdin| b'ok'
+err| {"error": "invalid_argument", "message": "record_key must be valid UTF-8 without lone
+...|  surrogates."}
+exit 2
+""",
+        }
+    )
+    transcript = cli_transcript(
+        [arg.decode("utf-8", errors="surrogateescape") for arg in args],
+        proc,
+        stdin=b"ok",
+        replace={base_url: "http://127.0.0.1:<port>"},
+    )
+    assert transcript == expected[position]

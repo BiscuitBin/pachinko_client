@@ -11,6 +11,7 @@ from typing import cast
 import httpx2
 import pytest
 import respx2
+from inline_snapshot import snapshot
 
 from pachinko_client import (
     BadRequestError,
@@ -34,6 +35,7 @@ from pachinko_client import (
     TransportError,
     TransportTimeoutError,
 )
+from snapshot_views import case_name, error_view, request_view
 
 BASE_URL = "http://pachinko.invalid"
 PREFIX_BASE_URL = "http://pachinko.invalid/api/v1"
@@ -263,6 +265,10 @@ async def test_publish_outcomes_and_exact_two_key_body(
     assert decoded == {"rank": 42, "payload": "aGVsbG8="}
     assert isinstance(decoded, dict)
     assert set(decoded.keys()) == {"rank", "payload"}
+    assert request_view(respx2_router.calls) == snapshot("""\
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":42,"payload":"aGVsbG8="}
+""")
 
 
 @pytest.mark.parametrize(
@@ -294,6 +300,7 @@ async def test_publish_outcomes_and_exact_two_key_body(
 )
 @pytest.mark.parametrize("position", ["pocket_key", "record_key"])
 async def test_publish_percent_encodes_keys_and_does_not_enforce_t60_rules(
+    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     raw_key: str,
     encoded_segment: str,
@@ -317,6 +324,91 @@ async def test_publish_percent_encodes_keys_and_does_not_enforce_t60_rules(
     assert outcome is PublishOutcome.CREATED
     assert route.call_count == 1
     assert route.calls.last.request.url.raw_path == expected_path.encode("ascii")
+    expected = snapshot(
+        {
+            "pocket_key-plain": """\
+sent| PUT http://pachinko.invalid/pockets/plain-key/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "pocket_key-slash": """\
+sent| PUT http://pachinko.invalid/pockets/a%2Fb/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "pocket_key-percent": """\
+sent| PUT http://pachinko.invalid/pockets/%25/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "pocket_key-space": """\
+sent| PUT http://pachinko.invalid/pockets/a%20b/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "pocket_key-non-ascii": """\
+sent| PUT http://pachinko.invalid/pockets/%C3%A9/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "pocket_key-dot": """\
+sent| PUT http://pachinko.invalid/pockets/%2E/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "pocket_key-dotdot": """\
+sent| PUT http://pachinko.invalid/pockets/%2E%2E/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "pocket_key-t60-nul": """\
+sent| PUT http://pachinko.invalid/pockets/a%00b/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "pocket_key-t60-cr": """\
+sent| PUT http://pachinko.invalid/pockets/a%0Db/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "pocket_key-t60-lf": """\
+sent| PUT http://pachinko.invalid/pockets/a%0Ab/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "record_key-plain": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/plain-key (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "record_key-slash": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/a%2Fb (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "record_key-percent": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/%25 (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "record_key-space": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/a%20b (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "record_key-non-ascii": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/%C3%A9 (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "record_key-dot": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/%2E (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "record_key-dotdot": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/%2E%2E (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "record_key-t60-nul": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/a%00b (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "record_key-t60-cr": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/a%0Db (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+            "record_key-t60-lf": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/a%0Ab (application/json)
+sent| {"rank":1,"payload":"eA=="}
+""",
+        }
+    )
+    assert request_view(respx2_router.calls) == expected[case_name(request)]
 
 
 @pytest.mark.parametrize("position", ["pocket_key", "record_key"])
@@ -369,6 +461,10 @@ async def test_publish_preserves_base_url_path_prefix_for_owned_and_supplied_cli
     assert outcome is PublishOutcome.NEW_KEY
     assert route.call_count == 1
     assert route.calls.last.request.url.raw_path == expected_path.encode("ascii")
+    assert request_view(respx2_router.calls) == snapshot("""\
+sent| PUT http://pachinko.invalid/api/v1/pockets/a%2Fb/records/%2E%2E (application/json)
+sent| {"rank":0,"payload":"aGk="}
+""")
 
 
 @pytest.mark.parametrize("position", ["pocket_key", "record_key"])
@@ -378,6 +474,7 @@ async def test_publish_preserves_base_url_path_prefix_for_owned_and_supplied_cli
     ids=["empty", "lone-surrogate", "int", "bytes", "none"],
 )
 async def test_publish_rejects_invalid_keys_before_sending(
+    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     position: str,
     bad_key: object,
@@ -387,10 +484,55 @@ async def test_publish_rejects_invalid_keys_before_sending(
     record_key = cast("str", bad_key) if position == "record_key" else "rec-1"
 
     async with PachinkoClient(BASE_URL) as client:
-        with pytest.raises(InvalidArgumentError, match=position):
+        with pytest.raises(InvalidArgumentError, match=position) as exc_info:
             await client.publish(pocket_key, record_key, 1, b"ok")
 
     assert len(respx2_router.calls) == 0
+    expected = snapshot(
+        {
+            "empty-pocket_key": """\
+raised| InvalidArgumentError: pocket_key must not be empty.
+cause| None
+""",
+            "empty-record_key": """\
+raised| InvalidArgumentError: record_key must not be empty.
+cause| None
+""",
+            "lone-surrogate-pocket_key": """\
+raised| InvalidArgumentError: pocket_key must be valid UTF-8 without lone surrogates.
+cause| UnicodeEncodeError
+""",
+            "lone-surrogate-record_key": """\
+raised| InvalidArgumentError: record_key must be valid UTF-8 without lone surrogates.
+cause| UnicodeEncodeError
+""",
+            "int-pocket_key": """\
+raised| InvalidArgumentError: pocket_key must be a str.
+cause| None
+""",
+            "int-record_key": """\
+raised| InvalidArgumentError: record_key must be a str.
+cause| None
+""",
+            "bytes-pocket_key": """\
+raised| InvalidArgumentError: pocket_key must be a str.
+cause| None
+""",
+            "bytes-record_key": """\
+raised| InvalidArgumentError: record_key must be a str.
+cause| None
+""",
+            "none-pocket_key": """\
+raised| InvalidArgumentError: pocket_key must be a str.
+cause| None
+""",
+            "none-record_key": """\
+raised| InvalidArgumentError: record_key must be a str.
+cause| None
+""",
+        }
+    )
+    assert error_view(exc_info.value) == expected[case_name(request)]
 
 
 async def test_publish_owned_client_url_over_httpx2_limit_raises_invalid_argument(
@@ -445,6 +587,7 @@ async def test_publish_supplied_client_absolute_url_length_boundary(
     ids=["414-empty", "404-empty"],
 )
 async def test_publish_router_empty_414_and_404_raise_protocol_error(
+    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     status_code: HTTPStatus,
 ) -> None:
@@ -459,10 +602,28 @@ async def test_publish_router_empty_414_and_404_raise_protocol_error(
 
     assert exc_info.value.status_code == status_code
     assert exc_info.value.body_excerpt is None
+    expected = snapshot(
+        {
+            "414-empty": """\
+raised| ProtocolError: Expected JSON object in HTTP 414 response body.
+status_code| 414
+body_excerpt| None
+cause| JSONDecodeError
+""",
+            "404-empty": """\
+raised| ProtocolError: Expected JSON object in HTTP 404 response body.
+status_code| 404
+body_excerpt| None
+cause| JSONDecodeError
+""",
+        }
+    )
+    assert error_view(exc_info.value) == expected[case_name(request)]
 
 
 @pytest.mark.parametrize("rank", [MIN_INT64, 0, MAX_INT64], ids=["min-i64", "zero", "max-i64"])
 async def test_publish_rank_int64_boundaries_round_trip(
+    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     rank: int,
 ) -> None:
@@ -476,6 +637,23 @@ async def test_publish_rank_int64_boundaries_round_trip(
 
     assert outcome is PublishOutcome.CREATED
     assert json.loads(route.calls.last.request.content.decode("utf-8"))["rank"] == rank
+    expected = snapshot(
+        {
+            "min-i64": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":-9223372036854775808,"payload":"b2s="}
+""",
+            "zero": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":0,"payload":"b2s="}
+""",
+            "max-i64": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":9223372036854775807,"payload":"b2s="}
+""",
+        }
+    )
+    assert request_view(respx2_router.calls) == expected[case_name(request)]
 
 
 @pytest.mark.parametrize(
@@ -484,15 +662,51 @@ async def test_publish_rank_int64_boundaries_round_trip(
     ids=["below-min", "above-max", "bool-true", "bool-false", "float", "str", "none"],
 )
 async def test_publish_rejects_invalid_and_out_of_range_ranks_before_sending(
+    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     bad_rank: object,
 ) -> None:
     """Out-of-range, boolean, and non-int ranks raise `InvalidArgumentError` with zero calls."""
     async with PachinkoClient(BASE_URL) as client:
-        with pytest.raises(InvalidArgumentError):
+        with pytest.raises(InvalidArgumentError) as exc_info:
             await client.publish("orders", "rec-1", cast("int", bad_rank), b"ok")
 
     assert len(respx2_router.calls) == 0
+    expected = snapshot(
+        {
+            "below-min": """\
+raised| InvalidArgumentError: rank is outside signed 64-bit range [-9223372036854775808,
+...|  9223372036854775807].
+cause| None
+""",
+            "above-max": """\
+raised| InvalidArgumentError: rank is outside signed 64-bit range [-9223372036854775808,
+...|  9223372036854775807].
+cause| None
+""",
+            "bool-true": """\
+raised| InvalidArgumentError: rank must be an int, not bool or another type.
+cause| None
+""",
+            "bool-false": """\
+raised| InvalidArgumentError: rank must be an int, not bool or another type.
+cause| None
+""",
+            "float": """\
+raised| InvalidArgumentError: rank must be an int, not bool or another type.
+cause| None
+""",
+            "str": """\
+raised| InvalidArgumentError: rank must be an int, not bool or another type.
+cause| None
+""",
+            "none": """\
+raised| InvalidArgumentError: rank must be an int, not bool or another type.
+cause| None
+""",
+        }
+    )
+    assert error_view(exc_info.value) == expected[case_name(request)]
 
 
 @pytest.mark.parametrize(
@@ -505,6 +719,7 @@ async def test_publish_rejects_invalid_and_out_of_range_ranks_before_sending(
     ids=["empty", "padded-ascii", "non-utf8-binary"],
 )
 async def test_publish_payload_bytes_round_trip_as_padded_base64(
+    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     payload: bytes,
     expected_b64: str,
@@ -520,6 +735,23 @@ async def test_publish_payload_bytes_round_trip_as_padded_base64(
     assert outcome is PublishOutcome.CREATED
     decoded = json.loads(route.calls.last.request.content.decode("utf-8"))
     assert decoded == {"rank": 1, "payload": expected_b64}
+    expected = snapshot(
+        {
+            "empty": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":""}
+""",
+            "padded-ascii": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"aGVsbG8="}
+""",
+            "non-utf8-binary": """\
+sent| PUT http://pachinko.invalid/pockets/orders/records/rec-1 (application/json)
+sent| {"rank":1,"payload":"AP/+gA0K"}
+""",
+        }
+    )
+    assert request_view(respx2_router.calls) == expected[case_name(request)]
 
 
 @pytest.mark.parametrize(
@@ -528,15 +760,41 @@ async def test_publish_payload_bytes_round_trip_as_padded_base64(
     ids=["str", "bytearray", "memoryview", "int", "none"],
 )
 async def test_publish_rejects_non_bytes_payload_before_sending(
+    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     bad_payload: object,
 ) -> None:
     """Non-bytes payloads raise `InvalidArgumentError` before sending with zero calls."""
     async with PachinkoClient(BASE_URL) as client:
-        with pytest.raises(InvalidArgumentError):
+        with pytest.raises(InvalidArgumentError) as exc_info:
             await client.publish("orders", "rec-1", 1, cast("bytes", bad_payload))
 
     assert len(respx2_router.calls) == 0
+    expected = snapshot(
+        {
+            "str": """\
+raised| InvalidArgumentError: payload must be bytes.
+cause| None
+""",
+            "bytearray": """\
+raised| InvalidArgumentError: payload must be bytes.
+cause| None
+""",
+            "memoryview": """\
+raised| InvalidArgumentError: payload must be bytes.
+cause| None
+""",
+            "int": """\
+raised| InvalidArgumentError: payload must be bytes.
+cause| None
+""",
+            "none": """\
+raised| InvalidArgumentError: payload must be bytes.
+cause| None
+""",
+        }
+    )
+    assert error_view(exc_info.value) == expected[case_name(request)]
 
 
 async def test_publish_on_unentered_or_closed_client_raises_client_closed_even_for_bad_args(
@@ -544,21 +802,34 @@ async def test_publish_on_unentered_or_closed_client_raises_client_closed_even_f
 ) -> None:
     """Lifecycle guard runs first: unentered/closed clients raise `ClientClosedError`."""
     unentered = PachinkoClient(BASE_URL)
-    with pytest.raises(ClientClosedError):
+    with pytest.raises(ClientClosedError) as unentered_error:
         await unentered.publish("", "", MAX_INT64 + 1, cast("bytes", "bad"))
 
     async with PachinkoClient(BASE_URL) as closed_owned:
         pass
-    with pytest.raises(ClientClosedError):
+    with pytest.raises(ClientClosedError) as closed_error:
         await closed_owned.publish("", "", MAX_INT64 + 1, cast("bytes", "bad"))
 
     supplied = httpx2.AsyncClient()
     async with PachinkoClient(BASE_URL, http_client=supplied) as client:
         await supplied.aclose()
-        with pytest.raises(ClientClosedError):
+        with pytest.raises(ClientClosedError) as supplied_error:
             await client.publish("", "", MAX_INT64 + 1, cast("bytes", "bad"))
 
     assert len(respx2_router.calls) == 0
+    errors = (unentered_error, closed_error, supplied_error)
+    assert "\n".join(error_view(error.value) for error in errors) == snapshot("""\
+raised| ClientClosedError: PachinkoClient must be entered as an async context manager and not
+...|  closed.
+cause| None
+
+raised| ClientClosedError: PachinkoClient must be entered as an async context manager and not
+...|  closed.
+cause| None
+
+raised| ClientClosedError: Supplied httpx2.AsyncClient has been closed.
+cause| None
+""")
 
 
 @pytest.mark.parametrize(
@@ -589,6 +860,88 @@ async def test_publish_maps_all_eleven_refusal_rows_without_retry(
     assert exc.code == case.code
     assert exc.message == case.message
     assert route.call_count == 1
+    expected = snapshot(
+        {
+            "bad_request": """\
+raised| BadRequestError: 400 bad_request: invalid json body
+status_code| 400
+code| 'bad_request'
+message| 'invalid json body'
+cause| None
+""",
+            "lease_not_yours": """\
+raised| LeaseNotYoursError: 403 lease_not_yours: lease belongs to another consumer
+status_code| 403
+code| 'lease_not_yours'
+message| 'lease belongs to another consumer'
+cause| None
+""",
+            "record_not_held": """\
+raised| RecordNotHeldError: 404 record_not_held: record is not in held set
+status_code| 404
+code| 'record_not_held'
+message| 'record is not in held set'
+cause| None
+""",
+            "request_timeout": """\
+raised| RequestTimeoutError: 408 request_timeout: request timed out waiting for owner
+status_code| 408
+code| 'request_timeout'
+message| 'request timed out waiting for owner'
+cause| None
+""",
+            "equal_rank": """\
+raised| EqualRankError: 409 equal_rank: record already exists at rank 10
+status_code| 409
+code| 'equal_rank'
+message| 'record already exists at rank 10'
+cause| None
+""",
+            "lease_not_active": """\
+raised| LeaseNotActiveError: 409 lease_not_active: lease has already ended
+status_code| 409
+code| 'lease_not_active'
+message| 'lease has already ended'
+cause| None
+""",
+            "mark_conflict": """\
+raised| MarkConflictError: 409 mark_conflict: record already marked differently
+status_code| 409
+code| 'mark_conflict'
+message| 'record already marked differently'
+cause| None
+""",
+            "too_many_rows": """\
+raised| TooManyRowsError: 413 too_many_rows: batch exceeds max rows
+status_code| 413
+code| 'too_many_rows'
+message| 'batch exceeds max rows'
+cause| None
+""",
+            "payload_too_large": """\
+raised| PayloadTooLargeError: 413 payload_too_large: row 1 payload exceeds limit
+status_code| 413
+code| 'payload_too_large'
+message| 'row 1 payload exceeds limit'
+cause| None
+""",
+            "body_too_large": """\
+raised| BodyTooLargeError: 413 body_too_large: request body exceeds 16 MiB
+status_code| 413
+code| 'body_too_large'
+message| 'request body exceeds 16 MiB'
+cause| None
+""",
+            "not_ready": """\
+raised| NotReadyError: 503 not_ready: stopping
+status_code| 503
+code| 'not_ready'
+message| 'stopping'
+cause| None
+""",
+        }
+    )
+    assert error_view(exc) == expected[case.code]
 
 
 @pytest.mark.parametrize(
@@ -608,6 +961,97 @@ async def test_publish_fails_closed_with_protocol_error(
             await client.publish("orders", "rec-1", 1, b"ok")
 
     assert exc_info.value.status_code == case.response.status_code
+    expected = snapshot(
+        {
+            "outcome-equal-rank": """\
+raised| ProtocolError: Unknown value 'equal_rank' for enum field 'outcome' in HTTP 200
+...|  response.
+status_code| 200
+body_excerpt| '{"outcome":"equal_rank"}'
+cause| ValueError
+""",
+            "outcome-unknown": """\
+raised| ProtocolError: Unknown value 'unknown_value' for enum field 'outcome' in HTTP 200
+...|  response.
+status_code| 200
+body_excerpt| '{"outcome":"unknown_value"}'
+cause| ValueError
+""",
+            "outcome-empty": """\
+raised| ProtocolError: Unknown value '' for enum field 'outcome' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"outcome":""}'
+cause| ValueError
+""",
+            "outcome-missing": """\
+raised| ProtocolError: Expected string field 'outcome' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{}'
+cause| None
+""",
+            "outcome-int": """\
+raised| ProtocolError: Expected string field 'outcome' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"outcome":123}'
+cause| None
+""",
+            "outcome-none": """\
+raised| ProtocolError: Expected string field 'outcome' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"outcome":null}'
+cause| None
+""",
+            "outcome-bool": """\
+raised| ProtocolError: Expected string field 'outcome' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"outcome":true}'
+cause| None
+""",
+            "outcome-list": """\
+raised| ProtocolError: Expected string field 'outcome' in HTTP 200 response.
+status_code| 200
+body_excerpt| '{"outcome":[]}'
+cause| None
+""",
+            "200-json-array": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '["created"]'
+cause| None
+""",
+            "200-invalid-json": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| 'not-json'
+cause| JSONDecodeError
+""",
+            "status-201": """\
+raised| ProtocolError: Expected string field 'error' in HTTP 201 response.
+status_code| 201
+body_excerpt| '{"outcome":"created"}'
+cause| None
+""",
+            "status-mismatch-400-equal-rank": """\
+raised| ProtocolError: Unexpected refusal pair (400, 'equal_rank') from service.
+status_code| 400
+body_excerpt| '{"error":"equal_rank","message":"wrong status"}'
+cause| None
+""",
+            "status-mismatch-409-bad-request": """\
+raised| ProtocolError: Unexpected refusal pair (409, 'bad_request') from service.
+status_code| 409
+body_excerpt| '{"error":"bad_request","message":"wrong status"}'
+cause| None
+""",
+            "unknown-refusal-code": """\
+raised| ProtocolError: Unexpected refusal pair (400, 'invalid_record_name') from service.
+status_code| 400
+body_excerpt| '{"error":"invalid_record_name","message":"future T60 code"}'
+cause| None
+""",
+        }
+    )
+    assert error_view(exc_info.value) == expected[case.label]
 
 
 @pytest.mark.parametrize("client_mode", ["owned", "supplied-follow-redirects"])
@@ -637,6 +1081,41 @@ async def test_publish_strict_utf8_json_constants_and_204_fail_closed(
                 await client.publish("orders", "rec-1", 1, b"ok")
 
     assert exc_info.value.status_code == case.response.status_code
+    expected = snapshot(
+        {
+            "invalid-utf8-latin1": """\
+raised| ProtocolError: Expected valid UTF-8 JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"outcome": "created", "extra": "�"}'
+cause| UnicodeDecodeError
+""",
+            "json-nan": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"outcome": "created", "extra": NaN}'
+cause| ValueError
+""",
+            "json-infinity": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"outcome": "created", "extra": Infinity}'
+cause| ValueError
+""",
+            "json-neg-infinity": """\
+raised| ProtocolError: Expected JSON object in HTTP 200 response body.
+status_code| 200
+body_excerpt| '{"outcome": "created", "extra": -Infinity}'
+cause| ValueError
+""",
+            "status-204": """\
+raised| ProtocolError: Expected JSON object in HTTP 204 response body.
+status_code| 204
+body_excerpt| None
+cause| JSONDecodeError
+""",
+        }
+    )
+    assert error_view(exc_info.value) == expected[case.label]
 
 
 @pytest.mark.parametrize("client_mode", ["owned", "supplied-follow-redirects"])
@@ -669,6 +1148,12 @@ async def test_publish_does_not_follow_307_redirect(
     assert exc_info.value.status_code == HTTPStatus.TEMPORARY_REDIRECT
     assert publish_route.call_count == 1
     assert [str(call.request.url) for call in respx2_router.calls] == [publish_url]
+    assert error_view(exc_info.value) == snapshot("""\
+raised| ProtocolError: Expected JSON object in HTTP 307 response body.
+status_code| 307
+body_excerpt| None
+cause| JSONDecodeError
+""")
 
 
 @pytest.mark.parametrize(
@@ -680,6 +1165,7 @@ async def test_publish_does_not_follow_307_redirect(
     ids=["connect-error", "read-timeout"],
 )
 async def test_publish_maps_transport_errors_without_retry(
+    request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     transport_exc: Exception,
     expected_exc: type[TransportError],
@@ -696,3 +1182,18 @@ async def test_publish_maps_transport_errors_without_retry(
     assert type(exc_info.value) is expected_exc
     assert exc_info.value.__cause__ is transport_exc
     assert route.call_count == 1
+    expected = snapshot(
+        {
+            "connect-error": """\
+raised| TransportError: HTTP transport error during PUT /pockets/orders/records/rec-1:
+...|  connection refused
+cause| ConnectError
+""",
+            "read-timeout": """\
+raised| TransportTimeoutError: HTTP transport timeout during PUT /pockets/orders/records/rec-1:
+...|  timed out reading
+cause| ReadTimeout
+""",
+        }
+    )
+    assert error_view(exc_info.value) == expected[case_name(request)]

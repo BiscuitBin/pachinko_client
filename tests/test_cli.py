@@ -11,18 +11,21 @@ import sys
 from pathlib import Path
 
 import pytest
+from inline_snapshot import snapshot
 from typer import rich_utils
 from typer.testing import CliRunner
 
 from pachinko_client.cli import app
+from snapshot_views import HELP_WIDTH, cli_transcript
 
 USAGE_ERROR = 2
 
 
 @pytest.fixture(autouse=True)
 def plain_help_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Force plain text help output regardless of terminal or CI color settings."""
+    """Force plain help of one width regardless of terminal size or CI color settings."""
     monkeypatch.setattr(rich_utils, "FORCE_TERMINAL", False)
+    monkeypatch.setattr(rich_utils, "MAX_WIDTH", HELP_WIDTH)
 
 
 def runner() -> CliRunner:
@@ -47,6 +50,22 @@ def test_version_prints_installed_version(
     assert result.exit_code == 0, result.output
     assert result.stdout == version_line()
     assert result.stderr == ""
+    expected = snapshot(
+        {
+            "--version": """\
+$ pachinko-client --version
+out| pachinko-client <version>
+exit 0
+""",
+            "version": """\
+$ pachinko-client version
+out| pachinko-client <version>
+exit 0
+""",
+        }
+    )
+    replace = {importlib.metadata.version("pachinko-client"): "<version>"}
+    assert cli_transcript(args, result, replace=replace) == expected[args[0]]
 
 
 def test_help_lists_version_option_and_command() -> None:
@@ -68,6 +87,34 @@ def test_help_lists_version_option_and_command() -> None:
     ):
         assert token in result.stdout
     assert result.stderr == ""
+    assert cli_transcript(["--help"], result) == snapshot("""\
+$ pachinko-client --help
+out|
+out|  Usage: pachinko-client [OPTIONS] COMMAND [ARGS]...
+out|
+out|  Pure-Python client CLI for the pachinko work queue.
+out|
+out| ╭─ Options ────────────────────────────────────────────────────────────────────────────╮
+out| │ --version                        <bool>   Print the version and exit.                │
+out| │ --base-url                       <str>    Base URL of the pachinko service (or set   │
+out| │                                           PACHINKO_BASE_URL).                        │
+out| │                                           [env var: PACHINKO_BASE_URL]               │
+out| │ --timeout                        <float>  Uniform timeout in seconds for all HTTP    │
+out| │                                           phases.                                    │
+out| │ --trust-env    --no-trust-env    <bool>   Respect HTTP(S)_PROXY and related          │
+out| │                                           environment variables.                     │
+out| │                                           [default: no-trust-env]                    │
+out| │ --help                           <bool>   Show this message and exit.                │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out| ╭─ Commands ───────────────────────────────────────────────────────────────────────────╮
+out| │ version  Print the version.                                                          │
+out| │ healthz  Check whether the pachinko service process is alive.                        │
+out| │ readyz   Check whether the pachinko service is ready to serve requests.              │
+out| │ publish  Publish one record to a pocket.                                             │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out|
+exit 0
+""")
 
 
 def test_no_arguments_prints_help_and_exits_2() -> None:
@@ -79,6 +126,33 @@ def test_no_arguments_prints_help_and_exits_2() -> None:
     for token in ("--base-url", "--timeout", "--trust-env", "healthz", "publish", "readyz"):
         assert token in result.stdout
     assert result.stderr == ""
+    assert cli_transcript([], result) == snapshot("""\
+$ pachinko-client
+out|
+out|  Usage: pachinko-client [OPTIONS] COMMAND [ARGS]...
+out|
+out|  Pure-Python client CLI for the pachinko work queue.
+out|
+out| ╭─ Options ────────────────────────────────────────────────────────────────────────────╮
+out| │ --version                        <bool>   Print the version and exit.                │
+out| │ --base-url                       <str>    Base URL of the pachinko service (or set   │
+out| │                                           PACHINKO_BASE_URL).                        │
+out| │                                           [env var: PACHINKO_BASE_URL]               │
+out| │ --timeout                        <float>  Uniform timeout in seconds for all HTTP    │
+out| │                                           phases.                                    │
+out| │ --trust-env    --no-trust-env    <bool>   Respect HTTP(S)_PROXY and related          │
+out| │                                           environment variables.                     │
+out| │                                           [default: no-trust-env]                    │
+out| │ --help                           <bool>   Show this message and exit.                │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out| ╭─ Commands ───────────────────────────────────────────────────────────────────────────╮
+out| │ version  Print the version.                                                          │
+out| │ healthz  Check whether the pachinko service process is alive.                        │
+out| │ readyz   Check whether the pachinko service is ready to serve requests.              │
+out| │ publish  Publish one record to a pocket.                                             │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+exit 2
+""")
 
 
 def test_unknown_command_reports_usage_error() -> None:
@@ -88,6 +162,15 @@ def test_unknown_command_reports_usage_error() -> None:
     assert result.exit_code == USAGE_ERROR, result.output
     assert "No such command 'no-such-command'." in result.stderr
     assert result.stdout == ""
+    assert cli_transcript(["no-such-command"], result) == snapshot("""\
+$ pachinko-client no-such-command
+err| Usage: pachinko-client [OPTIONS] COMMAND [ARGS]...
+err| Try 'pachinko-client --help' for help.
+err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
+err| │ No such command 'no-such-command'.                                                   │
+err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+exit 2
+""")
 
 
 def run_cli(command: list[str]) -> subprocess.CompletedProcess[str]:
