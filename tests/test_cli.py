@@ -84,6 +84,8 @@ def test_help_lists_version_option_and_command() -> None:
         "healthz",
         "publish",
         "readyz",
+        "pull",
+        "lease",
     ):
         assert token in result.stdout
     assert result.stderr == ""
@@ -111,6 +113,8 @@ out| │ version  Print the version.                                            
 out| │ healthz  Check whether the pachinko service process is alive.                        │
 out| │ readyz   Check whether the pachinko service is ready to serve requests.              │
 out| │ publish  Publish one record to a pocket.                                             │
+out| │ pull     Pull a batch of records for a consumer.                                     │
+out| │ lease    Read a consumer's active lease without extending it.                        │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 out|
 exit 0
@@ -123,7 +127,16 @@ def test_no_arguments_prints_help_and_exits_2() -> None:
 
     assert result.exit_code == USAGE_ERROR, result.output
     assert "Usage: pachinko-client [OPTIONS] COMMAND [ARGS]..." in result.stdout
-    for token in ("--base-url", "--timeout", "--trust-env", "healthz", "publish", "readyz"):
+    for token in (
+        "--base-url",
+        "--timeout",
+        "--trust-env",
+        "healthz",
+        "publish",
+        "readyz",
+        "pull",
+        "lease",
+    ):
         assert token in result.stdout
     assert result.stderr == ""
     assert cli_transcript([], result) == snapshot("""\
@@ -150,6 +163,8 @@ out| │ version  Print the version.                                            
 out| │ healthz  Check whether the pachinko service process is alive.                        │
 out| │ readyz   Check whether the pachinko service is ready to serve requests.              │
 out| │ publish  Publish one record to a pocket.                                             │
+out| │ pull     Pull a batch of records for a consumer.                                     │
+out| │ lease    Read a consumer's active lease without extending it.                        │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 exit 2
 """)

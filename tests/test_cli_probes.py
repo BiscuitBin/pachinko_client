@@ -640,6 +640,19 @@ def _trigger_refusal(
     return _run
 
 
+def _trigger_pull_no_pocket(router: respx2.MockRouter) -> _CliResult:
+    router.post(f"{BASE_URL}/consumers/consumer-1/pull").respond(
+        HTTPStatus.OK,
+        json={"outcome": "no_pocket"},
+    )
+    return _runner().invoke(app, ["--base-url", BASE_URL, "pull", "consumer-1"])
+
+
+def _trigger_lease_204(router: respx2.MockRouter) -> _CliResult:
+    router.get(f"{BASE_URL}/consumers/consumer-1/lease").respond(HTTPStatus.NO_CONTENT)
+    return _runner().invoke(app, ["--base-url", BASE_URL, "lease", "consumer-1"])
+
+
 def _trigger_direct_exception(exc: Exception) -> Callable[[respx2.MockRouter], _CliResult]:
     def _run(_router: respx2.MockRouter) -> _CliResult:
         return _invoke_runner_raising(exc)
@@ -674,6 +687,20 @@ UNIFIED_EXIT_CODE_CASES: list[_ExitCodeCase] = [
         "stdout",
         {"ready": False, "message": "starting"},
         _trigger_readyz_503,
+    ),
+    _ExitCodeCase(
+        _DataOutcome.NO_POCKET,
+        4,
+        "stdout",
+        {"outcome": "no_pocket"},
+        _trigger_pull_no_pocket,
+    ),
+    _ExitCodeCase(
+        _DataOutcome.NO_LEASE,
+        5,
+        "stdout",
+        {"lease": None},
+        _trigger_lease_204,
     ),
     _ExitCodeCase(
         TransportError,
