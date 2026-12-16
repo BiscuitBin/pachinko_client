@@ -303,6 +303,7 @@ Added after the hand-back, under [decision 0020](../../../docs/decisions/0020-in
 | SR3 | Astra, Neon | snapshots | The gate evidence still said that the commits after `884deb0` change this ticket only. | fixed in the hand-back commit after `dc722df` |
 | SR4 | Neon | snapshots | Thirteen lines in `tests/test_lease.py` run past 99 columns, so `just py-lint` fails (blocker). | rebutted: `just py-lint` passes, because Ruff's E501 skips lines that end in a URL. The lines were hard to read, so `dc722df` gives each request its own line |
 | SR5 | Astra | snapshots | Rich draws square box corners on legacy Windows consoles, so the help snapshots would differ there. | rebutted: CI and the gate run on Linux and macOS only |
+| SR6 | Astra, Neon | snapshots, round 2 (`d4b6f23..f2e6c40`) | The fix for SR1 named only the option for a non-integer `--limit`, so any other bad-value reason would still pass. | fixed in `7fcf3cc` (asserts `Input should be a valid integer`; making `--limit` a `float` now fails that assertion) |
 
 ### Gate and fail-then-pass evidence
 
