@@ -44,7 +44,7 @@ async def test_pact_release_returns_queued_and_lease_id(pact_server: PactHarness
     """Pact contract: `POST /leases/{lease_id}/release` answering `queued` and `lease_id`."""
     (
         pact_server.pact.upon_receiving("a release request whose pocket stays queued")
-        .given(f"consumer-1 holds active lease {VALID_UUIDV7} with remaining records")
+        .given(f"consumer-1 holds active lease {VALID_UUIDV7} with an unsettled held record")
         .with_request("POST", f"/leases/{VALID_UUIDV7}/release")
         .with_body({"consumer_id": "consumer-1"}, content_type="application/json")
         .will_respond_with(HTTPStatus.OK)
@@ -65,7 +65,10 @@ async def test_pact_release_returns_idle_and_lease_id(pact_server: PactHarness) 
     """Pact contract: `POST /leases/{lease_id}/release` answering `idle` and `lease_id`."""
     (
         pact_server.pact.upon_receiving("a release request whose pocket becomes idle")
-        .given(f"consumer-1 holds active lease {VALID_UUIDV7} with all records settled")
+        .given(
+            f"consumer-1 holds active lease {VALID_UUIDV7} where every held record is acked "
+            "and the pocket has no queued or deferred records"
+        )
         .with_request("POST", f"/leases/{VALID_UUIDV7}/release")
         .with_body({"consumer_id": "consumer-1"}, content_type="application/json")
         .will_respond_with(HTTPStatus.OK)

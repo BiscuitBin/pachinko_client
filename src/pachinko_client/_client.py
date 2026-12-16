@@ -156,7 +156,7 @@ def _decode_release_response(
     reader = parse_json_object(response.content, status_code=response.status_code)
     pocket = reader.require_enum("pocket", PocketFate)
     returned_lease_id = reader.require_lease_id("lease_id")
-    if returned_lease_id != expected_lease_id:
+    if returned_lease_id.value != expected_lease_id.value:
         msg = (
             f"Mismatched lease_id in HTTP {response.status_code} release response: "
             f"expected {expected_lease_id.value!r}, got {returned_lease_id.value!r}."

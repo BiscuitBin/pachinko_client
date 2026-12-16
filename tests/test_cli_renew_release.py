@@ -189,18 +189,30 @@ def test_cli_invalid_arguments_exit_two_with_zero_requests(
     """Missing base URL, malformed `lease_id`, or empty `consumer_id` exits 2 with 0 calls."""
     monkeypatch.delenv("PACHINKO_BASE_URL", raising=False)
     transcripts: list[str] = []
-    for args in (
-        [command, VALID_UUIDV7, "consumer-1"],
-        ["--base-url", BASE_URL, command, "not-a-uuid", "consumer-1"],
-        ["--base-url", BASE_URL, command, VALID_UUIDV7.upper(), "consumer-1"],
-        ["--base-url", BASE_URL, command, VALID_UUIDV7, ""],
+    for args, expected_message in (
+        (
+            [command, VALID_UUIDV7, "consumer-1"],
+            "Missing required --base-url option or PACHINKO_BASE_URL.",
+        ),
+        (
+            ["--base-url", BASE_URL, command, "not-a-uuid", "consumer-1"],
+            "lease_id must be a 36-character hyphenated lower-case UUID.",
+        ),
+        (
+            ["--base-url", BASE_URL, command, VALID_UUIDV7.upper(), "consumer-1"],
+            "lease_id must be a 36-character hyphenated lower-case UUID.",
+        ),
+        (
+            ["--base-url", BASE_URL, command, VALID_UUIDV7, ""],
+            "consumer_id must not be empty.",
+        ),
     ):
         res = _runner().invoke(app, args, prog_name="pachinko-client")
         assert res.exit_code == EXIT_INVALID_ARGUMENT, (args, res.output)
         assert res.stdout == ""
         err = _parse_single_utf8_json_line(res.stderr)
         assert err["error"] == "invalid_argument"
-        assert isinstance(err["message"], str)
+        assert err["message"] == expected_message
         transcripts.append(cli_transcript(args, res, calls=respx2_router.calls))
 
     assert respx2_router.calls.call_count == 0

@@ -64,6 +64,7 @@ HTTP_INTERNAL_SERVER_ERROR = 500
 HTTP_BAD_GATEWAY = 502
 HTTP_SERVICE_UNAVAILABLE = 503
 CANCEL_BOUND_SECONDS = 1.0
+TWO_CALLS = 2
 FOUR_CALLS = 4
 
 
@@ -98,6 +99,20 @@ class _RefusalCase:
     status_code: int
     wire_code: str
     expected_cls: type[RefusalError]
+
+
+@dataclass(frozen=True, slots=True)
+class _InvalidArgCase:
+    value: object
+    expected_message: str
+    expected_cause: type[Exception] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Malformed200Case:
+    body_bytes: bytes
+    expected_reason: str
+    expected_cause: type[Exception] | None = None
 
 
 async def _call_route(
@@ -545,6 +560,36 @@ sent| {"consumer_id":"consumer-1"}
 """)
 
 
+async def test_renew_and_release_accept_lease_id_subclass(
+    respx2_router: respx2.MockRouter,
+) -> None:
+    """`renew` and `release` accept a `LeaseId` subclass and return a plain `LeaseId`."""
+
+    class _CustomLeaseId(LeaseId):
+        pass
+
+    custom_id = _CustomLeaseId(VALID_UUIDV7)
+    respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").respond(
+        HTTP_OK,
+        json={"expires_at": EXPIRES_AT},
+    )
+    respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
+        HTTP_OK,
+        json={"pocket": "queued", "lease_id": VALID_UUIDV7},
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        renew_res = await client.renew(custom_id, "consumer-1")
+        release_res = await client.release(custom_id, "consumer-1")
+
+    assert renew_res == RenewResult(expires_at=EXPIRES_AT)
+    assert release_res == ReleaseResult(pocket=PocketFate.QUEUED, lease_id=LeaseId(VALID_UUIDV7))
+    assert type(release_res.lease_id) is LeaseId
+    assert respx2_router.calls.call_count == TWO_CALLS
+    _assert_consumer_body(respx2_router.calls[0].request, "consumer-1")
+    _assert_consumer_body(respx2_router.calls[1].request, "consumer-1")
+
+
 @pytest.mark.parametrize("route_name", ["renew", "release"])
 async def test_lifecycle_check_precedes_argument_validation(
     request: pytest.FixtureRequest,
@@ -646,6 +691,8 @@ async def test_malformed_lease_id_rejected_before_sending(
             await _call_route(client, route_name, cast("str", bad_lease_id), "consumer-1")
 
     assert respx2_router.calls.call_count == 0
+    assert str(exc_info.value) == "lease_id must be a 36-character hyphenated lower-case UUID."
+    assert exc_info.value.__cause__ is None
     expected = snapshot(
         {
             "empty-renew": """\
@@ -830,26 +877,47 @@ cause| None
 
 @pytest.mark.parametrize("route_name", ["renew", "release"])
 @pytest.mark.parametrize(
-    "bad_consumer_id",
+    "case",
     [
-        pytest.param("", id="empty"),
-        pytest.param("\ud800", id="lone-surrogate"),
-        pytest.param(123, id="int"),
-        pytest.param(None, id="none"),
+        pytest.param(
+            _InvalidArgCase("", "consumer_id must not be empty."),
+            id="empty",
+        ),
+        pytest.param(
+            _InvalidArgCase(
+                "\ud800",
+                "consumer_id must be valid UTF-8 without lone surrogates.",
+                UnicodeEncodeError,
+            ),
+            id="lone-surrogate",
+        ),
+        pytest.param(
+            _InvalidArgCase(123, "consumer_id must be a str."),
+            id="int",
+        ),
+        pytest.param(
+            _InvalidArgCase(None, "consumer_id must be a str."),
+            id="none",
+        ),
     ],
 )
 async def test_invalid_consumer_id_rejected_before_sending(
     request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     route_name: str,
-    bad_consumer_id: object,
+    case: _InvalidArgCase,
 ) -> None:
     """Invalid `consumer_id` raises `InvalidArgumentError` with zero requests sent."""
     async with PachinkoClient(BASE_URL) as client:
         with pytest.raises(InvalidArgumentError) as exc_info:
-            await _call_route(client, route_name, VALID_UUIDV7, cast("str", bad_consumer_id))
+            await _call_route(client, route_name, VALID_UUIDV7, cast("str", case.value))
 
     assert respx2_router.calls.call_count == 0
+    assert str(exc_info.value) == case.expected_message
+    if case.expected_cause is None:
+        assert exc_info.value.__cause__ is None
+    else:
+        assert type(exc_info.value.__cause__) is case.expected_cause
     expected = snapshot(
         {
             "empty-renew": """\
@@ -890,34 +958,89 @@ cause| None
 
 
 @pytest.mark.parametrize(
-    "body_bytes",
+    "case",
     [
-        pytest.param(b"{}", id="missing-expires-at"),
-        pytest.param(b'{"expires_at": -1}', id="negative-expires-at"),
-        pytest.param(b'{"expires_at": true}', id="bool-true"),
-        pytest.param(b'{"expires_at": false}', id="bool-false"),
-        pytest.param(b'{"expires_at": 1.5}', id="float"),
-        pytest.param(b'{"expires_at": "1700000000000"}', id="str"),
-        pytest.param(b'{"expires_at": null}', id="null"),
-        pytest.param(b"", id="empty-body"),
-        pytest.param(b"not-json", id="not-json"),
-        pytest.param(b"[]", id="json-array"),
-        pytest.param(b"123", id="json-int"),
-        pytest.param(b"\xff\xfe", id="invalid-utf8"),
-        pytest.param(b'{"expires_at": NaN}', id="nan"),
-        pytest.param(b'{"expires_at": Infinity}', id="infinity"),
-        pytest.param(b'{"expires_at": -Infinity}', id="neg-infinity"),
+        pytest.param(
+            _Malformed200Case(b"{}", "Missing integer field 'expires_at'"),
+            id="missing-expires-at",
+        ),
+        pytest.param(
+            _Malformed200Case(
+                b'{"expires_at": -1}',
+                "Expected non-negative integer field 'expires_at'",
+            ),
+            id="negative-expires-at",
+        ),
+        pytest.param(
+            _Malformed200Case(b'{"expires_at": true}', "Expected integer field 'expires_at'"),
+            id="bool-true",
+        ),
+        pytest.param(
+            _Malformed200Case(b'{"expires_at": false}', "Expected integer field 'expires_at'"),
+            id="bool-false",
+        ),
+        pytest.param(
+            _Malformed200Case(b'{"expires_at": 1.5}', "Expected integer field 'expires_at'"),
+            id="float",
+        ),
+        pytest.param(
+            _Malformed200Case(
+                b'{"expires_at": "1700000000000"}',
+                "Expected integer field 'expires_at'",
+            ),
+            id="str",
+        ),
+        pytest.param(
+            _Malformed200Case(b'{"expires_at": null}', "Expected integer field 'expires_at'"),
+            id="null",
+        ),
+        pytest.param(
+            _Malformed200Case(b"", "Expected JSON object", json.JSONDecodeError),
+            id="empty-body",
+        ),
+        pytest.param(
+            _Malformed200Case(b"not-json", "Expected JSON object", json.JSONDecodeError),
+            id="not-json",
+        ),
+        pytest.param(
+            _Malformed200Case(b"[]", "Expected JSON object"),
+            id="json-array",
+        ),
+        pytest.param(
+            _Malformed200Case(b"123", "Expected JSON object"),
+            id="json-int",
+        ),
+        pytest.param(
+            _Malformed200Case(
+                b"\xff\xfe",
+                "Expected valid UTF-8 JSON object",
+                UnicodeDecodeError,
+            ),
+            id="invalid-utf8",
+        ),
+        pytest.param(
+            _Malformed200Case(b'{"expires_at": NaN}', "Expected JSON object", ValueError),
+            id="nan",
+        ),
+        pytest.param(
+            _Malformed200Case(b'{"expires_at": Infinity}', "Expected JSON object", ValueError),
+            id="infinity",
+        ),
+        pytest.param(
+            _Malformed200Case(b'{"expires_at": -Infinity}', "Expected JSON object", ValueError),
+            id="neg-infinity",
+        ),
     ],
 )
 async def test_renew_malformed_200_fails_closed_after_single_post(
     request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
-    body_bytes: bytes,
+    case: _Malformed200Case,
 ) -> None:
     """Malformed HTTP 200 `renew` replies fail closed with `ProtocolError` after 1 `POST`."""
     respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").respond(
         HTTP_OK,
-        content=body_bytes,
+        content=case.body_bytes,
     )
 
     async with PachinkoClient(BASE_URL) as client:
@@ -926,6 +1049,11 @@ async def test_renew_malformed_200_fails_closed_after_single_post(
 
     _assert_single_post(respx2_router)
     assert exc_info.value.status_code == HTTP_OK
+    assert case.expected_reason in str(exc_info.value)
+    if case.expected_cause is None:
+        assert exc_info.value.__cause__ is None
+    else:
+        assert type(exc_info.value.__cause__) is case.expected_cause
     expected = snapshot(
         {
             "missing-expires-at": """\
@@ -1024,73 +1152,169 @@ cause| ValueError
 
 
 @pytest.mark.parametrize(
-    "body_bytes",
+    "case",
     [
-        pytest.param(b'{"pocket": "queued"}', id="pre-t51-queued-missing-lease-id"),
-        pytest.param(b'{"pocket": "idle"}', id="pre-t51-idle-missing-lease-id"),
         pytest.param(
-            json.dumps({"lease_id": VALID_UUIDV7}).encode("utf-8"),
+            _Malformed200Case(b'{"pocket": "queued"}', "Expected string field 'lease_id'"),
+            id="pre-t51-queued-missing-lease-id",
+        ),
+        pytest.param(
+            _Malformed200Case(b'{"pocket": "idle"}', "Expected string field 'lease_id'"),
+            id="pre-t51-idle-missing-lease-id",
+        ),
+        pytest.param(
+            _Malformed200Case(
+                json.dumps({"lease_id": VALID_UUIDV7}).encode("utf-8"),
+                "Expected string field 'pocket'",
+            ),
             id="missing-pocket",
         ),
         pytest.param(
-            json.dumps({"pocket": "parked", "lease_id": VALID_UUIDV7}).encode("utf-8"),
+            _Malformed200Case(
+                json.dumps({"pocket": "parked", "lease_id": VALID_UUIDV7}).encode("utf-8"),
+                "Unknown value 'parked' for enum field 'pocket'",
+                ValueError,
+            ),
             id="unknown-pocket-parked",
         ),
         pytest.param(
-            json.dumps({"pocket": "leased", "lease_id": VALID_UUIDV7}).encode("utf-8"),
+            _Malformed200Case(
+                json.dumps({"pocket": "leased", "lease_id": VALID_UUIDV7}).encode("utf-8"),
+                "Unknown value 'leased' for enum field 'pocket'",
+                ValueError,
+            ),
             id="unknown-pocket-leased",
         ),
         pytest.param(
-            json.dumps({"pocket": "", "lease_id": VALID_UUIDV7}).encode("utf-8"),
+            _Malformed200Case(
+                json.dumps({"pocket": "", "lease_id": VALID_UUIDV7}).encode("utf-8"),
+                "Unknown value '' for enum field 'pocket'",
+                ValueError,
+            ),
             id="empty-pocket",
         ),
         pytest.param(
-            json.dumps({"pocket": 123, "lease_id": VALID_UUIDV7}).encode("utf-8"),
+            _Malformed200Case(
+                json.dumps({"pocket": 123, "lease_id": VALID_UUIDV7}).encode("utf-8"),
+                "Expected string field 'pocket'",
+            ),
             id="int-pocket",
         ),
         pytest.param(
-            json.dumps({"pocket": None, "lease_id": VALID_UUIDV7}).encode("utf-8"),
+            _Malformed200Case(
+                json.dumps({"pocket": None, "lease_id": VALID_UUIDV7}).encode("utf-8"),
+                "Expected string field 'pocket'",
+            ),
             id="null-pocket",
         ),
-        pytest.param(b'{"pocket": "queued", "lease_id": ""}', id="empty-lease-id"),
         pytest.param(
-            json.dumps({"pocket": "queued", "lease_id": VALID_UUIDV7.upper()}).encode("utf-8"),
+            _Malformed200Case(
+                b'{"pocket": "queued", "lease_id": ""}',
+                "lease_id must be a 36-character hyphenated lower-case UUID.",
+                InvalidArgumentError,
+            ),
+            id="empty-lease-id",
+        ),
+        pytest.param(
+            _Malformed200Case(
+                json.dumps({"pocket": "queued", "lease_id": VALID_UUIDV7.upper()}).encode("utf-8"),
+                "lease_id must be a 36-character hyphenated lower-case UUID.",
+                InvalidArgumentError,
+            ),
             id="uppercase-lease-id",
         ),
         pytest.param(
-            json.dumps({"pocket": "queued", "lease_id": VALID_UUIDV7.replace("-", "")}).encode(
-                "utf-8"
+            _Malformed200Case(
+                json.dumps({"pocket": "queued", "lease_id": VALID_UUIDV7.replace("-", "")}).encode(
+                    "utf-8"
+                ),
+                "lease_id must be a 36-character hyphenated lower-case UUID.",
+                InvalidArgumentError,
             ),
             id="unhyphenated-lease-id",
         ),
         pytest.param(
-            b'{"pocket": "queued", "lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ag"}',
+            _Malformed200Case(
+                b'{"pocket": "queued", "lease_id": "01960c90-7c4e-7b2a-9a1b-1234567890ag"}',
+                "lease_id must be a 36-character hyphenated lower-case UUID.",
+                InvalidArgumentError,
+            ),
             id="non-hex-lease-id",
         ),
         pytest.param(
-            json.dumps({"pocket": "queued", "lease_id": f"{VALID_UUIDV7}\n"}).encode("utf-8"),
+            _Malformed200Case(
+                json.dumps({"pocket": "queued", "lease_id": f"{VALID_UUIDV7}\n"}).encode("utf-8"),
+                "lease_id must be a 36-character hyphenated lower-case UUID.",
+                InvalidArgumentError,
+            ),
             id="trailing-newline-lease-id",
         ),
-        pytest.param(b'{"pocket": "queued", "lease_id": 123}', id="int-lease-id"),
-        pytest.param(b'{"pocket": "queued", "lease_id": null}', id="null-lease-id"),
         pytest.param(
-            json.dumps({"pocket": "queued", "lease_id": OTHER_UUIDV7}).encode("utf-8"),
+            _Malformed200Case(
+                b'{"pocket": "queued", "lease_id": 123}',
+                "Expected string field 'lease_id'",
+            ),
+            id="int-lease-id",
+        ),
+        pytest.param(
+            _Malformed200Case(
+                b'{"pocket": "queued", "lease_id": null}',
+                "Expected string field 'lease_id'",
+            ),
+            id="null-lease-id",
+        ),
+        pytest.param(
+            _Malformed200Case(
+                json.dumps({"pocket": "queued", "lease_id": OTHER_UUIDV7}).encode("utf-8"),
+                (
+                    "Mismatched lease_id in HTTP 200 release response: "
+                    f"expected {VALID_UUIDV7!r}, got {OTHER_UUIDV7!r}."
+                ),
+            ),
             id="mismatched-lease-id",
         ),
-        pytest.param(b"", id="empty-body"),
-        pytest.param(b"not-json", id="not-json"),
-        pytest.param(b"[]", id="json-array"),
-        pytest.param(b"\xff\xfe", id="invalid-utf8"),
         pytest.param(
-            f'{{"pocket": "queued", "lease_id": "{VALID_UUIDV7}", "x": NaN}}'.encode(),
+            _Malformed200Case(b"", "Expected JSON object", json.JSONDecodeError),
+            id="empty-body",
+        ),
+        pytest.param(
+            _Malformed200Case(b"not-json", "Expected JSON object", json.JSONDecodeError),
+            id="not-json",
+        ),
+        pytest.param(
+            _Malformed200Case(b"[]", "Expected JSON object"),
+            id="json-array",
+        ),
+        pytest.param(
+            _Malformed200Case(
+                b"\xff\xfe",
+                "Expected valid UTF-8 JSON object",
+                UnicodeDecodeError,
+            ),
+            id="invalid-utf8",
+        ),
+        pytest.param(
+            _Malformed200Case(
+                f'{{"pocket": "queued", "lease_id": "{VALID_UUIDV7}", "x": NaN}}'.encode(),
+                "Expected JSON object",
+                ValueError,
+            ),
             id="nan",
         ),
         pytest.param(
-            f'{{"pocket": "queued", "lease_id": "{VALID_UUIDV7}", "x": Infinity}}'.encode(),
+            _Malformed200Case(
+                f'{{"pocket": "queued", "lease_id": "{VALID_UUIDV7}", "x": Infinity}}'.encode(),
+                "Expected JSON object",
+                ValueError,
+            ),
             id="infinity",
         ),
         pytest.param(
-            f'{{"pocket": "queued", "lease_id": "{VALID_UUIDV7}", "x": -Infinity}}'.encode(),
+            _Malformed200Case(
+                f'{{"pocket": "queued", "lease_id": "{VALID_UUIDV7}", "x": -Infinity}}'.encode(),
+                "Expected JSON object",
+                ValueError,
+            ),
             id="neg-infinity",
         ),
     ],
@@ -1098,12 +1322,12 @@ cause| ValueError
 async def test_release_malformed_200_fails_closed_after_single_post(
     request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
-    body_bytes: bytes,
+    case: _Malformed200Case,
 ) -> None:
     """Malformed, pre-T51, or mismatched HTTP 200 `release` replies raise `ProtocolError`."""
     respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
         HTTP_OK,
-        content=body_bytes,
+        content=case.body_bytes,
     )
 
     async with PachinkoClient(BASE_URL) as client:
@@ -1112,6 +1336,11 @@ async def test_release_malformed_200_fails_closed_after_single_post(
 
     _assert_single_post(respx2_router)
     assert exc_info.value.status_code == HTTP_OK
+    assert case.expected_reason in str(exc_info.value)
+    if case.expected_cause is None:
+        assert exc_info.value.__cause__ is None
+    else:
+        assert type(exc_info.value.__cause__) is case.expected_cause
     expected = snapshot(
         {
             "pre-t51-queued-missing-lease-id": """\
