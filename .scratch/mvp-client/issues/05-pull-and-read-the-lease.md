@@ -298,10 +298,15 @@ Added after the hand-back, under [decision 0020](../../../docs/decisions/0020-in
 | — | Neon | handback, round 2 (`243b464..884deb0`) | No findings. | — |
 | SN1 | Manager | snapshots | `pull --help`, `lease --help`, and their usage errors showed `{consumer_id}` and `<int>`, where decision 0018 and `PullCliCommand` / `LeaseCliCommand` say `CONSUMER_ID` and `INT`. | fixed in `6dee5b8` after the maintainer's ruling of 2026-12-15 (explicit `metavar` values, with assertions that failed first) |
 | SN2 | Manager | snapshots | `non-canonical-base64` (`pull` and `get_lease`) and `invalid-base64` (`pull`) all failed the base64 length check, so they never reached the check they are named after. | fixed in `3f3a753` after the maintainer's ruling of 2026-12-15 (inputs are now `YWJ=` and `not valid!!!`; the assertions are unchanged) |
+| SR1 | Neon | snapshots (`5f9e733..d4b6f23`) | The usage-error tests asserted only exit 2 and the usage line, so a wrong reason would be caught by the snapshot alone. | fixed in `dc722df` (each case asserts its reason; renaming `--limit` now fails that assertion) |
+| SR2 | Astra, Neon | snapshots | The snapshot for a `limit` too long to serialise held Python's own message, which names its configurable digit limit (`PYTHONINTMAXSTRDIGITS`). | fixed in `dc722df` (snapshot removed; an assertion checks the client's own part of the message) |
+| SR3 | Astra, Neon | snapshots | The gate evidence still said that the commits after `884deb0` change this ticket only. | fixed in the hand-back commit after `dc722df` |
+| SR4 | Neon | snapshots | Thirteen lines in `tests/test_lease.py` run past 99 columns, so `just py-lint` fails (blocker). | rebutted: `just py-lint` passes, because Ruff's E501 skips lines that end in a URL. The lines were hard to read, so `dc722df` gives each request its own line |
+| SR5 | Astra | snapshots | Rich draws square box corners on legacy Windows consoles, so the help snapshots would differ there. | rebutted: CI and the gate run on Linux and macOS only |
 
 ### Gate and fail-then-pass evidence
 
-- **`just check` (manager):** exit 0 at `884deb0`, worktree unchanged: `1112 passed in 230.79s`, total coverage `98.89%`, wheel smoke verified. It also passed at `b788ec4` (`1098 passed`). It failed once, at `14eb258`, in `lint` (G1). The baseline at `c2d5923` was `683 passed`. The commits after `884deb0` change this ticket only.
+- **`just check` (manager):** exit 0 at `884deb0`, worktree unchanged: `1112 passed in 230.79s`, total coverage `98.89%`, wheel smoke verified. It also passed at `b788ec4` (`1098 passed`). It failed once, at `14eb258`, in `lint` (G1). The baseline at `c2d5923` was `683 passed`. After the snapshot commits it passed again: exit 0 at `d4b6f23`, and at `dc722df` with only this ticket edited, each `1136 passed` with total coverage `98.89%`. The commits after `dc722df` change this ticket only.
 - **`just spec-gate` (manager, inside `just check` at `884deb0`):** `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`.
 - **Local builder checks run on `b788ec4`:**
   - `.venv/bin/python scripts/spec_gate.py`: `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`
