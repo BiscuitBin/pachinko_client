@@ -32,29 +32,29 @@ One ruled change has not landed (`.scratch/mvp-client/README.md`, "Ruled, not la
 
 ## Library
 
-- [ ] The renew method returns the new `expires_at` in the type 0018 gives. The type carries milliseconds since the Unix epoch on the server's clock, and its docstring says it is not comparable with the local clock.
-- [ ] The release method returns the pocket's state, `queued` or `idle`. An unknown value, and an extra `lease_id` field (the T51 shape), are handled as 0018's drift policy says, with a test.
-- [ ] Both methods map each refusal as 0018 says, and send the lease id as 0018 decided, percent-encoded in the path by ticket 03's shared path-segment encoder.
-- [ ] Ticket 09's helper builds on these methods. Their errors are typed so that the helper can tell a refusal from a transport error and from a 408.
+- [x] The renew method returns the new `expires_at` in the type 0018 gives. The type carries milliseconds since the Unix epoch on the server's clock, and its docstring says it is not comparable with the local clock.
+- [x] The release method returns the pocket's state, `queued` or `idle`. An unknown value, and an extra `lease_id` field (the T51 shape), are handled as 0018's drift policy says, with a test. *(Overridden by decision 0018 Section 1 and Section 5 at pin `2df967e4149c31a71b515d55093835d84905494e`: `lease_id` is required, returned on `ReleaseResult(pocket, lease_id)`, and must equal the requested `lease_id`; pre-T51 omission, malformed/mismatched `lease_id`, and missing/non-string/unknown `pocket` fail closed with `ProtocolError`, while extra unknown `200` JSON fields are ignored.)*
+- [x] Both methods map each refusal as 0018 says, and send the lease id as 0018 decided, percent-encoded in the path by ticket 03's shared path-segment encoder.
+- [x] Ticket 09's helper builds on these methods. Their errors are typed so that the helper can tell a refusal from a transport error and from a 408.
 
 ## Contract and client tests
 
-- [ ] Pact interactions through the real client:
+- [x] Pact interactions through the real client:
   - renew answering `expires_at`;
-  - release answering `queued`;
-  - release answering `idle`;
+  - release answering `queued` *(overridden by decision 0018 Section 1: reply includes `"lease_id"`)*;
+  - release answering `idle` *(overridden by decision 0018 Section 1: reply includes `"lease_id"`)*;
   - `lease_not_active` and `lease_not_yours` on each route.
-- [ ] Malformed lease ids are handled as 0018 decided, with the same tests as ticket 06: refused before sending if shape-checked, or mapped from a respx2 400 if opaque. An id of the right shape that is not a valid UUIDv7 is tested as in ticket 06: sent and mapped from a respx2 409 `lease_not_active`, or refused before sending if 0018 checks the version too.
-- [ ] Each request body is exactly `{"consumer_id": "..."}`. A test asserts the decoded body on each route, so that no extra field, which the pin refuses, is ever sent.
-- [ ] respx2 tests cover a 408 on release, which is not retried. The release docstring says what a retry after a 408 can answer, as above. They also cover transport errors.
+- [x] Malformed lease ids are handled as 0018 decided, with the same tests as ticket 06: refused before sending if shape-checked, or mapped from a respx2 400 if opaque. An id of the right shape that is not a valid UUIDv7 is tested as in ticket 06: sent and mapped from a respx2 409 `lease_not_active`, or refused before sending if 0018 checks the version too.
+- [x] Each request body is exactly `{"consumer_id": "..."}`. A test asserts the decoded body on each route, so that no extra field, which the pin refuses, is ever sent.
+- [x] respx2 tests cover a 408 on release, which is not retried. The release docstring says what a retry after a 408 can answer, as above. They also cover transport errors.
 
 ## CLI
 
-- [ ] The renew and release commands print JSON and exit with the codes 0018 gives for each outcome and refusal class, with a test for each.
-- [ ] The interface controls are updated in the same change, and each stays an exact list:
+- [x] The renew and release commands print JSON and exit with the codes 0018 gives for each outcome and refusal class, with a test for each.
+- [x] The interface controls are updated in the same change, and each stays an exact list:
   - `__all__`, and the exact `__all__` assertions in `tests/test_api.py` and `scripts/wheel_smoke.py`;
-  - for each new name the CLI imports, `tach.toml` `expose`, its stated-exactly block (ticket 03), and the exact-imports assertion in `tests/test_boundaries.py`. A name only library callers use stays out of `expose`.
-  - every new module in `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES` in `scripts/wheel_smoke.py`.
+  - for each new name the CLI imports, `tach.toml` `expose`, its stated-exactly block (ticket 03), and the exact-imports assertion in `tests/test_boundaries.py`. A name only library callers use stays out of `expose`. *(No new CLI imports per decision 0018 Section 7; all three stay unchanged.)*
+  - every new module in `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES` in `scripts/wheel_smoke.py`. *(No new module added; both lists stay unchanged.)*
 
 ## Done
 
@@ -62,7 +62,7 @@ One ruled change has not landed (`.scratch/mvp-client/README.md`, "Ruled, not la
 - [ ] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
 - [ ] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Tickets 06 and 08 may land first. Re-run `just check`, then run the `handback` review, and fix or rebut each finding.
 - [ ] Fail-then-pass evidence in the hand-back: the release Pact interaction failing when the client omits `consumer_id` from the body, then passing.
-- [ ] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections.
+- [x] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections.
 
 ## Test plan
 
@@ -234,3 +234,80 @@ Every ordinary assertion comes first, with an empty `snapshot()` placed beside i
      3. Run `just spec-gate` and `just check` (worktree unchanged).
      4. Run and quote the fail-then-pass proof: the release Pact interaction failing when the client omits `consumer_id` from the body, then passing.
      5. Run the `handback` adversarial reviews (Astra + Neon) and code review; builder fixes or rebuts every finding and records every disposition in `## Hand-back`.
+
+## Hand-back
+
+### Review table
+
+| ID | Reviewer | Moment | Finding | Disposition |
+| --- | --- | --- | --- | --- |
+| DA1 | Astra | design | Add a test on both backends, for `renew` and `release`, that cancels an in-flight request via an async `respx2` `side_effect` (counting `attempts` itself, setting a `started` `anyio.Event`, bounding `sleep_forever()` inside `move_on_after(1)` and recording cancellation before re-raising) and proves cancellation propagates, `attempts == 1`, and the call never returns. | fixed in `025dc0f` (test plan) and `51f3103` (`test_inflight_cancellation_propagates_with_single_attempt` in `tests/test_renew_release.py`, using `respx2.MockRouter(assert_all_called=False, assert_all_mocked=True)` because `respx2` leaves `call_count == 0` for a cancelled call) |
+| DA2 | Astra | design | Assert exact 1 `POST` on every error case (malformed `200`s, unexpected statuses, refusals, transport errors), and add a `release` sequence test where an ambiguous first answer (`502` or malformed `200`) followed by a queued `409 lease_not_active` raises `ProtocolError` after 1 `POST`. | fixed in `025dc0f` (test plan) and `51f3103` (`_assert_single_post` across every error test and `test_release_ambiguous_first_answer_never_retries_into_queued_409` in `tests/test_renew_release.py`) |
+| DN1 | Neon | design | Fix finish order (`main` merged in first, then `just snapshots`, then `just check`); state in the plan that empty `snapshot()` teardown `ERROR`s and the two old root-help snapshots in `tests/test_cli.py` are the only non-green pytest outcomes allowed; leave Done boxes for `just check`, the reviews, and the fail-then-pass proof unticked for the manager. | fixed in `025dc0f` (test plan) and this hand-back commit (manager-owned Done boxes left unticked) |
+| DN2 | Neon | design | Pact refusal replies must use `match.type(example_message)` for `message` (as in `tests/test_publish_pact.py`) and assert `status_code`, `code`, and `message`, not only the exception class. | fixed in `025dc0f` (test plan) and `8131ff3` (all four refusal interactions in `tests/test_pact_renew_release.py`) |
+| DN3 | Neon | design | `tests/test_cli_renew_release.py` needs the autouse `plain_help_output` fixture and fixed-width `_runner()` from `tests/test_cli_pull.py`, with `prog_name="pachinko-client"`. | fixed in `025dc0f` (test plan) and `74ca2a0` (`tests/test_cli_renew_release.py`) |
+| DN4 | Neon | design | Add `inspect.signature` checks for `renew` and `release` (as `tests/test_pull.py` has for `pull`) and assert the host-suspend caveat in `RenewResult` and `renew` docstrings. | fixed in `025dc0f` (test plan), `68dc913` (`RenewResult` docstring), and `51f3103` (`PachinkoClient.renew` docstring plus `test_renew_and_release_signatures_require_lease_id_and_consumer_id` and `test_renew_result_and_renew_docstrings_document_clock_suspend_and_no_retry` in `tests/test_renew_release.py`) |
+| DN5 | Neon | design | Add an unknown refusal code and a known refusal code at the wrong HTTP status on both `renew` and `release`, each raising `ProtocolError`. | fixed in `025dc0f` (test plan) and `51f3103` (`unknown-refusal-code` and `known-code-wrong-status` rows in `test_unexpected_status_and_invalid_refusals_raise_protocol_error` in `tests/test_renew_release.py`) |
+| DN6 | Neon | design | `ReleaseWireContract` in `docs/specs/renew_release.allium` should state the same input rules as `RenewWireContract` and name missing or non-string `pocket` as `ProtocolError`. | fixed in `1e9c36d` (`docs/specs/renew_release.allium`) and `025dc0f` (test plan) |
+
+### Overridden checkboxes (decision 0018 re-pin at `2df967e`)
+
+Under `.scratch/mvp-client/README.md`'s precedence rule, [decision 0018](../../../docs/decisions/0018-mvp-client-scope.md) (Section 1 "Ticket checkboxes overridden by the re-pin" and Section 5 "Post-T51 required shapes", pin `2df967e4149c31a71b515d55093835d84905494e`) overrides this ticket's stale pre-T51 release text:
+
+- **Library checkbox 2:** `release` answers `200 {"pocket": "queued" | "idle", "lease_id": "<uuidv7>"}`. `lease_id` is required (not an extra field), is returned on `ReleaseResult(pocket: PocketFate, lease_id: LeaseId)`, and must equal the requested `lease_id`. Pre-T51 replies omitting `lease_id`, malformed or mismatched `lease_id` values, and missing, non-string, or unknown `pocket` values all fail closed with `ProtocolError`, while extra unknown JSON fields on `200` are ignored.
+- **Contract and client tests checkbox 1 (release bullets 2 and 3):** Pact release interactions for both `queued` and `idle` include `"lease_id"` in the `200` JSON body.
+- `renew` is unchanged between `6778e9b` and `2df967e`. Neither decision `0018` nor decision `0019` was edited.
+
+### Gate and fail-then-pass evidence
+
+- **`just snapshots` (manager):** `MANAGER TO RUN` (populates the empty `snapshot()` placeholders in `tests/test_renew_release.py` and `tests/test_cli_renew_release.py` and refreshes the two root-help snapshots in `tests/test_cli.py`, after bringing in `main` per DN1).
+- **`just spec-gate` (manager):** `MANAGER TO RUN` (passed at `4c71a75` with `0 errors`; re-run after `1e9c36d` is `MANAGER TO RUN`).
+- **`just check` (manager):** `MANAGER TO RUN`.
+- **Local builder checks run on `39c0b05` (Python 3.12.3 `.venv` synced from `uv.lock`):**
+  - `.venv/bin/python scripts/spec_gate.py`: `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`
+  - `.venv/bin/ruff check src tests scripts`, `.venv/bin/ruff format --check src tests scripts`, `.venv/bin/python scripts/check_py_lint.py`: exited `0` (55 files formatted, all checks passed).
+  - `.venv/bin/mypy src tests scripts`, `.venv/bin/python scripts/check_py_typecheck.py`: exited `0` (`Success: no issues found in 55 source files`).
+  - `.venv/bin/tach check`, `.venv/bin/tach check-external`, `.venv/bin/python scripts/check_boundaries.py`: exited `0` (zero edits to `tach.toml`, `docs/boundaries.md`, or `tests/test_boundaries.py`).
+  - `.venv/bin/python scripts/check_toml.py`, `.venv/bin/python scripts/secret_scan.py`, `.venv/bin/python scripts/check_lockfile.py`, `.venv/bin/python scripts/wheel_smoke.py`: all exited `0`.
+  - Targeted suites: `tests/test_api.py` (`7 passed`), `tests/test_pact_renew_release.py` (`14 passed` on both `asyncio` and `trio`), `tests/test_wheel_smoke.py -k "not just"` (`30 passed`), `tests/test_boundaries.py -k "not just and not prek"` (`38 passed, 3 deselected`), `tests/test_renew_release.py` (`292 passed`, only empty-`snapshot()` teardown `ERROR`s), `tests/test_cli_renew_release.py` (`38 passed`, only empty-`snapshot()` teardown `ERROR`s), `tests/test_cli.py` (`12 passed`, only the 2 old root-help snapshots failed).
+  - Coverage on all new code in `src/pachinko_client/__init__.py`, `_types.py` (lines 146–170), `_client.py` (lines 144–165, 630–688), and `cli.py` (lines 438–480): `100.00%` line and branch coverage.
+  - Full non-`just`/non-`prek` pytest run (`.venv/bin/pytest -k "not just and not prek"`): `1739 passed`; the only non-green outcomes were the 2 old root-help snapshots in `tests/test_cli.py`, the 318 empty-`snapshot()` teardown `ERROR`s (`280` in `tests/test_renew_release.py` + `38` in `tests/test_cli_renew_release.py`), and 6 sandbox-only tests in `tests/test_check_runner.py` (1) and `tests/test_hooks.py` (5) whose names do not contain `just`/`prek` but call `_just_bin()` / `_init_full_repo_for_gate` (no `just` installed in builder sandbox).
+
+#### Fail-then-pass proof
+
+`MANAGER TO RUN`: the release Pact interaction (`tests/test_pact_renew_release.py::test_pact_release_returns_queued_and_lease_id`) failing when the client omits `consumer_id` from the request body, then passing.
+
+### Wire facts and risks
+
+Authoritative upstream pin: `BiscuitBin/pachinko`, branch `quint-spec`, commit `2df967e4149c31a71b515d55093835d84905494e` (`2df967e`, T51 landed; decision 0018 Section 1).
+
+#### Wire facts from `docs/reference/http-api.md` at `2df967e`
+
+| Wire fact | `http-api.md` section |
+| --- | --- |
+| `POST /leases/{lease_id}/renew` with exact JSON body `{"consumer_id": "..."}` answers `200 {"expires_at": <ms>}`; unknown fields in JSON request bodies are refused with `400 bad_request` naming the field (T54) | Routes |
+| `POST /leases/{lease_id}/release` with exact JSON body `{"consumer_id": "..."}` answers `200 {"pocket": "queued", "lease_id": "<uuidv7>"}` or `{"pocket": "idle", "lease_id": "<uuidv7>"}` (post-T51); release ends the lease and reconciles the held set by each record's mark | Routes (table, `lease_id` paragraph, and lease-end paragraph) |
+| `lease_id` is a 36-character hyphenated lower-case UUIDv7 (`8-4-4-4-12`), checked first on lease routes (`400 bad_request` for malformed shape; `409 lease_not_active` for well-formed non-v7 UUIDs such as UUIDv4) | Routes, Errors |
+| Refusal check order on lease routes: (1) `400 bad_request`, (2) `409 lease_not_active`, (3) `403 lease_not_yours`; a refused action changes and extends nothing | Routes |
+| Cross-cutting refusals and 11-row `(status_code, error)` refusal map with body `{"error": "<code>", "message": "<text>"}`, including `408 request_timeout`, `413 body_too_large`, and `503 not_ready` | Errors |
+| Commands handed to the service owner before `408` or disconnect are not withdrawn; only publish promises safe retry after `408`; retrying an already-applied `release` answers `409 lease_not_active` and loses `PocketFate`, whereas retrying `renew` harmlessly extends the lease again | Routes, Request timeout, Shutdown |
+| Late `renew` or `release` applied before the service sweeps a lapse succeeds; once the lapse is applied, lease routes answer `409 lease_not_active` | Routes |
+
+#### Risks (facts not stated in `http-api.md`)
+
+| Fact relied on | Upstream source and section | Risk and mitigation |
+| --- | --- | --- |
+| `expires_at` comes from an anchored monotonic clock carrying startup wall-clock error and falling behind true wall time across a host suspend | `docs/decisions/0026-clock-model.md`, "Open point 7: the source" | Not owned by `http-api.md`. Documented explicitly in `RenewResult` and `PachinkoClient.renew` docstrings (and verified by tests) so callers never compare `expires_at` against local wall time. |
+| Canonical vocabulary for **Pocket fate** (`queued` vs `idle`) and **Lease** lifecycle (only pull, ack, nack, and renew extend a lease; release ends it) | `docs/project/terminology.md`, "The domain" ("Lease" and "Pocket fate" rows) | Vocabulary owned by `terminology.md` rather than repeated verbatim in `http-api.md`. Adopted verbatim as `PocketFate` (`QUEUED`, `IDLE`) and synced with `docs/terminology.md`. |
+
+### Spec divergence
+
+- **`docs/specs/renew_release.allium` (amended first in `90ef409` and `1e9c36d`):**
+  - `90ef409`: Amended `@guarantee ReleaseWireContract` to also name `ProtocolError` (e.g. proxy `502`/`504` after an applied release or malformed `200` body) and in-flight `ClientClosedError` (maintainer ruling R1 of 2026-12-12) alongside `408` (`RequestTimeoutError`) and post-send `TransportError`/`TransportTimeoutError` as potentially hiding an applied release.
+  - `1e9c36d` (DN6): Amended `@guarantee ReleaseWireContract` to state the same input rules as `RenewWireContract` (shape check without version or variant bits, percent-encoded `lease_id`, unencoded non-empty strict UTF-8 `consumer_id`, `InvalidArgumentError` before sending) and to name missing or non-string `pocket` values alongside unknown `pocket` values as failing closed with `ProtocolError`.
+- Sibling spec files (`client.allium`, `wire.allium`, `helper.allium`, etc.) and accepted decision records `0018` and `0019` were not edited.
+
+### Status of README's "Ruled, not landed" items for ticket 07
+
+- **T51 (`release` carrying `lease_id`):** **Already landed** at `2df967e` (PR #93) and absorbed in this ticket (`ReleaseResult(pocket, lease_id)` requires matching `lease_id`; pre-T51 replies omitting `lease_id` fail closed with `ProtocolError`).
+- **T46 (`nothing_claimed` on `pull`), T48 (signed 64-bit rank bound), T52 (named refusals, no wire change), and T60 (`PUT /records/{*name}`, key rules, `pocket_key` on `ack`/`nack`):** Still unlanded; **change nothing on `renew` or `release`**.
