@@ -37,15 +37,15 @@ Two ruled changes have not landed (`.scratch/mvp-client/README.md`, "Ruled, not 
 
 ## Library
 
-- [ ] The ack and nack methods exist with the names and result types 0018 gives. They send the request above and decode both answers.
-- [ ] Each refusal reaches the caller as its own type or value (0018). The two 409 codes are told apart by code, with a test for each.
-- [ ] The lease id is sent as 0018 decided, opaque or shape-checked, and percent-encoded in the path by ticket 03's shared path-segment encoder. If it is shape-checked, a test shows that the check accepts every id ticket 05's batch type can hold.
-- [ ] An answer with an unknown `outcome`, or with `expires_at` in place of `outcome` (the T51 shape), is handled as 0018's drift policy says, with a test.
-- [ ] The request body is exactly `consumer_id` and `record_key`. A test asserts the decoded body equals that two-key object on each route, so that no extra field, `pocket_key` included, is sent before the wire takes it. The method signatures take a pocket key or not, as 0018's drift policy decided.
+- [x] The ack and nack methods exist with the names and result types 0018 gives. They send the request above and decode both answers. *(Overridden by decision 0018 Section 1: decodes post-T51 `200 {"expires_at": <int>}` into `MarkResult(expires_at: int)`.)*
+- [x] Each refusal reaches the caller as its own type or value (0018). The two 409 codes are told apart by code, with a test for each.
+- [x] The lease id is sent as 0018 decided, opaque or shape-checked, and percent-encoded in the path by ticket 03's shared path-segment encoder. If it is shape-checked, a test shows that the check accepts every id ticket 05's batch type can hold.
+- [x] An answer with an unknown `outcome`, or with `expires_at` in place of `outcome` (the T51 shape), is handled as 0018's drift policy says, with a test. *(Overridden by decision 0018 Section 1: T51 has landed, so `{"expires_at": <int>}` succeeds while pre-T51 `{"outcome": "acked" | "nacked"}` and unknown/malformed bodies fail closed with `ProtocolError`.)*
+- [x] The request body is exactly `consumer_id` and `record_key`. A test asserts the decoded body equals that two-key object on each route, so that no extra field, `pocket_key` included, is sent before the wire takes it. The method signatures take a pocket key or not, as 0018's drift policy decided.
 
 ## Contract and client tests
 
-- [ ] Pact interactions through the real client, each with the provider state it needs:
+- [x] Pact interactions through the real client, each with the provider state it needs *(sub-items 1–3 overridden by decision 0018 Section 1: `ack`, `nack`, and repeat `ack` expect post-T51 `200 {"expires_at": <int>}`)*:
   - ack answering `acked`;
   - nack answering `nacked`;
   - a repeat ack answering `acked`;
@@ -53,27 +53,27 @@ Two ruled changes have not landed (`.scratch/mvp-client/README.md`, "Ruled, not 
   - `lease_not_yours`;
   - `record_not_held`;
   - `mark_conflict`.
-- [ ] Malformed lease ids are handled as 0018 decided, with a test:
+- [x] Malformed lease ids are handled as 0018 decided, with a test:
   - if the client checks the shape, a malformed id is refused before any request is sent, and the respx2 router records no call;
   - if the id is opaque, a respx2 route answers 400 `bad_request` and the client maps it;
   - an id of the right shape that is not a valid UUIDv7, such as a lower-case hyphenated UUIDv4: if 0018 does not check the version, it is sent, and a respx2 route answering 409 `lease_not_active` is mapped as that refusal; if 0018 checks the version too, it is refused before sending, and the respx2 router records no call. An upper-case or unhyphenated UUID is a wrong shape, answered 400, not 409.
-- [ ] respx2 tests cover a 408 that is not retried, and transport errors.
+- [x] respx2 tests cover a 408 that is not retried, and transport errors.
 
 ## CLI
 
-- [ ] The ack and nack commands print JSON and exit with the codes 0018 gives for each outcome and refusal class, with a test for each.
-- [ ] The interface controls are updated in the same change, and each stays an exact list:
+- [x] The ack and nack commands print JSON and exit with the codes 0018 gives for each outcome and refusal class, with a test for each.
+- [x] The interface controls are updated in the same change, and each stays an exact list:
   - `__all__`, and the exact `__all__` assertions in `tests/test_api.py` and `scripts/wheel_smoke.py`;
   - for each new name the CLI imports, `tach.toml` `expose`, its stated-exactly block (ticket 03), and the exact-imports assertion in `tests/test_boundaries.py`. A name only library callers use stays out of `expose`.
   - every new module in `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES` in `scripts/wheel_smoke.py`.
 
 ## Done
 
-- [ ] `just check` passes
-- [ ] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
-- [ ] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Tickets 07 and 08 may land first. Re-run `just check`, then run the `handback` review, and fix or rebut each finding.
-- [ ] Fail-then-pass evidence in the hand-back: the Pact `mark_conflict` and `record_not_held` interactions written first and failing before the nack and ack methods exist, then passing. The repeat-ack test fails if the client treats a repeat as an error.
-- [ ] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections.
+- [ ] `just check` passes *(MANAGER TO RUN)*
+- [x] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
+- [ ] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Tickets 07 and 08 may land first. Re-run `just check`, then run the `handback` review, and fix or rebut each finding. *(MANAGER TO RUN; `main` comes in by merge per manager's brief, DA4)*
+- [ ] Fail-then-pass evidence in the hand-back: the Pact `mark_conflict` and `record_not_held` interactions written first and failing before the nack and ack methods exist, then passing. The repeat-ack test fails if the client treats a repeat as an error. *(MANAGER TO RUN)*
+- [x] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections.
 
 ## Test plan
 
@@ -240,17 +240,88 @@ All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2.A
 
 | ID | Reviewer | Moment | Finding | Disposition |
 | --- | --- | --- | --- | --- |
-| DA1 | Astra | design | No test cancels a caller while `ack` or `nack` is in flight, so a client that shields the request would pass. | fixed in test plan (this commit) and Phase 2 `tests/test_ack_nack.py` (`respx2` `side_effect` with `entered`/`release`/`done` events, `CancelScope`, prompt cancellation assertion, and same-mark retry on same client) |
-| DA2 | Astra | design | Both planned `lease_id` values have standard variant bits; add an odd-variant UUID (`01960c90-7c4e-7b2a-0a1b-1234567890ab`) through `Batch` and as `LeaseId` and `str` on `ack` and `nack`. | fixed in test plan (this commit) and Phase 2 `tests/test_ack_nack.py` |
-| DA3 | Astra | design | Assert exactly one request (`call_count == 1`) for every refusal (`503` included), every malformed `200`, and every unexpected status, not only for `408` and transport errors. | fixed in test plan (this commit) and Phase 2 `tests/test_ack_nack.py` |
-| DA4 | Astra | design | Ticket says rebase while plan says merge; record that the manager's brief overrides this because a remote builder is live and force-push is forbidden. | recorded in test plan (this commit) and Hand-back process notes |
-| DN1 | Neon | design | Pact refusals pinned invented message text; use `match.type(example_message)` as `tests/test_publish_pact.py` does and assert `status_code`, `code`, and `message`. | fixed in test plan (this commit) and Phase 2 `tests/test_pact_ack_nack.py` |
-| DN2 | Neon | design | Same finding as DA2: add odd-variant UUID `01960c90-7c4e-7b2a-0a1b-1234567890ab` through `Batch`, as `LeaseId` and as `str`, on `ack` and `nack`. | fixed in test plan (this commit) and Phase 2 `tests/test_ack_nack.py` (same fix as DA2) |
-| DN3 | Neon | design | Same finding as DA3: assert `call_count == 1` on every refusal (`503` included), every malformed `200`, and every unexpected status. | fixed in test plan (this commit) and Phase 2 `tests/test_ack_nack.py` (same fix as DA3) |
-| DN4 | Neon | design | Putting `"lease"` in `ack`/`nack` help summaries masks a missing `lease` command; use `"Ack a held record."` and `"Nack a held record."` and make the `tests/test_cli.py` control drop each route command's row from real `--help`. | fixed in test plan (this commit) and Phase 2 `src/pachinko_client/cli.py` + `tests/test_cli.py` |
-| DN5 | Neon | design | `settle.allium` and planned docstrings said a repeat "extends" `expires_at` and a refused action "extends and resets nothing"; per 0018 Section 1, a repeat sets `expires_at` just as a first mark does, may answer the same value, nothing tells a repeat from a first mark, and a refused action changes and resets nothing. | fixed in `docs/specs/settle.allium` and test plan (this commit), and Phase 2 `src/pachinko_client/_client.py` docstrings |
-| DN6 | Neon | design | No test can observe whether `encode_path_segment` is called on a valid `lease_id`, because all valid UUID characters are RFC 3986 unreserved. | rebutted (confirmed by manager across the full alphabet and 20,000 IDs: encoding is a no-op on valid UUIDs; `_settle` still calls `encode_path_segment` as decision 0018 Section 4 requires, confirmed by code reading) |
-| DN7 | Neon | design | Run the `307` redirect test on both an owned client and a supplied `httpx2.AsyncClient(follow_redirects=True)`, as `test_publish_does_not_follow_307_redirect` does. | fixed in test plan (this commit) and Phase 2 `tests/test_ack_nack.py` |
-| DN8 | Neon | design | Assert empty stdout, exact stderr JSON, and `call_count == 1` for every CLI refusal, transport, and protocol case beside the snapshots; assert every `ack`/`nack` parameter is positional-or-keyword with no default. | fixed in test plan (this commit) and Phase 2 `tests/test_cli_ack_nack.py` + `tests/test_ack_nack.py` |
-| M1 | Manager | design | `04785cb` also says a same-mark retry is safe after `ProtocolError`, which R1 and 0018's retry table do not name; keep it (supported by the wire) and record it as inferred from `http-api.md`, not part of R1. | recorded in test plan (this commit) and Hand-back spec divergence section |
+| DA1 | Astra | design | No test cancels a caller while `ack` or `nack` is in flight, so a client that shields the request would pass. | fixed in `520c798` (test plan) and `a86d6d7` (`test_ack_and_nack_cancel_promptly_when_caller_scope_cancelled_in_flight` in `tests/test_ack_nack.py`: `respx2` `side_effect` with `entered`/`release`/`done` events, `CancelScope`, prompt cancellation assertion, and same-mark retry on same client) |
+| DA2 | Astra | design | Both planned `lease_id` values have standard variant bits; add an odd-variant UUID (`01960c90-7c4e-7b2a-0a1b-1234567890ab`) through `Batch` and as `LeaseId` and `str` on `ack` and `nack`. | fixed in `520c798` (test plan) and `a86d6d7` (`ODD_VARIANT_UUID` in `test_ack_and_nack_accept_every_lease_id_held_by_batch` in `tests/test_ack_nack.py`) |
+| DA3 | Astra | design | Assert exactly one request (`call_count == 1`) for every refusal (`503` included), every malformed `200`, and every unexpected status, not only for `408` and transport errors. | fixed in `520c798` (test plan) and `a86d6d7` (`route.call_count == 1` and `respx2_router.calls.call_count == 1` on every refusal, malformed 200, over-long int, and unexpected status test in `tests/test_ack_nack.py`) |
+| DA4 | Astra | design | Ticket says rebase while plan says merge; record that the manager's brief overrides this because a remote builder is live and force-push is forbidden. | recorded in `520c798` (test plan) and Process notes below |
+| DN1 | Neon | design | Pact refusals pinned invented message text; use `match.type(example_message)` as `tests/test_publish_pact.py` does and assert `status_code`, `code`, and `message`. | fixed in `520c798` (test plan) and `a86d6d7` (all four refusal interactions in `tests/test_pact_ack_nack.py` use `match.type(example_message)` and assert `status_code`, `code`, and `message`) |
+| DN2 | Neon | design | Same finding as DA2: add odd-variant UUID `01960c90-7c4e-7b2a-0a1b-1234567890ab` through `Batch`, as `LeaseId` and as `str`, on `ack` and `nack`. | fixed in `520c798` and `a86d6d7` (same fix as DA2) |
+| DN3 | Neon | design | Same finding as DA3: assert `call_count == 1` on every refusal (`503` included), every malformed `200`, and every unexpected status. | fixed in `520c798` and `a86d6d7` (same fix as DA3) |
+| DN4 | Neon | design | Putting `"lease"` in `ack`/`nack` help summaries masks a missing `lease` command; use `"Ack a held record."` and `"Nack a held record."` and make the `tests/test_cli.py` control drop each route command's row from real `--help`. | fixed in `520c798` (test plan) and `0073c98` (`ack_command` / `nack_command` docstrings in `src/pachinko_client/cli.py` and `test_help_token_check_catches_any_missing_route_command` across all 7 route commands in `tests/test_cli.py`) |
+| DN5 | Neon | design | `settle.allium` and planned docstrings said a repeat "extends" `expires_at` and a refused action "extends and resets nothing"; per 0018 Section 1, a repeat sets `expires_at` just as a first mark does, may answer the same value, nothing tells a repeat from a first mark, and a refused action changes and resets nothing. | fixed in `520c798` (`docs/specs/settle.allium` and test plan) and `a86d6d7` (`PachinkoClient.ack` / `PachinkoClient.nack` docstrings in `src/pachinko_client/_client.py` and docstring test in `tests/test_ack_nack.py`) |
+| DN6 | Neon | design | No test can observe whether `encode_path_segment` is called on a valid `lease_id`, because all valid UUID characters are RFC 3986 unreserved. | rebutted (confirmed by manager across the full alphabet and 20,000 IDs: encoding is a no-op on valid UUIDs; `_settle` in `src/pachinko_client/_client.py` still calls `encode_path_segment(coerced_lease_id.value)` as decision 0018 Section 4 requires, confirmed by code reading) |
+| DN7 | Neon | design | Run the `307` redirect test on both an owned client and a supplied `httpx2.AsyncClient(follow_redirects=True)`, as `test_publish_does_not_follow_307_redirect` does. | fixed in `520c798` (test plan) and `a86d6d7` (`test_ack_and_nack_do_not_follow_307_redirect` in `tests/test_ack_nack.py`) |
+| DN8 | Neon | design | Assert empty stdout, exact stderr JSON, and `call_count == 1` for every CLI refusal, transport, and protocol case beside the snapshots; assert every `ack`/`nack` parameter is positional-or-keyword with no default. | fixed in `520c798` (test plan), `a86d6d7` (signature check in `tests/test_ack_nack.py`), and `0073c98` (all refusal, transport, and protocol tests in `tests/test_cli_ack_nack.py`) |
+| M1 | Manager | design | `04785cb` also says a same-mark retry is safe after `ProtocolError`, which R1 and 0018's retry table do not name; keep it (supported by the wire) and record it as inferred from `http-api.md`, not part of R1. | recorded in `520c798` (test plan) and Spec divergence / Risks below |
 | M2 | Manager | design | Try `uv sync --frozen` and report whether `uv run pytest tests/test_lease.py` works in the sandbox before writing code. | answered: `uv sync --frozen` downloaded CPython 3.15.2 and installed all 57 packages; `uv run pytest tests/test_lease.py` passed (`170 passed in 1.87s`) |
+
+### Gate and fail-then-pass evidence
+
+- **`just check` (manager):** `MANAGER TO RUN`
+- **`just spec-gate` (manager, inside `just check`):** `MANAGER TO RUN` (passed at `0163e1f` with 0 errors; local run at `3055e6b` below)
+- **Local builder checks run on `3055e6b` (sandbox lacks `just` and `prek` hook caches):**
+  - `uv run --frozen python scripts/secret_scan.py`: `gitleaks (secrets)` and `detect private key` passed.
+  - `uv lock --check --offline` and `uv run --frozen python scripts/check_lockfile.py`: passed (`Resolved 60 packages`).
+  - `uv run --frozen ruff check .`, `uv run --frozen ruff format --check .`, `uv run --frozen python scripts/check_py_lint.py`: `All checks passed!`, `55 files already formatted`.
+  - `uv run --frozen mypy` and `uv run --frozen python scripts/check_py_typecheck.py`: `Success: no issues found in 55 source files`.
+  - `uv run --frozen --offline tach check`, `tach check-external`, `scripts/check_boundaries.py`: `All modules validated!`, `All external dependencies validated!`.
+  - `uv run --frozen python scripts/check_toml.py`: passed.
+  - `UV_OFFLINE=1 uv run --frozen python scripts/spec_gate.py`: `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`.
+  - `uv run --frozen python scripts/wheel_smoke.py`: passed (`sdist`, `api`, `cli` probes verified); `uv run --frozen pytest tests/test_wheel_smoke.py -k "not just"`: `31 passed in 36.88s`.
+  - `uv run --frozen coverage run --rcfile=.coveragerc -m pytest --inline-snapshot=disable` across all 20 client, CLI, Pact, and snapshot suites (`tests/test_api.py`, `test_async.py`, `test_client.py`, `test_codecs.py`, `test_refusals.py`, `test_respx2.py`, `test_pact.py`, `test_publish.py`, `test_publish_pact.py`, `test_pull.py`, `test_lease.py`, `test_pact_lease.py`, `test_ack_nack.py`, `test_pact_ack_nack.py`, `test_cli.py`, `test_cli_probes.py`, `test_cli_publish.py`, `test_cli_pull.py`, `test_cli_ack_nack.py`, `test_snapshot_views.py`): `1593 passed in 40.41s`, total line+branch coverage `98.99%` (`100%` on all new lines and branches in `_types.py`, `__init__.py`, `_client.py`, and `cli.py`).
+  - `uv run --frozen pytest tests/test_boundaries.py tests/test_copyright.py tests/test_policy_checks.py tests/test_specs.py -k "not just and not prek"`: `96 passed, 9 deselected in 115.27s`.
+
+#### Fail-then-pass proofs
+
+`MANAGER TO RUN`
+
+1. **Pact `mark_conflict` and `record_not_held` written first:** `tests/test_pact_ack_nack.py::test_pact_nack_mark_conflict_refusal` and `tests/test_pact_ack_nack.py::test_pact_ack_record_not_held_refusal` failing before `PachinkoClient.nack` and `PachinkoClient.ack` exist, then passing.
+2. **Repeat `ack` and repeat `nack`:** `tests/test_ack_nack.py::test_repeat_ack_and_nack_through_one_client_both_return_mark_result` failing if the client treats a repeat mark as an error, then passing.
+3. **Whole-token help check (`ack` not masked by `nack`):** `tests/test_cli.py::test_help_token_check_catches_any_missing_route_command` and `tests/test_wheel_smoke.py::test_smoke_fails_when_help_lists_nack_without_ack`.
+
+### Wire facts and risks
+
+Authoritative upstream pin: `BiscuitBin/pachinko`, branch `quint-spec`, commit `2df967e4149c31a71b515d55093835d84905494e` (`2df967e`, T51 landed; decision 0018 Section 1).
+
+#### Wire facts from `docs/reference/http-api.md` at `2df967e`
+
+| Wire fact | `http-api.md` section |
+| --- | --- |
+| `POST /leases/{lease_id}/ack` and `POST /leases/{lease_id}/nack` each take exact JSON body `{"consumer_id": "...", "record_key": "..."}`; unknown fields (including `pocket_key` before T60) are refused with `400 bad_request` (T54) | Routes |
+| Both routes answer `200 {"expires_at": <int>}` (`at + --lease-ttl-ms`, where `at = max(clock, queue.latest)`); pre-T51 `{"outcome": "acked" | "nacked"}` is superseded by T51 | Routes (table and mark paragraph) |
+| First mark stands: a repeat `ack` or `nack` sets `expires_at` to `at + --lease-ttl-ms` just as a first mark does and answers that `expires_at`, changing nothing else; a repeat may answer the same `expires_at`, and nothing in the answer tells a repeat from a first mark; the opposite mark is refused with `409 mark_conflict` | Routes (mark paragraph) |
+| Refusal check order: (1) `400 bad_request` (`lease_id` shape `8-4-4-4-12` lower-case hex UUID checked first, or invalid JSON/unknown field), (2) `409 lease_not_active` (ended or never-existed lease, including valid-shape non-v7 UUIDs such as UUIDv4), (3) `403 lease_not_yours`, (4) `404 record_not_held`, (5) `409 mark_conflict`; a refused action changes and resets nothing | Routes, Errors |
+| Cross-cutting refusals and 11-row `(status_code, error)` refusal map with body `{"error": "<code>", "message": "<text>"}`, including `413 body_too_large`, `408 request_timeout`, and `503 not_ready` | Errors |
+| Commands handed to the owner before `408` or disconnect are not withdrawn; during shutdown routes answer `503 not_ready` once the owner stops | Request timeout, Shutdown |
+
+#### Risks (facts not stated in `http-api.md`)
+
+| Fact relied on | Upstream source and section | Risk and mitigation |
+| --- | --- | --- |
+| `expires_at` comes from an anchored monotonic clock carrying startup wall-clock error and falling behind true wall time across a host suspend | `docs/decisions/0026-clock-model.md`, "Open point 7: the source" | Not owned by `http-api.md`. Documented explicitly on `MarkResult`, `PachinkoClient.ack`, and `PachinkoClient.nack` so callers never compare `expires_at` with local wall time. |
+| Pinned service accepts empty `record_key` (via batch publish), while unlanded T60 will add `pocket_key` to `ack`/`nack` and key rules | `tickets/T60-record-names-and-put-route.md`, "Context" and "What exists today" | Router/implementation detail, not an `http-api.md` guarantee. `ack` and `nack` accept empty `record_key` in both library and CLI so held empty-key records can be settled, and omit `pocket_key` until T60 lands. |
+| Exact set of operations that extend a lease (`pull`, `ack`, `nack`, `renew`) | `docs/project/terminology.md`, "The domain" ("Lease" row) | Stated in `terminology.md` alongside `http-api.md` ("Routes", mark paragraph). |
+| Same-mark retry safety after `ProtocolError` (e.g. proxy `502`/`504` after the service applied the mark, or a malformed `200` body) | Inferred from `http-api.md` ("Routes", mark paragraph: a repeat sets `expires_at` and changes nothing else); not part of R1 or decision 0018's retry table (M1) | Kept in `docs/specs/settle.allium` (`04785cb`) and docstrings because the wire supports safe same-mark repeats fenced to `lease_id`, while noting `409 lease_not_active` after lease end is non-conclusive. |
+
+### Spec divergence and decision 0018 overrides
+
+- **Stale ticket 06 passages overridden by decision 0018 Section 1 (re-pin from `6778e9b` to `2df967e`, T51 landed):**
+  - Wire summary lines 11–12 and 25 (`200 {"expires_at": <int>}` replaces `200 {"outcome": "acked" | "nacked"}`).
+  - Library bullets 1 and 4 (`ack` and `nack` return `MarkResult(expires_at: int)`; pre-T51 `{"outcome": "acked" | "nacked"}` fails closed with `ProtocolError`).
+  - Contract bullets 1–3 (Pact interactions for `ack`, `nack`, and repeat `ack` expect `200 {"expires_at": <int>}`).
+  - T60 remains unlanded at `2df967e`: signatures are `ack(lease_id, consumer_id, record_key)` and `nack(lease_id, consumer_id, record_key)` with exact two-key body `{"consumer_id", "record_key"}` (no `pocket_key`).
+- **`docs/specs/settle.allium` amendments (landed first on this branch):**
+  - `04785cb`: Amended `AckAndNackWireContract` to also name `ClientClosedError` (in-flight client close, per maintainer ruling R1 of 2026-12-12) and `ProtocolError` (M1: inferred from `http-api.md` because a repeat changes only `expires_at`, not part of R1 or decision 0018's retry table) alongside `408` and transport failures as hiding a mark that may have landed, with safe same-mark retry using a working client.
+  - `520c798`: Amended `AckAndNackWireContract` and `SettleRefusalCheckOrder` (DN5) so a repeat sets `expires_at` just as a first mark does, may answer the same value, and returns `MarkResult` with nothing telling a repeat from a first mark, and a refused action changes and resets nothing.
+- Accepted decision records `0018` and `0019` were not edited.
+
+### Status of README's "Ruled, not landed" items for ticket 06
+
+- **T51 (0025 answers on `ack`/`nack`/`release`):** **Already landed** at `2df967e` (PR #93) and absorbed here (`200 {"expires_at": <int>}` -> `MarkResult`; pre-T51 `{"outcome": "acked" | "nacked"}` fails closed with `ProtocolError`).
+- **T60 (`PUT /records/{*name}`, key rules, `InvalidRecordName`, `pocket_key` on `ack`/`nack`):** **Still unlanded — the ONLY item ticket 06 must absorb at the next re-pin.** Until T60 lands, `ack` and `nack` omit `pocket_key` (because T54 refuses unknown fields with `400 bad_request`) and accept empty `record_key`.
+- **T46 (`nothing_claimed` on `pull`), T48 (signed 64-bit `rank`), and T52 (named refusals in spec/library/double):** Still unlanded; **change nothing on `ack` and `nack`** (T46 affects `pull` only; T48 affects publish `rank`; T52 keeps the refusal JSON envelope and 11-row status map unchanged).
+
+### Process notes
+
+- **Merge vs. rebase (DA4):** Ticket 06's Done bullet says rebase onto `main`, whereas the manager's brief overrides that with merge because a remote builder is live and force-push is forbidden.
+- **Reviews:** `design` at `0163e1f` by Astra (DA1–DA4), Neon (DN1–DN8), and manager (M1–M2); `handback` review `MANAGER TO RUN`.
