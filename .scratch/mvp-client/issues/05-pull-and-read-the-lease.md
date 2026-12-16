@@ -238,7 +238,7 @@ All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2`,
 
 ### Inline snapshots (maintainer request, 2026-12-15)
 
-Added after the hand-back, under [decision 0020](../../../docs/decisions/0020-inline-snapshots.md). Every assertion above stays, and the snapshots sit beside them. The setup and `tests/snapshot_views.py` come unchanged from ticket 04's setup commit.
+Added after the hand-back, under [decision 0020](../../../docs/decisions/0020-inline-snapshots.md). Every assertion above stays, and the snapshots sit beside them. The setup and `tests/snapshot_views.py` are ticket 04's, unchanged, as they stand at its `414b0a8`.
 
 - **`tests/test_cli_pull.py`:** a transcript of every command run. New tests cover `pull --help`, `lease --help`, a missing consumer id on each command, and a non-integer `--limit`.
 - **`tests/test_pull.py` and `tests/test_lease.py`:** requests sent, decoded results, and every error's class, message, fields, and cause. The lost-batch tests show the pull, its error, and the lease read as one sequence.
@@ -307,7 +307,7 @@ Added after the hand-back, under [decision 0020](../../../docs/decisions/0020-in
 
 ### Gate and fail-then-pass evidence
 
-- **`just check` (manager):** exit 0 at `884deb0`, worktree unchanged: `1112 passed in 230.79s`, total coverage `98.89%`, wheel smoke verified. It also passed at `b788ec4` (`1098 passed`). It failed once, at `14eb258`, in `lint` (G1). The baseline at `c2d5923` was `683 passed`. After the snapshot commits it passed again: exit 0 at `d4b6f23`, and at `dc722df` with only this ticket edited, each `1136 passed` with total coverage `98.89%`. The commits after `dc722df` change this ticket only.
+- **`just check` (manager):** exit 0 at `884deb0`, worktree unchanged: `1112 passed in 230.79s`, total coverage `98.89%`, wheel smoke verified. It also passed at `b788ec4` (`1098 passed`). It failed once, at `14eb258`, in `lint` (G1). The baseline at `c2d5923` was `683 passed`. After the snapshot commits it passed again: exit 0 at `d4b6f23`, and at `dc722df` with only this ticket edited, each `1136 passed`. With the final snapshot setup it passed at `09198af`: exit 0, `1150 passed in 263.61s`, total coverage `98.89%`, worktree unchanged. The commits after `09198af` change this ticket only.
 - **`just spec-gate` (manager, inside `just check` at `884deb0`):** `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`.
 - **Local builder checks run on `b788ec4`:**
   - `.venv/bin/python scripts/spec_gate.py`: `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`
@@ -350,7 +350,7 @@ For HN2, each of the seven fields was given a permissive default in the decoder 
 - **`just snapshots` updates only those entries:** it exited 0 and changed four lines. With the code restored, it changed nothing.
 - **Assertions still decide:** with the no-pocket exit code changed from 4 to 7, `just snapshots` exited 1 on `assert result.exit_code == EXIT_NO_POCKET`.
 - **No assertion lost:** `git diff 5f9e733 6dee5b8` removes no `assert` line from the three files. The `pytest.raises` lines it changes only gain `as exc_info`.
-- **Same output everywhere tried:** the three files and `tests/test_snapshot_views.py` gave `441 passed` on Python 3.11, 3.14, and 3.15, each with a plain environment, with `GITHUB_ACTIONS=true`, and with `COLUMNS=41 TERMINAL_WIDTH=37 FORCE_COLOR=1`.
+- **Same output everywhere tried:** the three files and `tests/test_snapshot_views.py` gave `441 passed` on Python 3.11, 3.14, and 3.15, each with a plain environment, with `GITHUB_ACTIONS=true`, and with `COLUMNS=41 TERMINAL_WIDTH=37 FORCE_COLOR=1`. At `09198af` the same runs, and one with `PYTHONINTMAXSTRDIGITS=4500`, gave `455 passed` each.
 
 ### Wire facts and risks
 
