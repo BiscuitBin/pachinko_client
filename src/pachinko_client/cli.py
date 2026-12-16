@@ -24,6 +24,7 @@ from pachinko_client import (
     LeaseNotActiveError,
     LeaseNotYoursError,
     MarkConflictError,
+    NoPocket,
     NotReadyError,
     PachinkoClient,
     PachinkoError,
@@ -37,6 +38,7 @@ from pachinko_client import (
     TransportError,
     TransportTimeoutError,
     __version__,
+    encode_payload,
 )
 
 app = typer.Typer(name="pachinko-client", no_args_is_help=True, add_completion=False)
@@ -47,6 +49,8 @@ class _DataOutcome(Enum):
 
     OK = "ok"
     NOT_READY = "not_ready"
+    NO_POCKET = "no_pocket"
+    NO_LEASE = "no_lease"
 
 
 _INTERNAL_ERROR_EXIT_CODE: int = 1
@@ -55,6 +59,8 @@ ERROR_EXIT_CODES: dict[type[PachinkoError] | _DataOutcome, int] = {
     _DataOutcome.OK: 0,
     InvalidArgumentError: 2,
     _DataOutcome.NOT_READY: 3,
+    _DataOutcome.NO_POCKET: 4,
+    _DataOutcome.NO_LEASE: 5,
     TransportError: 10,
     TransportTimeoutError: 11,
     ProtocolError: 12,
@@ -348,5 +354,82 @@ def publish_command(
     async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
         outcome = await client.publish(pocket_key, record_key, rank, payload)
         return {"outcome": outcome.value}, _DataOutcome.OK
+
+    _run_client_command(ctx, _op)
+
+
+@app.command("pull")
+def pull_command(
+    ctx: typer.Context,
+    consumer_id: Annotated[
+        str,
+        typer.Argument(metavar="CONSUMER_ID", help="Consumer identifier."),
+    ],
+    *,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", metavar="INT", help="Maximum number of records to pull."),
+    ] = 1,
+) -> None:
+    """Pull a batch of records for a consumer."""
+
+    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
+        result = await client.pull(consumer_id, limit)
+        if isinstance(result, NoPocket):
+            return {"outcome": "no_pocket"}, _DataOutcome.NO_POCKET
+        return (
+            {
+                "outcome": "batch",
+                "lease_id": result.lease_id.value,
+                "pocket_key": result.pocket_key,
+                "expires_at": result.expires_at,
+                "records": [
+                    {
+                        "record_key": record.record_key,
+                        "rank": record.rank,
+                        "payload": encode_payload(record.payload),
+                    }
+                    for record in result.records
+                ],
+            },
+            _DataOutcome.OK,
+        )
+
+    _run_client_command(ctx, _op)
+
+
+@app.command("lease")
+def lease_command(
+    ctx: typer.Context,
+    consumer_id: Annotated[
+        str,
+        typer.Argument(metavar="CONSUMER_ID", help="Consumer identifier."),
+    ],
+) -> None:
+    """Read a consumer's active lease without extending it."""
+
+    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
+        lease = await client.get_lease(consumer_id)
+        if lease is None:
+            return {"lease": None}, _DataOutcome.NO_LEASE
+        return (
+            {
+                "lease": {
+                    "lease_id": lease.lease_id.value,
+                    "pocket_key": lease.pocket_key,
+                    "expires_at": lease.expires_at,
+                    "records": [
+                        {
+                            "record_key": record.record_key,
+                            "rank": record.rank,
+                            "payload": encode_payload(record.payload),
+                            "mark": record.mark.value,
+                        }
+                        for record in lease.records
+                    ],
+                }
+            },
+            _DataOutcome.OK,
+        )
 
     _run_client_command(ctx, _op)

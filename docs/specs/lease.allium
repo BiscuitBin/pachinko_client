@@ -176,9 +176,12 @@ surface LeaseLibrarySurface {
         -- `POST /consumers/{consumer_id}/pull` with exact JSON body
         -- `{"limit": <int>}` and no extra fields. `consumer_id` is a non-empty
         -- strict-UTF-8 string percent-encoded as a path segment; `limit` is an
-        -- integer `>= 0` (booleans, non-integers, and `limit < 0` raise
-        -- `InvalidArgumentError` before sending; `limit == 0` is always sent;
-        -- no client-side upper cap is applied). HTTP `200` with
+        -- integer `>= 0` (booleans, non-integers, `limit < 0`, and integers
+        -- Python cannot serialize to JSON because they exceed the int-to-str
+        -- digit limit raise `InvalidArgumentError` before sending, chained
+        -- from the `ValueError` in the serialization case; `limit == 0` is
+        -- always sent; no numeric upper cap is applied, so values such as
+        -- `2**100` are still sent). HTTP `200` with
         -- `{"outcome": "batch", "lease_id", "pocket_key", "expires_at", "records": [{"record_key", "rank", "payload"}]}`
         -- returns `Batch` (oldest first, payloads decoded from canonical base64
         -- to bytes, signed 64-bit ranks, shape-checked `LeaseId`, non-negative
@@ -200,12 +203,15 @@ surface LeaseLibrarySurface {
 
     @guarantee PullRecoverFirstRule
         -- `pull` is not safe to retry blindly: `PullTimeoutError` (`408`), any
-        -- `TransportError` or `TransportTimeoutError`, and `ProtocolError`
-        -- (such as a proxy `502`/`504` after the service applied the pull, or a
-        -- malformed `200` batch body) may hide an already-granted lease and
-        -- held records that are not handed out again under that lease. Callers
-        -- must call `get_lease(consumer_id)` first before pulling again. Two
-        -- callers sending the same `consumer_id` share one lease.
+        -- `TransportError` or `TransportTimeoutError`, `ProtocolError` (such as
+        -- a proxy `502`/`504` after the service applied the pull, or a
+        -- malformed `200` batch body), and `ClientClosedError` (when an owned
+        -- or caller-supplied HTTP client is closed while `pull` is in flight,
+        -- per maintainer ruling R1 of 2026-12-12) may each hide an
+        -- already-granted lease and held records that are not handed out again
+        -- under that lease. Callers must call `get_lease(consumer_id)` with a
+        -- working client before pulling again. Two callers sending the same
+        -- `consumer_id` share one lease.
 
     @guarantee GetLeaseWireContract
         -- `PachinkoClient.get_lease(consumer_id) -> Lease | None` sends

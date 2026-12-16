@@ -49,6 +49,7 @@ expose = [
   "LeaseNotActiveError",
   "LeaseNotYoursError",
   "MarkConflictError",
+  "NoPocket",
   "NotReadyError",
   "PachinkoClient",
   "PachinkoError",
@@ -62,6 +63,7 @@ expose = [
   "TransportError",
   "TransportTimeoutError",
   "__version__",
+  "encode_payload",
 ]
 
 [rules]

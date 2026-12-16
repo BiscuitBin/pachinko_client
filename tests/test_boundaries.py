@@ -42,6 +42,7 @@ EXPECTED_CLI_EXPORTS: list[str] = [
     "LeaseNotActiveError",
     "LeaseNotYoursError",
     "MarkConflictError",
+    "NoPocket",
     "NotReadyError",
     "PachinkoClient",
     "PachinkoError",
@@ -55,6 +56,7 @@ EXPECTED_CLI_EXPORTS: list[str] = [
     "TransportError",
     "TransportTimeoutError",
     "__version__",
+    "encode_payload",
 ]
 
 

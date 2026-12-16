@@ -1,12 +1,13 @@
 # Copyright 2026 Steven Cutting
 # SPDX-License-Identifier: Apache-2.0
-"""Public timeout, probe, and publish result types for pachinko_client."""
+"""Public timeout, probe, publish, pull, and lease result types for pachinko_client."""
 
 import math
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Literal
+from typing import Literal, TypeAlias
 
+from pachinko_client._codecs import LeaseId
 from pachinko_client._errors import InvalidArgumentError
 
 
@@ -75,3 +76,68 @@ class PublishOutcome(StrEnum):
     NEW_KEY = "new_key"
     SUPERSEDED = "superseded"
     STALE = "stale"
+
+
+class Mark(StrEnum):
+    """What a consumer has said of a held record under its lease."""
+
+    UNSETTLED = "unsettled"
+    ACKED = "acked"
+    NACKED = "nacked"
+
+
+@dataclass(frozen=True, slots=True)
+class PulledRecord:
+    """One record handed out by `PachinkoClient.pull()` (carries no mark)."""
+
+    record_key: str
+    rank: int
+    payload: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class Batch:
+    """Batch reply returned by `PachinkoClient.pull()`.
+
+    `expires_at` is milliseconds since the Unix epoch on the service's anchored monotonic
+    clock; it is not comparable with the local wall clock and falls behind wall time across
+    a host suspend.
+    """
+
+    lease_id: LeaseId
+    pocket_key: str
+    expires_at: int
+    records: tuple[PulledRecord, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class NoPocket:
+    """Data reply returned by `PachinkoClient.pull()` when no queued pocket is available."""
+
+
+PullResult: TypeAlias = Batch | NoPocket
+
+
+@dataclass(frozen=True, slots=True)
+class HeldRecord:
+    """One record in a lease's held set returned by `PachinkoClient.get_lease()`."""
+
+    record_key: str
+    rank: int
+    payload: bytes
+    mark: Mark
+
+
+@dataclass(frozen=True, slots=True)
+class Lease:
+    """Active lease snapshot returned by `PachinkoClient.get_lease()`.
+
+    `expires_at` is milliseconds since the Unix epoch on the service's anchored monotonic
+    clock; it is not comparable with the local wall clock and falls behind wall time across
+    a host suspend.
+    """
+
+    lease_id: LeaseId
+    pocket_key: str
+    expires_at: int
+    records: tuple[HeldRecord, ...]
