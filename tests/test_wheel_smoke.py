@@ -591,7 +591,7 @@ def test_smoke_strips_hostile_proxy_env_vars_for_probe(
         "no_proxy": "127.0.0.1",
         "PACHINKO_BASE_URL": "http://ambient-shell.invalid",
     }
-    help_line = "--version --base-url --timeout --trust-env healthz readyz"
+    help_line = "--version --base-url --timeout --trust-env healthz publish readyz"
     forbidden_tuple = repr(tuple(hostile_vars))
     canary_cli = (
         "import importlib.metadata\n"
@@ -656,7 +656,7 @@ def test_smoke_fails_when_probe_exits_zero_or_writes_stdout(
 ) -> None:
     """A wheel whose `healthz` probe exits 0 or writes to stdout fails the CLI smoke check."""
     _dist_dir, wheel, _sdist = built_dist
-    help_line = "--version --base-url --timeout --trust-env healthz readyz"
+    help_line = "--version --base-url --timeout --trust-env healthz publish readyz"
     fake_cli = (
         "import importlib.metadata\n"
         "import sys\n"

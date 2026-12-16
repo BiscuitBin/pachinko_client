@@ -2,11 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Command-line interface for pachinko-client."""
 
+import io
 import json
+import os
+import sys
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
-from typing import Annotated
+from pathlib import Path
+from typing import Annotated, BinaryIO
 
 import anyio
 import typer
@@ -261,5 +266,87 @@ def readyz_command(ctx: typer.Context) -> None:
         if status.ready:
             return {"ready": True}, _DataOutcome.OK
         return {"ready": False, "message": status.message}, _DataOutcome.NOT_READY
+
+    _run_client_command(ctx, _op)
+
+
+def _read_stdin_bytes(buffer: BinaryIO) -> bytes:
+    """Read binary stdin to end of file, refusing a non-blocking stream.
+
+    On a non-blocking stream `buffer.read()` stops at the first gap, so a cut payload would be
+    published as if it were whole.
+    """
+    with suppress(io.UnsupportedOperation):
+        if sys.platform != "win32" and not os.get_blocking(buffer.fileno()):
+            msg = "Cannot read payload from '-': stdin is non-blocking; pass a file instead."
+            raise InvalidArgumentError(msg)
+    return buffer.read()
+
+
+def _read_payload_bytes(payload_file: str) -> bytes:
+    """Read raw payload bytes from `payload_file`, or binary stdin when `payload_file == '-'`."""
+    stdin = sys.stdin if payload_file == "-" else None
+    if payload_file == "-" and stdin is None:
+        msg = "Cannot read payload from '-': stdin is closed."
+        raise InvalidArgumentError(msg)
+    try:
+        if stdin is not None:
+            return _read_stdin_bytes(stdin.buffer)
+        return Path(payload_file).read_bytes()
+    except (OSError, ValueError) as exc:
+        reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+        msg = f"Cannot read payload from {payload_file!r}: {reason}"
+        raise InvalidArgumentError(msg) from exc
+
+
+@app.command("publish")
+def publish_command(
+    ctx: typer.Context,
+    pocket_key: Annotated[
+        str,
+        typer.Argument(metavar="POCKET_KEY", help="Pocket key to publish into."),
+    ],
+    record_key: Annotated[
+        str,
+        typer.Argument(metavar="RECORD_KEY", help="Record key within the pocket."),
+    ],
+    *,
+    rank: Annotated[
+        int,
+        typer.Option("--rank", metavar="INT", help="Signed 64-bit integer rank."),
+    ],
+    payload_file: Annotated[
+        str,
+        typer.Option(
+            "--payload-file",
+            metavar="PATH",
+            help=(
+                "File path to read raw payload bytes from, or '-' for binary stdin. "
+                "For large payloads on slow links, pass the root --timeout option before the "
+                "command (e.g. `pachinko-client --timeout 60 publish ...`): it sets every HTTP "
+                "phase, including the whole-upload write timeout, and a value below 35 s also "
+                "lowers the 35 s read timeout sitting above the service's default 30 s request "
+                "timeout."
+            ),
+        ),
+    ] = "-",
+) -> None:
+    """Publish one record to a pocket.
+
+    The default write timeout (10 s) covers the whole JSON upload, not an idle stall. For large
+    payloads on slow links, pass the root `--timeout` option before the command (for example
+    `pachinko-client --timeout 60 publish ...`); it sets every HTTP phase, and a value below 35 s
+    also lowers the 35 s read timeout sitting above the service's default 30 s request timeout.
+    """
+    _require_cli_options(ctx)
+    try:
+        payload = _read_payload_bytes(payload_file)
+    except InvalidArgumentError as exc:
+        _write_json_stderr(_format_error_payload(exc))
+        raise typer.Exit(code=ERROR_EXIT_CODES[InvalidArgumentError]) from exc
+
+    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
+        outcome = await client.publish(pocket_key, record_key, rank, payload)
+        return {"outcome": outcome.value}, _DataOutcome.OK
 
     _run_client_command(ctx, _op)

@@ -1,6 +1,6 @@
 # Copyright 2026 Steven Cutting
 # SPDX-License-Identifier: Apache-2.0
-"""Async HTTP client lifecycle, transport error mapping, and probe methods."""
+"""Async HTTP client lifecycle, transport error mapping, and route methods."""
 
 import socket
 from collections.abc import Mapping
@@ -13,6 +13,13 @@ import anyio
 import anyio.lowlevel
 import httpx2
 
+from pachinko_client._codecs import (
+    encode_path_segment,
+    encode_payload,
+    parse_json_object,
+    validate_identifier,
+    validate_rank,
+)
 from pachinko_client._errors import (
     ClientClosedError,
     InvalidArgumentError,
@@ -28,6 +35,7 @@ from pachinko_client._types import (
     DEFAULT_TIMEOUT,
     ClientTimeout,
     HealthStatus,
+    PublishOutcome,
     ReadinessStatus,
 )
 
@@ -399,6 +407,41 @@ class PachinkoClient:
         if response.status_code == HTTPStatus.SERVICE_UNAVAILABLE:
             refusal = decode_refusal(response.status_code, response.content)
             return ReadinessStatus(ready=False, message=refusal.message)
+        raise self._decode_refusal(response)
+
+    async def publish(
+        self,
+        pocket_key: str,
+        record_key: str,
+        rank: int,
+        payload: bytes,
+    ) -> PublishOutcome:
+        """Publish one record via `PUT /pockets/{pocket_key}/records/{record_key}`.
+
+        The client never retries automatically. Retrying after `RequestTimeoutError` (HTTP 408),
+        `TransportError`, or `TransportTimeoutError` is safe, because a publish that timed out may
+        still have been applied; a later `PublishOutcome.STALE` or `EqualRankError` shows that the
+        rank or a higher one is stored, not that the first attempt landed. Note that
+        `ClientTimeout.write` covers the whole JSON upload (not just an idle stall), so a large
+        payload on a slow link that hits the write timeout will fail again on retry unless the
+        caller passes a larger `ClientTimeout(write=...)`. HTTP 409 `equal_rank` raises
+        `EqualRankError` whatever the payload.
+        """
+        self._active_http_client()
+        encoded_pocket = encode_path_segment(validate_identifier(pocket_key, field="pocket_key"))
+        encoded_record = encode_path_segment(validate_identifier(record_key, field="record_key"))
+        body = {
+            "rank": validate_rank(rank),
+            "payload": encode_payload(payload),
+        }
+        response = await self._request(
+            "PUT",
+            f"/pockets/{encoded_pocket}/records/{encoded_record}",
+            json_body=body,
+        )
+        if response.status_code == HTTPStatus.OK:
+            reader = parse_json_object(response.content, status_code=response.status_code)
+            return reader.require_enum("outcome", PublishOutcome)
         raise self._decode_refusal(response)
 
 

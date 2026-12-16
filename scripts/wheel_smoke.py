@@ -43,6 +43,7 @@ EXPECTED_PUBLIC_ALL: list[str] = [
     "PachinkoError",
     "PayloadTooLargeError",
     "ProtocolError",
+    "PublishOutcome",
     "PullTimeoutError",
     "ReadinessStatus",
     "RecordNotHeldError",
@@ -113,6 +114,7 @@ REQUIRED_PACKAGE_FILES = frozenset(
 CLI_ONLY_MODULES = frozenset({"typer", "click", "rich"})
 DEV_ONLY_MODULES = (
     "pytest",
+    "inline_snapshot",
     "mypy",
     "ruff",
     "coverage",
@@ -578,6 +580,7 @@ def _run_cli_checks(venv_dir: Path, repo_root: Path) -> str:
         "--timeout",
         "--trust-env",
         "healthz",
+        "publish",
         "readyz",
     )
     missing_tokens = [tok for tok in required_help_tokens if tok not in help_proc.stdout]
