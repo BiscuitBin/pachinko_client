@@ -1,6 +1,6 @@
 # Copyright 2026 Steven Cutting
 # SPDX-License-Identifier: Apache-2.0
-"""Public timeout, probe, publish, pull, and lease result types for pachinko_client."""
+"""Public timeout, probe, publish, pull, lease, renew, and release types for pachinko_client."""
 
 import math
 from dataclasses import dataclass
@@ -141,3 +141,30 @@ class Lease:
     pocket_key: str
     expires_at: int
     records: tuple[HeldRecord, ...]
+
+
+class PocketFate(StrEnum):
+    """Whether a released pocket still has queued or deferred records (`queued`) or goes `idle`."""
+
+    QUEUED = "queued"
+    IDLE = "idle"
+
+
+@dataclass(frozen=True, slots=True)
+class RenewResult:
+    """Result returned by `PachinkoClient.renew()`.
+
+    `expires_at` is milliseconds since the Unix epoch on the service's anchored monotonic
+    clock; it is not comparable with the local wall clock and falls behind wall time across
+    a host suspend.
+    """
+
+    expires_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseResult:
+    """Result returned by `PachinkoClient.release()` carrying pocket fate and ended lease id."""
+
+    pocket: PocketFate
+    lease_id: LeaseId

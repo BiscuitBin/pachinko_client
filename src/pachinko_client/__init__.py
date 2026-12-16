@@ -36,10 +36,13 @@ from pachinko_client._types import (
     Lease,
     Mark,
     NoPocket,
+    PocketFate,
     PublishOutcome,
     PulledRecord,
     PullResult,
     ReadinessStatus,
+    ReleaseResult,
+    RenewResult,
 )
 
 __version__: str = _version("pachinko-client")
@@ -66,6 +69,7 @@ __all__ = [
     "PachinkoClient",
     "PachinkoError",
     "PayloadTooLargeError",
+    "PocketFate",
     "ProtocolError",
     "PublishOutcome",
     "PullResult",
@@ -74,6 +78,8 @@ __all__ = [
     "ReadinessStatus",
     "RecordNotHeldError",
     "RefusalError",
+    "ReleaseResult",
+    "RenewResult",
     "RequestTimeoutError",
     "TooManyRowsError",
     "TransportError",
