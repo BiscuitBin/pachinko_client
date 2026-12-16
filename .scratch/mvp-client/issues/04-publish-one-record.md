@@ -229,15 +229,17 @@ HTTP test doubles are Pact and `respx2` only (no monkeypatched `httpx2.AsyncClie
 | 3A1 | Astra | `handback round 3` | `_read_stdin_bytes` reads the descriptor with `os.read` and skips bytes already held in `stdin.buffer`, so an in-process caller that peeked at stdin publishes an empty or cut payload. | Fixed (`bed734a`, `8a37aed`): it calls `buffer.read()` first, as decision 0018 Section 9 names, and reads on from the descriptor only when stdin is non-blocking. |
 | 3A2 | Astra | `handback round 3` | The round 2 pipe test never ends if the reader skips the patched helper. | Fixed (`bed734a`): the test patches `select.select` instead of an internal helper, and a watchdog closes the writer after 5 s, so a faulty reader fails. |
 | 3A3 | Astra | `handback round 3` | No test shows that the reader waits; a no-op wait passes. | Fixed (`bed734a`): the test asserts exactly one `select.select([fd], [], [])` call without a timeout. |
-| 3N1 | Neon | `handback round 3` | Same fault as 3A2 and 3A3: a no-op or zero-timeout wait passes, and a wrong `select` list hangs. | Fixed (`bed734a`): all three mutations fail (evidence item 5). |
+| 3N1 | Neon | `handback round 3` | Same fault as 3A2 and 3A3: a no-op or zero-timeout wait passes, and a wrong `select` list hangs. | Fixed (`bed734a`): all three mutations failed at `8a37aed`. |
 | 3N2 | Neon | `handback round 3` | Same fault as 3A1: bytes buffered in `buffer` are dropped. | Fixed (`bed734a`, `8a37aed`). |
-| 3N3 | Neon | `handback round 3` | `select.select` raises `ValueError` for a descriptor of 1024 or above. | Not changed: the command reads fd 0, as the finding itself says. An embedder with such a descriptor gets `invalid_argument` and exit `2` before anything is sent, so no data is lost. |
+| 3N3 | Neon | `handback round 3` | `select.select` raises `ValueError` for a descriptor of 1024 or above. | No longer applies: `441e64a` removed the `select` call. |
 | 3N4 | Neon | `handback round 3` | Evidence item 6 names `9b38b5e` in its heading but not in its text. | Fixed (this commit). |
 | 3N5 | Neon | `handback round 3` | The `--payload-file` help calls 30 s "the service's request timeout" without saying it is the default. | Fixed (`8a37aed`). |
 | 4A1 | Astra | `handback round 4` | On a non-blocking terminal, the first `buffer.read()` can consume Ctrl-D, so the reader waits for a second one or takes in later input. | Fixed (`d1d36fe`, `fd187cc`, `441e64a`): the read loop is gone; a non-blocking stdin is refused (maintainer ruling, 2026-12-15). Reproduced at `9d36837`: an empty payload hung, and `payload`, Ctrl-D, `later`, Ctrl-D gave both lines. |
 | 4A2 | Astra | `handback round 4` | The pipe test's cleanup writes to a pipe with no reader, which hides the real failure and leaks the write end. | Fixed (`fd187cc`): the test and its helper class are removed; the new tests close the write end before they read. |
 | 4N1 | Neon | `handback round 4` | Same fault as 4A1; the evidence claim about non-blocking terminals was too broad. | Fixed (`d1d36fe`, `fd187cc`, `441e64a`), and the claim is removed from evidence item 5. |
 | 4N2 | Neon | `handback round 4` | Same fault as 4A2. | Fixed (`fd187cc`). |
+
+Rows 2A1 to 2A3, 2N1, 3A1 to 3A3 and 3N1 to 3N3 concern readers and tests that `fd187cc` and `441e64a` later removed. Their dispositions name the commits that answered them at the time.
 
 ### Fail-then-pass evidence
 
