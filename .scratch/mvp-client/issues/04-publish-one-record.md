@@ -181,6 +181,11 @@ HTTP test doubles are Pact and `respx2` only (no monkeypatched `httpx2.AsyncClie
 
 4. **Updated existing test and script files (CLI checkbox 3):** `tests/test_api.py`, `scripts/wheel_smoke.py`, `tests/test_wheel_smoke.py`, and `tests/test_cli.py` (as listed in the shared-file table above).
 
+5. **Inline snapshots (added 2026-12-15 by the maintainer, after the hand-back reviews; [decision 0020](../../../docs/decisions/0020-inline-snapshots.md)):**
+   - Every existing assertion stays. Snapshots sit beside them in `tests/test_cli_publish.py`, `tests/test_cli.py`, `tests/test_cli_probes.py` and `tests/test_publish.py`, as whole CLI transcripts, requests sent and errors raised.
+   - `tests/snapshot_views.py` renders them, and `tests/test_snapshot_views.py` tests its wrapping, placeholders and escapes.
+   - No snapshots: Pact tests, colour tests, the 65,536-character URLs, the 1,025-byte keys, `UNIFIED_EXIT_CODE_CASES`, and text that differs by operating system or Python version.
+
 ### Order of red-green steps (Phase 2)
 
 1. **Plan & spec update (commit & push):**
@@ -270,6 +275,14 @@ Run by the manager in a scratch clone with its own environment (plus builder red
 7. **Full gate (`just check`):**
    Manager confirmed `just check` passed at `6c40538` (895 tests), `e02dd77` (945 tests), `6c670d3` (946 tests), `d3f35db` (946 tests), `8b5687b` (948 tests), `d13c692` (950 tests), and `9d36837` (951 tests). Builder verified `GITHUB_ACTIONS=true` across `tests/test_cli_publish.py`, `tests/test_cli.py`, `tests/test_publish.py`, and `tests/test_publish_pact.py` (281 passed), plus `mypy`, `ruff check`, `ruff format --check`, `tach check`, `tach check-external`, `scripts/check_boundaries.py`, `scripts/spec_gate.py`, and `scripts/wheel_smoke.py` at `555cb77`. `just check` also passed at `cba7925` (950 tests). After it, only `docs/specs/publish.allium` (`9be31a2`) and this ticket changed, and the manager runs the gate again on the last commit before opening the pull request.
 
+8. **Inline snapshots (manager runs):**
+   - **Changed text is caught (at `cb83b94`):** with "must not be empty" changed to "cannot be empty" in `_codecs.py`, and "within the pocket" to "inside the pocket" in the `--help` text, the four files with snapshots fail under `--inline-snapshot=disable`, for example `"- ocket_key must not be empty."` and `"+ ocket_key cannot be empty."`. `just snapshots` exits `0` and changes only the five lines with that text. With the code and the snapshots restored: `282 passed`.
+   - **Assertions still decide (at `cb83b94`):** with `EqualRankError: 21` changed to `61` in `cli.py`, `just snapshots` exits `1`: `2 failed, 280 passed`, both on ordinary assertions.
+   - **No stray writes (with the setup of `0284aff`):** with a wrong snapshot, `just py-test` in a terminal exits `1`, does not prompt, and leaves the file as it was.
+   - **No assertion lost:** comparing every `assert` statement of the four files at `da320e2` and `cb83b94` by syntax tree finds none missing. Six `pytest.raises(...)` lines gained `as <name>`.
+   - **Same output everywhere tried:** the four files and `tests/test_snapshot_views.py` pass on Python 3.11, 3.14 and 3.15 on macOS (301 tests), both plainly and with `GITHUB_ACTIONS=true FORCE_COLOR=1 COLUMNS=40 TERMINAL_WIDTH=61`.
+   - **Full gate:** `just check` passes at `cb83b94` (969 tests).
+
 ### Wire facts relied on
 
 Authoritative pin: `BiscuitBin/pachinko`, branch `quint-spec`, commit `2df967e4149c31a71b515d55093835d84905494e` (decision 0018 Section 1; T51 landed, overriding `.scratch/mvp-client/README.md`'s `6778e9b`). Single publish (`PUT /pockets/{pocket_key}/records/{record_key}`) did not change between `6778e9b` and `2df967e4149c31a71b515d55093835d84905494e`, and T60 remains unlanded at the pin.
@@ -332,5 +345,7 @@ Four single-publish amendments were committed first in [`docs/specs/publish.alli
 - **Commits by the manager:** `bed734a` and every later commit are the manager's, made while the builder was idle. Every earlier commit on the branch is the builder's.
 - **`main`:** it stayed at `c2d5923` throughout, so there was nothing to bring in. The manager's brief replaces the rebase with a merge, because a live remote builder rules out a force-push.
 - **For ticket 08:** batch publish reads stdin and sends larger bodies, so it needs the same stdin check and meets the same write-timeout limit.
-- **Builder:** remote Antigravity agent, model `gemini-4-neon-high`, one session, no relaunch. The manager accepted its workspace trust prompt once, as the brief allows. The Rex session lost its required name twice, once by the manager's mistake and once during a review run, and was restored both times.
+- **Builder:** remote Antigravity agent, model `gemini-4-neon-high`, one session, no relaunch. The manager accepted its workspace trust prompt once, as the brief allows. The Rex session lost its required name four times: twice by the manager's mistake, once during a review run and once during a `/change-viz` run. It was restored each time.
+- **Inline snapshots:** the maintainer asked for them in this pull request on 2026-12-15. The manager wrote them, because a snapshot has to come from a local run. `0284aff` holds the shared setup on its own, so that ticket 05 can take the same files. The tests left without snapshots are in [ticket 11](11-inline-snapshots-for-remaining-tests.md).
+- **Awkward help text, not changed here:** Typer keeps the line breaks of the `publish` docstring, so at 88 columns its paragraph breaks mid-sentence ("For / large / payloads"). The `publish --help` snapshot shows it.
 - **Authorization:** the maintainer authorized pushing this branch and opening its pull request on 2026-12-11.
