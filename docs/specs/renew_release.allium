@@ -135,11 +135,17 @@ surface RenewReleaseLibrarySurface {
         -- returned `lease_id` to equal the requested `lease_id`. Pre-T51
         -- replies omitting `lease_id`, invalid `lease_id` shapes, mismatched
         -- `lease_id` values, unknown `pocket` values, or malformed JSON fail
-        -- closed with `ProtocolError`. Retrying `release` after `408` or a
-        -- post-send transport failure is not safe (and never automatic): if the
-        -- first release applied, a retry answers `409 lease_not_active` and the
-        -- `PocketFate` is lost. A late release applied before the service
-        -- sweeps the lapse succeeds and reconciles the held set.
+        -- closed with `ProtocolError`. Retrying `release` after `408`
+        -- (`RequestTimeoutError`), a post-send `TransportError` or
+        -- `TransportTimeoutError`, a `ProtocolError` (such as a proxy
+        -- `502`/`504` after the service applied the release, or a malformed
+        -- `200` body), or `ClientClosedError` (when an owned or
+        -- caller-supplied HTTP client is closed while `release` is in flight,
+        -- per maintainer ruling R1 of 2026-12-12) is not safe (and never
+        -- automatic): if the first release applied, a retry (with a working
+        -- client) answers `409 lease_not_active` and the `PocketFate` is lost.
+        -- A late release applied before the service sweeps the lapse succeeds
+        -- and reconciles the held set.
 
     @guarantee LeaseControlRefusalCheckOrder
         -- Service refusal check order (`http-api.md`, "Routes"):
