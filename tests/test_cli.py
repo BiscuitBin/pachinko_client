@@ -74,7 +74,10 @@ def _has_help_token(text: str, token: str) -> bool:
 
 
 def _has_command_row(text: str, command: str) -> bool:
-    """Return True iff `command` has its own row in Rich's Commands panel."""
+    """Return True iff `command` starts a row of a Rich panel.
+
+    In the root help only the Commands panel can match, because option rows start with `--`.
+    """
     return re.search(rf"^│ {re.escape(command)}(?!\S)", text, re.MULTILINE) is not None
 
 
@@ -157,15 +160,17 @@ def test_command_row_check_catches_any_missing_route_command(command: str) -> No
 def test_command_row_check_ignores_command_name_in_other_summary() -> None:
     """A command name only in another command's summary does not satisfy `_has_command_row`."""
     help_text = (
-        "╭─ Commands ─────────────────────────────────────────────────────────────────╮\n"
-        "│ renew          Extend a consumer's active lease.                           │\n"
-        "│ publish-batch  Publish multiple records to a pocket.                       │\n"
-        "╰────────────────────────────────────────────────────────────────────────────╯\n"
+        "╭─ Commands ──────────────────────────────────────────────────────────────────╮\n"
+        "│ renew          Extend a consumer's active lease.                            │\n"
+        "│ release        Release a consumer's active lease and reconcile its records. │\n"
+        "│ publish-batch  Publish multiple records to a pocket.                        │\n"
+        "╰─────────────────────────────────────────────────────────────────────────────╯\n"
     )
     assert _has_help_token(help_text, "lease")
     assert not _has_command_row(help_text, "lease")
     assert not _has_command_row(help_text, "publish")
     assert _has_command_row(help_text, "renew")
+    assert _has_command_row(help_text, "release")
     assert _has_command_row(help_text, "publish-batch")
 
 
