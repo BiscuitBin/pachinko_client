@@ -111,9 +111,15 @@ surface SettleLibrarySurface {
         -- fails closed with `ProtocolError`. The first mark stands: repeating
         -- the same mark extends `expires_at` and answers `MarkResult`
         -- indistinguishably from a first mark; the opposite mark is refused
-        -- with `409 mark_conflict`. Retrying the same mark after `408` or
-        -- transport failure is safe (never automatic), though `409 lease_not_active`
-        -- after the lease ended does not prove whether the first mark applied.
+        -- with `409 mark_conflict`. Retrying the same mark (with a working
+        -- client) after `408` (`RequestTimeoutError`), `TransportError` or
+        -- `TransportTimeoutError`, `ProtocolError` (such as a proxy `502`/`504`
+        -- after the service applied the mark, or a malformed `200` body), or
+        -- `ClientClosedError` (when an owned or caller-supplied HTTP client is
+        -- closed while `ack` or `nack` is in flight, per maintainer ruling R1
+        -- of 2026-12-12) is safe (never automatic), because each may hide a
+        -- mark that already landed; however, `409 lease_not_active` after the
+        -- lease ended does not prove whether the first mark applied.
 
     @guarantee SettleRefusalCheckOrder
         -- Service refusal check order (`http-api.md`, "Routes"):
