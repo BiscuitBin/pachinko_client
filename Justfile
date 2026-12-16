@@ -84,6 +84,17 @@ lint:
 py-test *args:
     uv run --frozen pytest ${1+"$@"}
 
+# Rewrite inline snapshots to match the current output (every file that has them, or ARGS).
+snapshots *args:
+    #!/bin/sh
+    set -eu
+    if [ "$#" -eq 0 ]; then
+        set -- $(grep -l "^from inline_snapshot import" tests/*.py)
+    fi
+    # pytest exits 1 for every snapshot this rewrites, so the second run gives the verdict.
+    uv run --frozen pytest "$@" --inline-snapshot=create,fix || [ "$?" -eq 1 ]
+    uv run --frozen pytest "$@" --inline-snapshot=disable
+
 # Run the test suite under coverage and enforce the floor in .coveragerc.
 coverage:
     #!/bin/sh
@@ -95,7 +106,7 @@ coverage:
     unset COVERAGE_RCFILE COVERAGE_PROCESS_START COVERAGE_PROCESS_CONFIG
     export COVERAGE_FILE="$tmpdir/.coverage"
     uv run --frozen coverage erase --rcfile="$rcfile"
-    uv run --frozen coverage run --rcfile="$rcfile" -m pytest
+    uv run --frozen coverage run --rcfile="$rcfile" -m pytest --inline-snapshot=disable
     uv run --frozen coverage combine --rcfile="$rcfile" --quiet
     uv run --frozen coverage report --rcfile="$rcfile"
 

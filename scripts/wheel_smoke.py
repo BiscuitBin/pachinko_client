@@ -114,6 +114,7 @@ REQUIRED_PACKAGE_FILES = frozenset(
 CLI_ONLY_MODULES = frozenset({"typer", "click", "rich"})
 DEV_ONLY_MODULES = (
     "pytest",
+    "inline_snapshot",
     "mypy",
     "ruff",
     "coverage",
