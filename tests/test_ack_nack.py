@@ -4,6 +4,7 @@
 
 import inspect
 import json
+from contextlib import AsyncExitStack
 from dataclasses import FrozenInstanceError, dataclass
 from http import HTTPStatus
 from typing import Literal, cast
@@ -421,7 +422,10 @@ async def test_ack_and_nack_decode_200_strictly_as_utf8_ignoring_charset_header(
     charset: str,
 ) -> None:
     """Valid UTF-8 JSON bytes on 200 decode strictly as UTF-8 regardless of `charset=` header."""
-    raw = json.dumps({"expires_at": EXPIRES_AT, "note": "é/日本語"}).encode("utf-8")
+    raw = json.dumps({"expires_at": EXPIRES_AT, "note": "é/日本語"}, ensure_ascii=False).encode(
+        "utf-8"
+    )
+    assert not raw.isascii()
     route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/{action}").respond(
         HTTPStatus.OK,
         content=raw,
@@ -1382,34 +1386,27 @@ async def test_ack_and_nack_in_flight_close_raises_client_closed_and_retry_succe
         side_effect=_handler
     )
 
-    if owns_client:
-        client = PachinkoClient(BASE_URL)
-        await client.__aenter__()
+    supplied = None if owns_client else httpx2.AsyncClient()
+    client = PachinkoClient(BASE_URL, http_client=supplied)
 
-        async def _closer() -> None:
-            await entered.wait()
+    async def _closer() -> None:
+        await entered.wait()
+        if supplied is not None:
+            await supplied.aclose()
+        else:
             await client.__aexit__(None, None, None)
-            closed.set()
+        closed.set()
 
-        async with anyio.create_task_group() as tg:
+    async with AsyncExitStack() as stack:
+        if supplied is not None:
+            await stack.enter_async_context(supplied)
+        async with client, anyio.create_task_group() as tg:
             tg.start_soon(_closer)
-            with pytest.raises(ClientClosedError) as exc_info:
-                await _call_mark(client, action, VALID_UUIDV7, "consumer-1", "rec-1")
-    else:
-        async with (
-            httpx2.AsyncClient() as supplied,
-            PachinkoClient(BASE_URL, http_client=supplied) as client,
-        ):
-
-            async def _closer() -> None:
-                await entered.wait()
-                await supplied.aclose()
-                closed.set()
-
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(_closer)
+            try:
                 with pytest.raises(ClientClosedError) as exc_info:
                     await _call_mark(client, action, VALID_UUIDV7, "consumer-1", "rec-1")
+            finally:
+                tg.cancel_scope.cancel()
 
     assert isinstance(exc_info.value.__cause__, httpx2.ReadError)
     assert route.call_count == 1

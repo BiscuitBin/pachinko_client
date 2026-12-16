@@ -451,7 +451,12 @@ def ack_command(
         typer.Argument(metavar="RECORD_KEY", help="Held record key (may be empty)."),
     ],
 ) -> None:
-    """Ack a held record."""
+    """Ack a held record.
+
+    If a value starts with `-`, put `--` first: `ack -- LEASE_ID CONSUMER_ID RECORD_KEY`.
+
+    Without `--`, it is read as an option and nothing is sent.
+    """
 
     async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
         result = await client.ack(lease_id, consumer_id, record_key)
@@ -476,7 +481,12 @@ def nack_command(
         typer.Argument(metavar="RECORD_KEY", help="Held record key (may be empty)."),
     ],
 ) -> None:
-    """Nack a held record."""
+    """Nack a held record.
+
+    If a value starts with `-`, put `--` first: `nack -- LEASE_ID CONSUMER_ID RECORD_KEY`.
+
+    Without `--`, it is read as an option and nothing is sent.
+    """
 
     async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
         result = await client.nack(lease_id, consumer_id, record_key)

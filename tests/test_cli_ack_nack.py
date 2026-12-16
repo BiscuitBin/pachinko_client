@@ -839,6 +839,11 @@ def test_cli_ack_and_nack_help_lists_explicit_metavars(
         in res.stdout
     )
     assert expected_summary in res.stdout
+    assert (
+        f"If a value starts with `-`, put `--` first: `{command} -- LEASE_ID CONSUMER_ID"
+        " RECORD_KEY`." in res.stdout
+    )
+    assert "Without `--`, it is read as an option and nothing is sent." in res.stdout
     for metavar in ("LEASE_ID", "CONSUMER_ID", "RECORD_KEY"):
         assert metavar in res.stdout
     for lower_name in ("lease_id", "consumer_id", "record_key"):
@@ -851,6 +856,10 @@ out|
 out|  Usage: pachinko-client ack [OPTIONS] {LEASE_ID} {CONSUMER_ID} {RECORD_KEY}
 out|
 out|  Ack a held record.
+out|
+out|  If a value starts with `-`, put `--` first: `ack -- LEASE_ID CONSUMER_ID RECORD_KEY`.
+out|
+out|  Without `--`, it is read as an option and nothing is sent.
 out|
 out| ╭─ Arguments ──────────────────────────────────────────────────────────────────────────╮
 out| │ *    LEASE_ID         <str>  Active lease identifier. [required]                     │
@@ -869,6 +878,10 @@ out|
 out|  Usage: pachinko-client nack [OPTIONS] {LEASE_ID} {CONSUMER_ID} {RECORD_KEY}
 out|
 out|  Nack a held record.
+out|
+out|  If a value starts with `-`, put `--` first: `nack -- LEASE_ID CONSUMER_ID RECORD_KEY`.
+out|
+out|  Without `--`, it is read as an option and nothing is sent.
 out|
 out| ╭─ Arguments ──────────────────────────────────────────────────────────────────────────╮
 out| │ *    LEASE_ID         <str>  Active lease identifier. [required]                     │
@@ -975,6 +988,200 @@ err| Usage: pachinko-client nack [OPTIONS] {LEASE_ID} {CONSUMER_ID} {RECORD_KEY}
 err| Try 'pachinko-client nack --help' for help.
 err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
 err| │ Missing argument 'RECORD_KEY'.                                                       │
+err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+exit 2
+""",
+        }
+    )
+    assert cli_transcript(args, res, calls=respx2_router.calls) == expected[case_name(request)]
+
+
+@pytest.mark.parametrize("action", ["ack", "nack"])
+@pytest.mark.parametrize(
+    "record_key",
+    [
+        pytest.param("--help", id="double-dash-help"),
+        pytest.param("-rec", id="single-dash-rec"),
+    ],
+)
+def test_cli_ack_and_nack_dash_prefixed_keys_after_double_dash_succeed(
+    request: pytest.FixtureRequest,
+    respx2_router: respx2.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    action: MarkAction,
+    record_key: str,
+) -> None:
+    """After `--`, dash-prefixed `RECORD_KEY` values reach the JSON body verbatim and exit 0."""
+    monkeypatch.delenv("PACHINKO_BASE_URL", raising=False)
+    route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/{action}").respond(
+        HTTPStatus.OK,
+        json={"expires_at": EXPIRES_AT},
+    )
+
+    args = ["--base-url", BASE_URL, action, "--", VALID_UUIDV7, "consumer-1", record_key]
+    result = _runner().invoke(app, args, prog_name="pachinko-client")
+
+    assert result.exit_code == EXIT_OK, result.output
+    assert result.stderr == ""
+    assert _parse_single_utf8_json_line(result.stdout) == {"expires_at": EXPIRES_AT}
+    assert route.call_count == 1
+    assert respx2_router.calls.call_count == 1
+    _assert_mark_body(
+        route.calls[0].request,
+        consumer_id="consumer-1",
+        record_key=record_key,
+    )
+    expected = snapshot(
+        {
+            "double-dash-help-ack": """\
+$ pachinko-client --base-url http://pachinko.invalid ack --
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1 --help
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/ack
+...|  (application/json)
+sent| {"consumer_id":"consumer-1","record_key":"--help"}
+out| {"expires_at": 1700000000000}
+exit 0
+""",
+            "double-dash-help-nack": """\
+$ pachinko-client --base-url http://pachinko.invalid nack --
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1 --help
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/nack
+...|  (application/json)
+sent| {"consumer_id":"consumer-1","record_key":"--help"}
+out| {"expires_at": 1700000000000}
+exit 0
+""",
+            "single-dash-rec-ack": """\
+$ pachinko-client --base-url http://pachinko.invalid ack --
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1 -rec
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/ack
+...|  (application/json)
+sent| {"consumer_id":"consumer-1","record_key":"-rec"}
+out| {"expires_at": 1700000000000}
+exit 0
+""",
+            "single-dash-rec-nack": """\
+$ pachinko-client --base-url http://pachinko.invalid nack --
+...|  01960c90-7c4e-7b2a-9a1b-1234567890ab consumer-1 -rec
+sent| POST http://pachinko.invalid/leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/nack
+...|  (application/json)
+sent| {"consumer_id":"consumer-1","record_key":"-rec"}
+out| {"expires_at": 1700000000000}
+exit 0
+""",
+        }
+    )
+    assert cli_transcript(args, result, calls=respx2_router.calls) == expected[case_name(request)]
+
+
+@dataclass(frozen=True, slots=True)
+class _DashWithoutSeparatorCase:
+    record_key: str
+    expected_exit_code: int
+
+
+@pytest.mark.parametrize("action", ["ack", "nack"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(_DashWithoutSeparatorCase("--help", EXIT_OK), id="double-dash-help"),
+        pytest.param(
+            _DashWithoutSeparatorCase("-rec", EXIT_INVALID_ARGUMENT),
+            id="single-dash-rec",
+        ),
+    ],
+)
+def test_cli_ack_and_nack_dash_prefixed_keys_without_double_dash_send_nothing(
+    request: pytest.FixtureRequest,
+    respx2_router: respx2.MockRouter,
+    action: MarkAction,
+    case: _DashWithoutSeparatorCase,
+) -> None:
+    """Without `--`, dash-prefixed `RECORD_KEY` is parsed as an option and nothing is sent."""
+    args = ["--base-url", BASE_URL, action, VALID_UUIDV7, "consumer-1", case.record_key]
+    res = _runner().invoke(app, args, prog_name="pachinko-client")
+
+    assert res.exit_code == case.expected_exit_code, res.output
+    assert respx2_router.calls.call_count == 0
+    if case.expected_exit_code == EXIT_OK:
+        assert res.stderr == ""
+        assert (
+            f"Usage: pachinko-client {action} [OPTIONS] "
+            "{LEASE_ID} {CONSUMER_ID} {RECORD_KEY}" in res.stdout
+        )
+        assert "Without `--`, it is read as an option and nothing is sent." in res.stdout
+    else:
+        assert res.stdout == ""
+        assert "No such option: -r" in res.stderr
+    expected = snapshot(
+        {
+            "double-dash-help-ack": """\
+$ pachinko-client --base-url http://pachinko.invalid ack 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1 --help
+sent| nothing
+out|
+out|  Usage: pachinko-client ack [OPTIONS] {LEASE_ID} {CONSUMER_ID} {RECORD_KEY}
+out|
+out|  Ack a held record.
+out|
+out|  If a value starts with `-`, put `--` first: `ack -- LEASE_ID CONSUMER_ID RECORD_KEY`.
+out|
+out|  Without `--`, it is read as an option and nothing is sent.
+out|
+out| ╭─ Arguments ──────────────────────────────────────────────────────────────────────────╮
+out| │ *    LEASE_ID         <str>  Active lease identifier. [required]                     │
+out| │ *    CONSUMER_ID      <str>  Consumer identifier. [required]                         │
+out| │ *    RECORD_KEY       <str>  Held record key (may be empty). [required]              │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out| ╭─ Options ────────────────────────────────────────────────────────────────────────────╮
+out| │ --help        <bool>  Show this message and exit.                                    │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out|
+exit 0
+""",
+            "double-dash-help-nack": """\
+$ pachinko-client --base-url http://pachinko.invalid nack 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1 --help
+sent| nothing
+out|
+out|  Usage: pachinko-client nack [OPTIONS] {LEASE_ID} {CONSUMER_ID} {RECORD_KEY}
+out|
+out|  Nack a held record.
+out|
+out|  If a value starts with `-`, put `--` first: `nack -- LEASE_ID CONSUMER_ID RECORD_KEY`.
+out|
+out|  Without `--`, it is read as an option and nothing is sent.
+out|
+out| ╭─ Arguments ──────────────────────────────────────────────────────────────────────────╮
+out| │ *    LEASE_ID         <str>  Active lease identifier. [required]                     │
+out| │ *    CONSUMER_ID      <str>  Consumer identifier. [required]                         │
+out| │ *    RECORD_KEY       <str>  Held record key (may be empty). [required]              │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out| ╭─ Options ────────────────────────────────────────────────────────────────────────────╮
+out| │ --help        <bool>  Show this message and exit.                                    │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out|
+exit 0
+""",
+            "single-dash-rec-ack": """\
+$ pachinko-client --base-url http://pachinko.invalid ack 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1 -rec
+sent| nothing
+err| Usage: pachinko-client ack [OPTIONS] {LEASE_ID} {CONSUMER_ID} {RECORD_KEY}
+err| Try 'pachinko-client ack --help' for help.
+err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
+err| │ No such option: -r                                                                   │
+err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+exit 2
+""",
+            "single-dash-rec-nack": """\
+$ pachinko-client --base-url http://pachinko.invalid nack 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  consumer-1 -rec
+sent| nothing
+err| Usage: pachinko-client nack [OPTIONS] {LEASE_ID} {CONSUMER_ID} {RECORD_KEY}
+err| Try 'pachinko-client nack --help' for help.
+err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
+err| │ No such option: -r                                                                   │
 err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 exit 2
 """,

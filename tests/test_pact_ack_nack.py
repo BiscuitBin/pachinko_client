@@ -91,7 +91,7 @@ async def test_pact_ack_first_mark_returns_expires_at(pact_server: PactHarness) 
             content_type="application/json",
         )
         .will_respond_with(HTTPStatus.OK)
-        .with_body({"expires_at": EXPIRES_AT}, content_type="application/json")
+        .with_body({"expires_at": match.int(EXPIRES_AT)}, content_type="application/json")
     )
     base_url = pact_server.start()
 
@@ -112,7 +112,7 @@ async def test_pact_nack_first_mark_returns_expires_at(pact_server: PactHarness)
             content_type="application/json",
         )
         .will_respond_with(HTTPStatus.OK)
-        .with_body({"expires_at": EXPIRES_AT}, content_type="application/json")
+        .with_body({"expires_at": match.int(EXPIRES_AT)}, content_type="application/json")
     )
     base_url = pact_server.start()
 
@@ -133,7 +133,7 @@ async def test_pact_repeat_ack_returns_expires_at(pact_server: PactHarness) -> N
             content_type="application/json",
         )
         .will_respond_with(HTTPStatus.OK)
-        .with_body({"expires_at": EXPIRES_AT_EXTENDED}, content_type="application/json")
+        .with_body({"expires_at": match.int(EXPIRES_AT_EXTENDED)}, content_type="application/json")
     )
     base_url = pact_server.start()
 
