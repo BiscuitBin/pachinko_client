@@ -33,7 +33,7 @@ Two ruled changes have not landed (`.scratch/mvp-client/README.md`, "Ruled, not 
 
 **Blocked by:** 05 (Pull and read the lease)
 
-**Status:** done
+**Status:** ready-for-agent
 
 ## Library
 
@@ -69,9 +69,9 @@ Two ruled changes have not landed (`.scratch/mvp-client/README.md`, "Ruled, not 
 
 ## Done
 
-- [x] `just check` passes
+- [ ] `just check` passes
 - [x] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
-- [x] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Tickets 07 and 08 may land first. Re-run `just check`, then run the `handback` review, and fix or rebut each finding. *(`main` has not moved from `59830b1`, so there was nothing to bring in; it would come in by merge, not rebase, see DA4.)*
+- [ ] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Tickets 07 and 08 may land first. Re-run `just check`, then run the `handback` review, and fix or rebut each finding. *(`main` has not moved from `59830b1`, so there was nothing to bring in; it would come in by merge, not rebase, see DA4.)*
 - [x] Fail-then-pass evidence in the hand-back: the Pact `mark_conflict` and `record_not_held` interactions written first and failing before the nack and ack methods exist, then passing. The repeat-ack test fails if the client treats a repeat as an error. *(The failing runs are the manager's, made after the fact in a scratch clone; `a86d6d7` holds the tests and the methods together, so the history does not show the order.)*
 - [x] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections.
 
@@ -263,12 +263,16 @@ All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2.A
 | R2N | Neon | handback (round 2) | No findings at `2ea6b45`. | none |
 | — | Astra, Neon | handback (round 3, `2ea6b45..a2090c3`) | No findings. | — |
 | M3 | Manager | handback | `test_help_token_check_catches_any_missing_route_command[lease]` fails as soon as ticket 07 merges because its `renew` and `release` summaries contain the word `"lease"`. | fixed in `1a36323` (added `_has_command_row` in `tests/test_cli.py`, switched all 7 route commands in both root-help tests and the renamed `test_command_row_check_catches_any_missing_route_command` control to it using the same row pattern so `publish` does not match `publish-batch`, kept `_has_help_token` for options and `"Print the version."`, and added `test_command_row_check_ignores_command_name_in_other_summary`; left `scripts/wheel_smoke.py` unchanged and recorded its limit under Known limits) |
+| R4A | Astra | handback (round 4) | No findings at `6352189`. | none |
+| R4N1 | Neon | handback (round 4) | `test_command_row_check_ignores_command_name_in_other_summary` had `"lease"` only before a full stop, so a helper without the row anchor still passed. | fixed in `919df31` (added the `release` row containing mid-sentence `"lease"` next to `renew` in `tests/test_cli.py` and asserted `_has_command_row(help_text, "release")`) |
+| R4N2 | Neon | handback (round 4) | `_has_command_row` matches a row in any Rich panel rather than specifically the Commands panel. | rebutted with docstring fix in `919df31` (in the root help the only other panel lists options and every row starts with `--`, so no command name can match; updated `_has_command_row` docstring in `tests/test_cli.py` to say so) |
+| R4N3 | Neon | handback (round 4) | Ticket status was still `done` and the `just check` and rebase checkboxes stayed ticked while changes were still landing. | manager's: set status back to `ready-for-agent` and unticked the `just check` and rebase boxes in this ticket for the manager to re-set after this round passes |
 
 ### Gate and fail-then-pass evidence
 
-- **`just check` (manager):** `MANAGER TO RUN` on final HEAD (passed at `a2090c3`, worktree unchanged: `1846 passed in 222.01s`, total coverage `98.99%`, wheel smoke verified; also passed at `d62d6f3` with `1836 passed` and `2ea6b45` with `1844 passed`; the baseline at `59830b1` was `1417 passed`).
-- **`just spec-gate` (manager, inside `just check` at `a2090c3`):** `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`.
-- **Local builder checks run on `1a36323` (sandbox lacks `just` and `prek` hook caches):**
+- **`just check` (manager):** `MANAGER TO RUN` on final HEAD (passed at `6352189` with exit `0`, `1847 passed`, coverage `98.99%`; also passed at `a2090c3` with `1846 passed in 222.01s`, `2ea6b45` with `1844 passed`, and `d62d6f3` with `1836 passed`; the baseline at `59830b1` was `1417 passed`).
+- **`just spec-gate` (manager, inside `just check` at `a2090c3` and `6352189`):** `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`.
+- **Local builder checks run on `919df31` (sandbox lacks `just` and `prek` hook caches):**
   - `uv run --frozen python scripts/secret_scan.py`: `gitleaks (secrets)` and `detect private key` passed.
   - `uv lock --check --offline` and `uv run --frozen python scripts/check_lockfile.py`: passed (`Resolved 60 packages`).
   - `uv run --frozen ruff check .`, `uv run --frozen ruff format --check .`, `uv run --frozen python scripts/check_py_lint.py`: `All checks passed!`, `55 files already formatted`.
@@ -277,7 +281,7 @@ All HTTP test doubles use **Pact and `respx2` only** (no monkeypatched `httpx2.A
   - `uv run --frozen python scripts/check_toml.py`: passed.
   - `UV_OFFLINE=1 uv run --frozen python scripts/spec_gate.py`: `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`.
   - `uv run --frozen python scripts/wheel_smoke.py`: passed (`sdist`, `api`, `cli` probes verified).
-  - `uv run --frozen coverage run --rcfile=.coveragerc -m pytest --inline-snapshot=disable` across all 20 client, CLI, Pact, and snapshot suites (`tests/test_api.py`, `test_async.py`, `test_client.py`, `test_codecs.py`, `test_refusals.py`, `test_respx2.py`, `test_pact.py`, `test_publish.py`, `test_publish_pact.py`, `test_pull.py`, `test_lease.py`, `test_pact_lease.py`, `test_ack_nack.py`, `test_pact_ack_nack.py`, `test_cli.py`, `test_cli_probes.py`, `test_cli_publish.py`, `test_cli_pull.py`, `test_cli_ack_nack.py`, `test_snapshot_views.py`): `1604 passed in 43.18s`, total line+branch coverage `98.99%` (`100%` on all new lines and branches in `_types.py`, `__init__.py`, `_client.py`, and `cli.py`).
+  - `uv run --frozen coverage run --rcfile=.coveragerc -m pytest --inline-snapshot=disable` across all 20 client, CLI, Pact, and snapshot suites (`tests/test_api.py`, `test_async.py`, `test_client.py`, `test_codecs.py`, `test_refusals.py`, `test_respx2.py`, `test_pact.py`, `test_publish.py`, `test_publish_pact.py`, `test_pull.py`, `test_lease.py`, `test_pact_lease.py`, `test_ack_nack.py`, `test_pact_ack_nack.py`, `test_cli.py`, `test_cli_probes.py`, `test_cli_publish.py`, `test_cli_pull.py`, `test_cli_ack_nack.py`, `test_snapshot_views.py`): `1604 passed`, total line+branch coverage `98.99%` (`100%` on all new lines and branches in `_types.py`, `__init__.py`, `_client.py`, and `cli.py`).
 
 #### Fail-then-pass proofs (manager, in a scratch clone with its own environment)
 
@@ -368,5 +372,5 @@ Authoritative upstream pin: `BiscuitBin/pachinko`, branch `quint-spec`, commit `
 ### Process notes
 
 - **Merge vs. rebase (DA4):** Ticket 06's Done bullet says rebase onto `main`, whereas the manager's brief overrides that with merge because a remote builder is live and force-push is forbidden.
-- **Reviews:** `design` at `0163e1f` by Astra (DA1–DA4), Neon (DN1–DN8), and manager (M1–M2); `handback` round 1 at `d62d6f3` by Astra (HA1), Neon (HN1–HN3), and code review (HC1), all fixed in `1656908`; `handback` round 2 at `2ea6b45` by Astra (R2A1, fixed in `7d56e38`) and Neon (no findings); `handback` round 3 at `a2090c3` by Astra and Neon (no findings); manager finding M3 fixed in `1a36323`. Neon ran in the README's form every time; no run came back empty.
+- **Reviews:** `design` at `0163e1f` by Astra (DA1–DA4), Neon (DN1–DN8), and manager (M1–M2); `handback` round 1 at `d62d6f3` by Astra (HA1), Neon (HN1–HN3), and code review (HC1), all fixed in `1656908`; `handback` round 2 at `2ea6b45` by Astra (R2A1, fixed in `7d56e38`) and Neon (no findings); `handback` round 3 at `a2090c3` by Astra and Neon (no findings); manager finding M3 fixed in `1a36323`; `handback` round 4 at `6352189` by Astra (no findings) and Neon (R4N1–R4N3, addressed in `919df31` and this ticket). Neon's first round 4 run came back empty because a shell command was denied; the one re-run, in the no-shell form, completed.
 - **Builder:** `gemini-4-neon-high` as a remote agent throughout, in one launch. The manager wrote `d62d6f3`, `a2090c3`, and the final hand-back commit, each while the builder was idle.
