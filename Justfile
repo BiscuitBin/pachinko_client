@@ -86,7 +86,7 @@ lint:
 py-test *args:
     uv run --frozen pytest ${1+"$@"}
 
-# Rewrite inline snapshots to match the current output (every file that has them, or ARGS).
+# Rewrite inline snapshots to match the current output (every file that has them, or the test files given).
 snapshots *args:
     #!/bin/sh
     set -eu
@@ -94,8 +94,8 @@ snapshots *args:
         set -- $(grep -rlE --include="*.py" "^(from|import) inline_snapshot" tests)
     fi
     # pytest exits 1 for every snapshot this rewrites, so the second run gives the verdict.
-    uv run --frozen pytest "$@" --inline-snapshot=create,fix || [ "$?" -eq 1 ]
-    uv run --frozen pytest "$@" --inline-snapshot=disable
+    uv run --frozen pytest --inline-snapshot=create,fix "$@" || [ "$?" -eq 1 ]
+    uv run --frozen pytest --inline-snapshot=disable "$@"
 
 # Run the test suite under coverage and enforce the floor in .coveragerc.
 coverage:
