@@ -269,6 +269,9 @@ HTTP test doubles are Pact and `respx2` only (no monkeypatched `httpx2.AsyncClie
 | 7N1 | Neon | `handback round 7` | `just snapshots -k name` fails when it leaves out async tests; `just snapshots -- FILE` fails too. | Reproduced; the claim in 6N6 was wrong. The both-backends audit refuses a run that leaves out async tests, as it does for `just py-test`. `CONTRIBUTING.md` now says to pass whole files, and `-- FILE` works (`2c68105`). |
 | 7N2 | Neon | `handback round 7` | A request body that starts with 88 spaces and a backslash loses the spaces. | Fixed (`2c68105`): gaps of 87 and more are named, and a test covers every size from 80 to 94. |
 | 7N3 | Neon | `handback round 7` | Placeholders are not applied to output that is not UTF-8. | Fixed (`2c68105`). |
+| 8A1 | Astra | `handback round 8` | The 7N3 fix misses a path that `repr` escapes, such as one with `é` or an apostrophe. | Fixed (`fc0c178`): the bytes are replaced before `repr`. |
+| 8N1 | Neon | `handback round 8` | Same fault as 8A1. | Fixed (`fc0c178`). |
+| 8N2 | Neon | `handback round 8` | The hand-back's gate line and its count of review rounds are out of date. | Fixed (this commit). |
 
 Rows 2A1 to 2A3, 2N1, 3A1 to 3A3 and 3N1 to 3N3 concern readers and tests that `fd187cc` and `441e64a` later removed. Their dispositions name the commits that answered them at the time.
 
@@ -305,7 +308,7 @@ Run by the manager in a scratch clone with its own environment (plus builder red
    - **No stray writes (with the setup of `0284aff`):** with a wrong snapshot, `just py-test` in a terminal exits `1`, does not prompt, and leaves the file as it was.
    - **No assertion lost:** comparing every `assert` statement of the four files at `da320e2` and `cb83b94` by syntax tree finds none missing. Six `pytest.raises(...)` lines gained `as <name>`. `bd3e7ac` only adds an assertion.
    - **Same output everywhere tried:** the four files and `tests/test_snapshot_views.py` pass on Python 3.11, 3.14 and 3.15 on macOS (301 tests), both plainly and with `GITHUB_ACTIONS=true FORCE_COLOR=1 COLUMNS=40 TERMINAL_WIDTH=61`. They also pass at `51b7682` in a Linux container on 3.11 and 3.15 (310 tests).
-   - **Full gate:** `just check` passes at `cb83b94` (969 tests) and `51b7682` (978 tests).
+   - **Full gate:** `just check` passes at `cb83b94` (969 tests) `51b7682` (978 tests) and `2c41753` (981 tests). After it, only the view of undecodable output (`fc0c178`) and this ticket changed, and the manager runs the gate again on the last commit before pushing it.
 
 ### Wire facts relied on
 
@@ -363,13 +366,13 @@ Four single-publish amendments were committed first in [`docs/specs/publish.alli
 
 ### Process notes
 
-- **Reviews:** `design` at `e252a15`; `handback` at `d3f35db` by Astra, Neon and the `code-review` skill; then four more rounds by Astra and Neon at `8b5687b`, `d13c692`, `9d36837` and `44d9749`. In the round at `8b5687b` Neon read the full branch; every other late round was scoped to the commits since the round before it. The worktree was unchanged after every run.
+- **Reviews:** `design` at `e252a15`; `handback` at `d3f35db` by Astra, Neon and the `code-review` skill; then four more rounds by Astra and Neon at `8b5687b`, `d13c692`, `9d36837` and `44d9749`. The inline snapshots had rounds 6 to 8 at `f3b8558`, `51b7682` and `2c41753`, and the last fix had its own round before the push. In the round at `8b5687b` Neon read the full branch; every other late round was scoped to the commits since the round before it. The worktree was unchanged after every run.
 - **Neon's empty runs:** both runs at `d3f35db` stopped on a denied shell command. The maintainer ruled on 2026-12-15 that it run again with the same permissions and no shell commands. Every later Neon run used that form and delivered.
 - **Why the stdin fix took four rounds:** the first three designs were the manager's, and each had a fault that its own checks did not cover: a flag shared with other processes, buffered bytes, and Ctrl-D on a terminal. The manager then asked the maintainer, who chose to refuse such a stdin.
 - **Commits by the manager:** `bed734a` and every later commit are the manager's, made while the builder was idle. Every earlier commit on the branch is the builder's.
 - **`main`:** it stayed at `c2d5923` throughout, so there was nothing to bring in. The manager's brief replaces the rebase with a merge, because a live remote builder rules out a force-push.
 - **For ticket 08:** batch publish reads stdin and sends larger bodies, so it needs the same stdin check and meets the same write-timeout limit.
-- **Builder:** remote Antigravity agent, model `gemini-4-neon-high`, one session, no relaunch. The manager accepted its workspace trust prompt once, as the brief allows. The Rex session lost its required name four times: twice by the manager's mistake, once during a review run and once during a `/change-viz` run. It was restored each time.
+- **Builder:** remote Antigravity agent, model `gemini-4-neon-high`, one session, no relaunch. The manager accepted its workspace trust prompt once, as the brief allows. The Rex session lost its required name five times: twice by the manager's mistake, twice during review runs and once during a `/change-viz` run. It was restored each time.
 - **Inline snapshots:** the maintainer asked for them in this pull request on 2026-12-15. The manager wrote them, because a snapshot has to come from a local run. `0284aff` holds the shared setup on its own, so that ticket 05 can take the same files. The tests left without snapshots are in [ticket 11](11-inline-snapshots-for-remaining-tests.md).
 - **Awkward help text, not changed here:** Typer keeps the line breaks of the `publish` docstring, so at 88 columns its paragraph breaks mid-sentence ("For / large / payloads"). The `publish --help` snapshot shows it.
 - **Authorization:** the maintainer authorized pushing this branch and opening its pull request on 2026-12-11.
