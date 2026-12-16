@@ -110,12 +110,13 @@ out| │                                           [default: no-trust-env]      
 out| │ --help                           <bool>   Show this message and exit.                │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 out| ╭─ Commands ───────────────────────────────────────────────────────────────────────────╮
-out| │ version  Print the version.                                                          │
-out| │ healthz  Check whether the pachinko service process is alive.                        │
-out| │ readyz   Check whether the pachinko service is ready to serve requests.              │
-out| │ publish  Publish one record to a pocket.                                             │
-out| │ pull     Pull a batch of records for a consumer.                                     │
-out| │ lease    Read a consumer's active lease without extending it.                        │
+out| │ version        Print the version.                                                    │
+out| │ healthz        Check whether the pachinko service process is alive.                  │
+out| │ readyz         Check whether the pachinko service is ready to serve requests.        │
+out| │ publish        Publish one record to a pocket.                                       │
+out| │ publish-batch  Publish many records from JSON Lines input.                           │
+out| │ pull           Pull a batch of records for a consumer.                               │
+out| │ lease          Read a consumer's active lease without extending it.                  │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 out|
 exit 0
@@ -161,12 +162,13 @@ out| │                                           [default: no-trust-env]      
 out| │ --help                           <bool>   Show this message and exit.                │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 out| ╭─ Commands ───────────────────────────────────────────────────────────────────────────╮
-out| │ version  Print the version.                                                          │
-out| │ healthz  Check whether the pachinko service process is alive.                        │
-out| │ readyz   Check whether the pachinko service is ready to serve requests.              │
-out| │ publish  Publish one record to a pocket.                                             │
-out| │ pull     Pull a batch of records for a consumer.                                     │
-out| │ lease    Read a consumer's active lease without extending it.                        │
+out| │ version        Print the version.                                                    │
+out| │ healthz        Check whether the pachinko service process is alive.                  │
+out| │ readyz         Check whether the pachinko service is ready to serve requests.        │
+out| │ publish        Publish one record to a pocket.                                       │
+out| │ publish-batch  Publish many records from JSON Lines input.                           │
+out| │ pull           Pull a batch of records for a consumer.                               │
+out| │ lease          Read a consumer's active lease without extending it.                  │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 exit 2
 """)

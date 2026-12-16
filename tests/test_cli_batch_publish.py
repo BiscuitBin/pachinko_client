@@ -44,7 +44,8 @@ VALID_ROW_JSON = (
 )
 VALID_ROW_BYTES = f"{VALID_ROW_JSON}\n".encode()
 OVERLONG_INT_DIGITS = 4305
-DEEP_NESTING_DEPTH = 10_000
+# Python 3.15 accepts about 65,000 levels here; 3.11 accepts about 1,000.
+DEEP_NESTING_DEPTH = 200_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,7 +297,36 @@ def test_cli_publish_batch_help_matches_spec_metavars_and_timeout_note() -> None
     for token in ("--input", "PATH", "default: -", "--timeout", "35 s", "30 s"):
         assert token in result.stdout
     assert "<str>" not in result.stdout
-    assert cli_transcript(["publish-batch", "--help"], result) == snapshot()
+    assert cli_transcript(["publish-batch", "--help"], result) == snapshot("""\
+$ pachinko-client publish-batch --help
+out|
+out|  Usage: pachinko-client publish-batch [OPTIONS]
+out|
+out|  Publish many records from JSON Lines input.
+out|
+out|  The default write timeout (10 s) covers the whole JSON upload, not an idle stall, and
+out|  batch
+out|  bodies are the largest requests the client sends. For large batches on slow links,
+out|  pass the
+out|  root `--timeout` option before the command (for example `pachinko-client --timeout 60
+out|  publish-batch ...`); it sets every HTTP phase, and a value below 35 s also lowers the
+out|  35 s
+out|  read timeout sitting above the service's default 30 s request timeout.
+out|
+out| ╭─ Options ────────────────────────────────────────────────────────────────────────────╮
+out| │ --input        PATH    File path to read JSON Lines (NDJSON) records from, or '-'    │
+out| │                        for binary stdin. For large batches on slow links, pass the   │
+out| │                        root --timeout option before the command (e.g.                │
+out| │                        `pachinko-client --timeout 60 publish-batch ...`): it sets    │
+out| │                        every HTTP phase, including the whole-upload write timeout,   │
+out| │                        and a value below 35 s also lowers the 35 s read timeout      │
+out| │                        sitting above the service's default 30 s request timeout.     │
+out| │                        [default: -]                                                  │
+out| │ --help         <bool>  Show this message and exit.                                   │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out|
+exit 0
+""")
 
 
 @pytest.mark.parametrize(
@@ -321,7 +351,38 @@ def test_cli_publish_batch_typer_usage_errors_exit_2_with_zero_requests(
     assert result.stdout == ""
     assert reason in result.stderr
     assert len(respx2_router.calls) == 0
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "extra-positional": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch extra-arg
+sent| nothing
+err| Usage: pachinko-client publish-batch [OPTIONS]
+err| Try 'pachinko-client publish-batch --help' for help.
+err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
+err| │ Got unexpected extra argument(s) (extra-arg)                                         │
+err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+exit 2
+""",
+            "unknown-file-option": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch --file rows.jsonl
+sent| nothing
+err| Usage: pachinko-client publish-batch [OPTIONS]
+err| Try 'pachinko-client publish-batch --help' for help.
+err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
+err| │ No such option: --file                                                               │
+err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+exit 2
+""",
+            "input-missing-value": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch --input
+sent| nothing
+err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
+err| │ Option '--input' requires an argument.                                               │
+err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+exit 2
+""",
+        }
+    )
     transcript = cli_transcript(bad_args, result, calls=respx2_router.calls)
     assert transcript == expected[case_name(request)]
 
@@ -346,7 +407,22 @@ def test_cli_publish_batch_all_applied_exits_0(respx2_router: respx2.MockRouter)
     assert result.stderr == ""
     assert _parse_single_utf8_json_line(result.stdout) == {"outcomes": wire_outcomes}
     assert route.call_count == 1
-    assert cli_transcript(args, result, stdin=stdin_bytes, calls=respx2_router.calls) == snapshot()
+    transcript = cli_transcript(args, result, stdin=stdin_bytes, calls=respx2_router.calls)
+    assert transcript == snapshot("""\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders/2026", "record_key": "r1", "rank": 1, "payload":
+...|  ""}\\n{"pocket_key": "orders/2026", "record_key": "r2", "rank": 2, "payload":
+...|  "aGVsbG8="}\\n{"pocket_key": "orders/2026", "record_key": "r1", "rank": 10, "payload":
+...|  "bmV3"}\\n{"pocket_key": "orders/2026", "record_key": "r1", "rank": 5, "payload":
+...|  "b2xk"}'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders/2026","record_key":"r1","rank":1,"payload":""},{"pocket
+...| _key":"orders/2026","record_key":"r2","rank":2,"payload":"aGVsbG8="},{"pocket_key":"orders
+...| /2026","record_key":"r1","rank":10,"payload":"bmV3"},{"pocket_key":"orders/2026","record_k
+...| ey":"r1","rank":5,"payload":"b2xk"}]}
+out| {"outcomes": ["created", "new_key", "superseded", "stale"]}
+exit 0
+""")
 
 
 @pytest.mark.parametrize(
@@ -378,7 +454,32 @@ def test_cli_publish_batch_with_equal_rank_exits_6(
     assert result.stderr == ""
     assert _parse_single_utf8_json_line(result.stdout) == {"outcomes": wire_outcomes}
     assert route.call_count == 1
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "mixed-equal-rank": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "r0", "rank": 0, "payload":
+...|  "YQ=="}\\n{"pocket_key": "orders", "record_key": "r1", "rank": 1, "payload":
+...|  "YQ=="}\\n{"pocket_key": "orders", "record_key": "r2", "rank": 2, "payload": "YQ=="}'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"r0","rank":0,"payload":"YQ=="},{"pocket_
+...| key":"orders","record_key":"r1","rank":1,"payload":"YQ=="},{"pocket_key":"orders","record_
+...| key":"r2","rank":2,"payload":"YQ=="}]}
+out| {"outcomes": ["created", "equal_rank", "stale"]}
+exit 6
+""",
+            "all-equal-rank": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "r0", "rank": 0, "payload":
+...|  "YQ=="}\\n{"pocket_key": "orders", "record_key": "r1", "rank": 1, "payload": "YQ=="}'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"r0","rank":0,"payload":"YQ=="},{"pocket_
+...| key":"orders","record_key":"r1","rank":1,"payload":"YQ=="}]}
+out| {"outcomes": ["equal_rank", "equal_rank"]}
+exit 6
+""",
+        }
+    )
     transcript = cli_transcript(args, result, stdin=stdin_bytes, calls=respx2_router.calls)
     assert transcript == expected[case_name(request)]
 
@@ -450,7 +551,100 @@ def test_cli_publish_batch_maps_all_eleven_refusals(
         "status_code": int(case.status_code),
         "message": case.message,
     }
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "bad_request": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "aGVsbG8="}\\n'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"rec-1","rank":1,"payload":"aGVsbG8="}]}
+err| {"error": "bad_request", "status_code": 400, "message": "records[1].publisher_id: unknown
+...|  field `publisher_id`"}
+exit 20
+""",
+            "equal_rank": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "aGVsbG8="}\\n'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"rec-1","rank":1,"payload":"aGVsbG8="}]}
+err| {"error": "equal_rank", "status_code": 409, "message": "record already exists at rank 10"}
+exit 21
+""",
+            "lease_not_active": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "aGVsbG8="}\\n'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"rec-1","rank":1,"payload":"aGVsbG8="}]}
+err| {"error": "lease_not_active", "status_code": 409, "message": "lease ended"}
+exit 22
+""",
+            "lease_not_yours": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "aGVsbG8="}\\n'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"rec-1","rank":1,"payload":"aGVsbG8="}]}
+err| {"error": "lease_not_yours", "status_code": 403, "message": "owned by another consumer"}
+exit 23
+""",
+            "record_not_held": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "aGVsbG8="}\\n'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"rec-1","rank":1,"payload":"aGVsbG8="}]}
+err| {"error": "record_not_held", "status_code": 404, "message": "record not held"}
+exit 24
+""",
+            "mark_conflict": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "aGVsbG8="}\\n'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"rec-1","rank":1,"payload":"aGVsbG8="}]}
+err| {"error": "mark_conflict", "status_code": 409, "message": "already acked"}
+exit 25
+""",
+            "too_many_rows": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "aGVsbG8="}\\n'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"rec-1","rank":1,"payload":"aGVsbG8="}]}
+err| {"error": "too_many_rows", "status_code": 413, "message": "too many rows"}
+exit 26
+""",
+            "payload_too_large": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "aGVsbG8="}\\n'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"rec-1","rank":1,"payload":"aGVsbG8="}]}
+err| {"error": "payload_too_large", "status_code": 413, "message": "row 2 payload exceeds
+...|  limit"}
+exit 27
+""",
+            "body_too_large": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "aGVsbG8="}\\n'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"rec-1","rank":1,"payload":"aGVsbG8="}]}
+err| {"error": "body_too_large", "status_code": 413, "message": "body > 16 MiB"}
+exit 28
+""",
+            "not_ready": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "aGVsbG8="}\\n'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"rec-1","rank":1,"payload":"aGVsbG8="}]}
+err| {"error": "not_ready", "status_code": 503, "message": "stopping"}
+exit 29
+""",
+            "request_timeout": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "aGVsbG8="}\\n'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders","record_key":"rec-1","rank":1,"payload":"aGVsbG8="}]}
+err| {"error": "request_timeout", "status_code": 408, "message": "owner queue timed out"}
+exit 30
+""",
+        }
+    )
     transcript = cli_transcript(args, result, stdin=VALID_ROW_BYTES, calls=respx2_router.calls)
     assert transcript == expected[case.code]
 
@@ -468,7 +662,13 @@ def test_cli_publish_batch_transport_and_protocol_errors(
     assert conn_result.exit_code == EXIT_TRANSPORT_ERROR
     assert conn_result.stdout == ""
     assert _parse_single_utf8_json_line(conn_result.stderr)["error"] == "transport_error"
-    assert cli_transcript(args, conn_result, stdin=VALID_ROW_BYTES) == snapshot()
+    assert cli_transcript(args, conn_result, stdin=VALID_ROW_BYTES) == snapshot("""\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "aGVsbG8="}\\n'
+err| {"error": "transport_error", "message": "HTTP transport error during POST /records:
+...|  connection refused"}
+exit 10
+""")
 
     respx2_router.clear()
     respx2_router.post(f"{BASE_URL}/records").mock(side_effect=httpx2.ReadTimeout("timed out"))
@@ -476,7 +676,13 @@ def test_cli_publish_batch_transport_and_protocol_errors(
     assert timeout_result.exit_code == EXIT_TRANSPORT_TIMEOUT
     assert timeout_result.stdout == ""
     assert _parse_single_utf8_json_line(timeout_result.stderr)["error"] == "transport_timeout"
-    assert cli_transcript(args, timeout_result, stdin=VALID_ROW_BYTES) == snapshot()
+    assert cli_transcript(args, timeout_result, stdin=VALID_ROW_BYTES) == snapshot("""\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "aGVsbG8="}\\n'
+err| {"error": "transport_timeout", "message": "HTTP transport timeout during POST /records:
+...|  timed out"}
+exit 11
+""")
 
     respx2_router.clear()
     respx2_router.post(f"{BASE_URL}/records").mock(
@@ -488,7 +694,13 @@ def test_cli_publish_batch_transport_and_protocol_errors(
     proto_err = _parse_single_utf8_json_line(proto_result.stderr)
     assert proto_err["error"] == "protocol_error"
     assert proto_err["status_code"] == HTTPStatus.OK
-    assert cli_transcript(args, proto_result, stdin=VALID_ROW_BYTES) == snapshot()
+    assert cli_transcript(args, proto_result, stdin=VALID_ROW_BYTES) == snapshot("""\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "aGVsbG8="}\\n'
+err| {"error": "protocol_error", "status_code": 200, "message": "Expected 1 batch publish
+...|  outcomes, got 2."}
+exit 12
+""")
 
 
 @pytest.mark.parametrize("source", ["file", "default-stdin", "dash-stdin"])
@@ -559,7 +771,44 @@ def test_cli_publish_batch_input_sources_and_extreme_values(
             },
         ]
     }
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "file": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch --input
+...|  <tmp_path>/batch.jsonl
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders/é","record_key":"100%
+...|  ok","rank":-9223372036854775808,"payload":""},{"pocket_key":"..","record_key":"a/b\\u0000
+...| c","rank":9223372036854775807,"payload":"/wD+DQphYmM="}]}
+out| {"outcomes": ["created", "new_key"]}
+exit 0
+""",
+            "default-stdin": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders/\\xc3\\xa9", "record_key": "100% ok", "rank":
+...|  -9223372036854775808, "payload": ""}\\n{"pocket_key": "..", "record_key":
+...|  "a/b\\\\u0000c", "rank": 9223372036854775807, "payload": "/wD+DQphYmM="}'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders/é","record_key":"100%
+...|  ok","rank":-9223372036854775808,"payload":""},{"pocket_key":"..","record_key":"a/b\\u0000
+...| c","rank":9223372036854775807,"payload":"/wD+DQphYmM="}]}
+out| {"outcomes": ["created", "new_key"]}
+exit 0
+""",
+            "dash-stdin": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch --input -
+stdin| b'{"pocket_key": "orders/\\xc3\\xa9", "record_key": "100% ok", "rank":
+...|  -9223372036854775808, "payload": ""}\\n{"pocket_key": "..", "record_key":
+...|  "a/b\\\\u0000c", "rank": 9223372036854775807, "payload": "/wD+DQphYmM="}'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"orders/é","record_key":"100%
+...|  ok","rank":-9223372036854775808,"payload":""},{"pocket_key":"..","record_key":"a/b\\u0000
+...| c","rank":9223372036854775807,"payload":"/wD+DQphYmM="}]}
+out| {"outcomes": ["created", "new_key"]}
+exit 0
+""",
+        }
+    )
     transcript = cli_transcript(
         args,
         result,
@@ -629,7 +878,7 @@ def test_cli_publish_batch_lf_splitting_u2028_crlf_blank_lines_and_bare_cr_white
 ) -> None:
     """U+2028 inside JSON, CRLF, JSON-whitespace blank lines, and bare CR between tokens work."""
     row_u2028 = (
-        '{"pocket_key": "p\u20281", "record_key": "k1", "rank": 1, "payload": "YQ=="}'
+        '{"pocket_key": "p\u20281", "record_key": "rec-1", "rank": 1, "payload": "YQ=="}'
     ).encode("utf-8")
     row_bare_cr = (
         b'{\r"pocket_key":\r"p2",\r"record_key":\r"k2",\r"rank":\r2,\r"payload":\r"Yg=="\r}'
@@ -649,11 +898,23 @@ def test_cli_publish_batch_lf_splitting_u2028_crlf_blank_lines_and_bare_cr_white
     decoded = json.loads(route.calls[0].request.content.decode("utf-8"))
     assert decoded == {
         "records": [
-            {"pocket_key": "p\u20281", "record_key": "k1", "rank": 1, "payload": "YQ=="},
+            {"pocket_key": "p\u20281", "record_key": "rec-1", "rank": 1, "payload": "YQ=="},
             {"pocket_key": "p2", "record_key": "k2", "rank": 2, "payload": "Yg=="},
         ]
     }
-    assert cli_transcript(args, result, stdin=stdin_bytes, calls=respx2_router.calls) == snapshot()
+    transcript = cli_transcript(args, result, stdin=stdin_bytes, calls=respx2_router.calls)
+    assert transcript == snapshot("""\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b' \\t\\r\\n\\r\\n{"pocket_key": "p\\xe2\\x80\\xa81", "record_key": "rec-1", "rank": 1,
+...|  "payload": "YQ=="}\\r\\n\\t
+...|  \\n{\\r"pocket_key":\\r"p2",\\r"record_key":\\r"k2",\\r"rank":\\r2,\\r"payload":\\r"Yg=="
+...| \\r}\\n   \\r'
+sent| POST http://pachinko.invalid/records (application/json)
+sent| {"records":[{"pocket_key":"p⟨U+2028⟩1","record_key":"rec-1","rank":1,"payload":"YQ=="},{"
+...| pocket_key":"p2","record_key":"k2","rank":2,"payload":"Yg=="}]}
+out| {"outcomes": ["created", "new_key"]}
+exit 0
+""")
 
 
 def test_cli_publish_batch_line_numbers_count_blank_lines(
@@ -670,7 +931,14 @@ def test_cli_publish_batch_line_numbers_count_blank_lines(
     assert err["error"] == "invalid_argument"
     assert err["message"] == "Line 3: invalid JSON."
     assert len(respx2_router.calls) == 0
-    assert cli_transcript(args, result, stdin=stdin_bytes, calls=respx2_router.calls) == snapshot()
+    transcript = cli_transcript(args, result, stdin=stdin_bytes, calls=respx2_router.calls)
+    assert transcript == snapshot("""\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'\\n \\t\\r\\n{bad json}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 3: invalid JSON."}
+exit 2
+""")
 
 
 @pytest.mark.parametrize(
@@ -693,7 +961,31 @@ def test_cli_publish_batch_zero_non_blank_lines_exits_2(
     assert err["error"] == "invalid_argument"
     assert "no records" in str(err["message"]).lower()
     assert len(respx2_router.calls) == 0
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "empty": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b''
+sent| nothing
+err| {"error": "invalid_argument", "message": "Batch input contains no records."}
+exit 2
+""",
+            "single-lf": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Batch input contains no records."}
+exit 2
+""",
+            "only-json-whitespace-lines": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b' \\t\\r\\n\\r\\n   \\t'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Batch input contains no records."}
+exit 2
+""",
+        }
+    )
     transcript = cli_transcript(args, result, stdin=empty_input, calls=respx2_router.calls)
     assert transcript == expected[case_name(request)]
 
@@ -722,7 +1014,248 @@ def test_cli_publish_batch_rejects_every_row_error_on_line_1(
     assert case.expected_substring in message
     assert len(respx2_router.calls) == 0
     if case.snapshot_safe:
-        expected = snapshot()
+        expected = snapshot(
+            {
+                "invalid-utf8": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'\\xff\\xfe\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: input is not valid UTF-8."}
+exit 2
+""",
+                "invalid-json": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{not json\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: invalid JSON."}
+exit 2
+""",
+                "two-objects-bare-cr": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload":
+...|  "aGVsbG8="}\\r{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload":
+...|  "aGVsbG8="}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: invalid JSON."}
+exit 2
+""",
+                "non-json-ws-vtab": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'\\x0b\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: invalid JSON."}
+exit 2
+""",
+                "non-json-ws-ff": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'\\x0c\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: invalid JSON."}
+exit 2
+""",
+                "non-json-ws-nbsp": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'\\xc2\\xa0\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: invalid JSON."}
+exit 2
+""",
+                "non-json-ws-ls": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'\\xe2\\x80\\xa8\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: invalid JSON."}
+exit 2
+""",
+                "bom-alone": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'\\xef\\xbb\\xbf\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: invalid JSON."}
+exit 2
+""",
+                "bom-before-valid-row": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'\\xef\\xbb\\xbf{"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload":
+...|  "aGVsbG8="}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: invalid JSON."}
+exit 2
+""",
+                "json-nan": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "p", "record_key": "k", "rank": NaN, "payload": ""}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: non-standard JSON constant 'NaN' is not
+...|  allowed."}
+exit 2
+""",
+                "json-infinity": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "p", "record_key": "k", "rank": Infinity, "payload": ""}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: non-standard JSON constant 'Infinity' is
+...|  not allowed."}
+exit 2
+""",
+                "json-neg-infinity": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "p", "record_key": "k", "rank": -Infinity, "payload": ""}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: non-standard JSON constant '-Infinity'
+...|  is not allowed."}
+exit 2
+""",
+                "repeated-key": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "p", "record_key": "k", "rank": 1, "rank": 2, "payload": ""}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: duplicate JSON key 'rank'."}
+exit 2
+""",
+                "non-object-array": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'["orders", "rec-1", 1, ""]\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: expected a JSON object."}
+exit 2
+""",
+                "non-object-string": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'"orders"\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: expected a JSON object."}
+exit 2
+""",
+                "non-object-int": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'123\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: expected a JSON object."}
+exit 2
+""",
+                "non-object-null": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'null\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: expected a JSON object."}
+exit 2
+""",
+                "missing-key": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "p", "record_key": "k", "rank": 1}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: missing required field(s): payload."}
+exit 2
+""",
+                "extra-key": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "p", "record_key": "k", "rank": 1, "payload": "", "extra": 1}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: unknown field(s): extra."}
+exit 2
+""",
+                "rank-bool": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "p", "record_key": "k", "rank": true, "payload": ""}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: rank must be an int, not bool or another
+...|  type."}
+exit 2
+""",
+                "rank-float": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "p", "record_key": "k", "rank": 1.5, "payload": ""}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: rank must be an int, not bool or another
+...|  type."}
+exit 2
+""",
+                "pocket-key-non-str": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": 123, "record_key": "k", "rank": 1, "payload": ""}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: pocket_key must be a str."}
+exit 2
+""",
+                "record-key-non-str": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "p", "record_key": 123, "rank": 1, "payload": ""}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: record_key must be a str."}
+exit 2
+""",
+                "payload-non-str": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "p", "record_key": "k", "rank": 1, "payload": 123}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: payload must be a str."}
+exit 2
+""",
+                "empty-pocket-key": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "", "record_key": "k", "rank": 1, "payload": ""}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: pocket_key must not be empty."}
+exit 2
+""",
+                "empty-record-key": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "p", "record_key": "", "rank": 1, "payload": ""}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: record_key must not be empty."}
+exit 2
+""",
+                "lone-surrogate-key": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "\\\\ud800", "record_key": "k", "rank": 1, "payload": ""}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: pocket_key must be valid UTF-8 without
+...|  lone surrogates."}
+exit 2
+""",
+                "rank-out-of-range": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "p", "record_key": "k", "rank": 9223372036854775808, "payload": ""}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: rank is outside signed 64-bit range
+...|  [-9223372036854775808, 9223372036854775807]."}
+exit 2
+""",
+                "base64-unpadded": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "p", "record_key": "k", "rank": 1, "payload": "aGVsbG8"}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: encoded payload length must be a
+...|  multiple of 4."}
+exit 2
+""",
+                "base64-whitespace": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "p", "record_key": "k", "rank": 1, "payload": "aGVs bG="}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: encoded payload is not valid standard
+...|  base64."}
+exit 2
+""",
+                "base64-non-canonical-bits": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "p", "record_key": "k", "rank": 1, "payload": "YR=="}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: encoded payload is not canonical padded
+...|  RFC 4648 standard base64."}
+exit 2
+""",
+                "base64-urlsafe": """\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{"pocket_key": "p", "record_key": "k", "rank": 1, "payload": "ab-_"}\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: encoded payload is not valid standard
+...|  base64."}
+exit 2
+""",
+            }
+        )
         transcript = cli_transcript(args, result, stdin=stdin_bytes, calls=respx2_router.calls)
         assert transcript == expected[case.label]
 
@@ -767,7 +1300,14 @@ def test_cli_publish_batch_reports_first_bad_line_in_order(
         "message": "Line 1: invalid JSON.",
     }
     assert len(respx2_router.calls) == 0
-    assert cli_transcript(args, result, stdin=stdin_bytes, calls=respx2_router.calls) == snapshot()
+    transcript = cli_transcript(args, result, stdin=stdin_bytes, calls=respx2_router.calls)
+    assert transcript == snapshot("""\
+$ pachinko-client --base-url http://pachinko.invalid publish-batch
+stdin| b'{bad line 1}\\n\\xff\\xfe\\n'
+sent| nothing
+err| {"error": "invalid_argument", "message": "Line 1: invalid JSON."}
+exit 2
+""")
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX non-blocking pipes")
@@ -820,7 +1360,12 @@ def test_cli_publish_batch_subprocess_non_blocking_stdin_exits_2_without_request
         ),
     }
     transcript = cli_transcript(args, proc, replace={base_url: "http://127.0.0.1:<port>"})
-    assert transcript == snapshot()
+    assert transcript == snapshot("""\
+$ pachinko-client --base-url http://127.0.0.1:<port> publish-batch
+err| {"error": "invalid_argument", "message": "Cannot read batch input from '-': stdin is
+...|  non-blocking; pass a file instead."}
+exit 2
+""")
 
 
 @pytest.mark.parametrize(
@@ -890,7 +1435,22 @@ def test_cli_publish_batch_subprocess_closed_or_write_only_stdin_exits_2(
     assert "'-'" in message
     if fd0_mode == "closed":
         assert message == "Cannot read batch input from '-': stdin is closed."
-        expected = snapshot()
+        expected = snapshot(
+            {
+                "default-closed": """\
+$ pachinko-client --base-url http://127.0.0.1:<port> publish-batch <&-
+err| {"error": "invalid_argument", "message": "Cannot read batch input from '-': stdin is
+...|  closed."}
+exit 2
+""",
+                "dash-closed": """\
+$ pachinko-client --base-url http://127.0.0.1:<port> publish-batch --input - <&-
+err| {"error": "invalid_argument", "message": "Cannot read batch input from '-': stdin is
+...|  closed."}
+exit 2
+""",
+            }
+        )
         transcript = cli_transcript(
             args,
             proc,
@@ -949,6 +1509,45 @@ def test_cli_publish_batch_subprocess_requires_base_url_before_reading_closed_st
         "error": "invalid_argument",
         "message": MISSING_BASE_URL_MSG,
     }
-    expected = snapshot()
+    expected = snapshot(
+        {
+            "default-omitted": """\
+$ pachinko-client publish-batch <&-
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+""",
+            "default-empty-flag": """\
+$ pachinko-client --base-url '' publish-batch <&-
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+""",
+            "default-empty-env": """\
+$ PACHINKO_BASE_URL='' pachinko-client publish-batch <&-
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+""",
+            "dash-omitted": """\
+$ pachinko-client publish-batch --input - <&-
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+""",
+            "dash-empty-flag": """\
+$ pachinko-client --base-url '' publish-batch --input - <&-
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+""",
+            "dash-empty-env": """\
+$ PACHINKO_BASE_URL='' pachinko-client publish-batch --input - <&-
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+""",
+        }
+    )
     transcript = cli_transcript(args, proc, env=extra_env, redirect="<&-")
     assert transcript == expected[case_name(request)]
