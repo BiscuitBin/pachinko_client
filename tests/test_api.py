@@ -84,6 +84,7 @@ EXPECTED_PUBLIC_ALL: list[str] = [
     "PachinkoError",
     "PayloadTooLargeError",
     "ProtocolError",
+    "PublishOutcome",
     "PullResult",
     "PullTimeoutError",
     "PulledRecord",
@@ -101,7 +102,7 @@ EXPECTED_PUBLIC_ALL: list[str] = [
 
 
 def test_public_api_exports_expected_surface(imported: dict[str, object]) -> None:
-    """`pachinko_client.__all__` exports the exact current public surface."""
+    """`pachinko_client.__all__` exports the exact expected public surface."""
     assert imported["all"] == EXPECTED_PUBLIC_ALL
     assert imported["all_type"] == "list"
 

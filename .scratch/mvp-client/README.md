@@ -74,6 +74,7 @@ Decision 0025 and T52 keep the error body `{"error": code, "message": text}` and
 | 08 | [Batch publish](issues/08-batch-publish.md) | 04 |
 | 09 | [Held-lease helper](issues/09-held-lease-helper.md) | 07 |
 | 10 | [MVP close-out](issues/10-mvp-close-out.md) | 06, 08, 09 |
+| 11 | [Inline snapshots for the remaining tests](issues/11-inline-snapshots-for-remaining-tests.md) | 04 |
 
 Some tickets can run in parallel: 04 with 05; 06, 07 and 08 with each other; and 09 with 06 and 08. They all add to the same shared files, so each one rebases onto the current `main` before hand-back and keeps every gate already there. The shared files are:
 

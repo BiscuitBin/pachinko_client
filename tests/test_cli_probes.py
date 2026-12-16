@@ -12,6 +12,7 @@ import httpx2
 import pytest
 import respx2
 import typer
+from inline_snapshot import snapshot
 from typer.testing import CliRunner
 
 from pachinko_client import (
@@ -43,6 +44,7 @@ from pachinko_client.cli import (
     app,
     main,
 )
+from snapshot_views import case_name, cli_transcript
 
 BASE_URL = "http://pachinko.invalid"
 EXIT_OK = 0
@@ -110,6 +112,30 @@ def test_cli_healthz_healthy_non_ok_and_refusal(
         "message": "starting",
     }
 
+    args = ["--base-url", BASE_URL, "healthz"]
+    runs = (ok_result, bad_result, not_ready_result)
+    transcripts = [
+        cli_transcript(args, run, calls=[call])
+        for run, call in zip(runs, respx2_router.calls, strict=True)
+    ]
+    assert "\n".join(transcripts) == snapshot("""\
+$ pachinko-client --base-url http://pachinko.invalid healthz
+sent| GET http://pachinko.invalid/healthz
+out| {"ok": true}
+exit 0
+
+$ pachinko-client --base-url http://pachinko.invalid healthz
+sent| GET http://pachinko.invalid/healthz
+err| {"error": "protocol_error", "status_code": 200, "message": "Expected exact raw bytes b'ok'
+...|  from GET /healthz."}
+exit 12
+
+$ pachinko-client --base-url http://pachinko.invalid healthz
+sent| GET http://pachinko.invalid/healthz
+err| {"error": "not_ready", "status_code": 503, "message": "starting"}
+exit 29
+""")
+
 
 def test_cli_readyz_ready_and_not_ready_outcomes(
     respx2_router: respx2.MockRouter,
@@ -152,6 +178,29 @@ def test_cli_readyz_ready_and_not_ready_outcomes(
     }
     assert stopping_res.stderr == ""
 
+    args = ["--base-url", BASE_URL, "readyz"]
+    runs = (ready_res, starting_res, stopping_res)
+    transcripts = [
+        cli_transcript(args, run, calls=[call])
+        for run, call in zip(runs, respx2_router.calls, strict=True)
+    ]
+    assert "\n".join(transcripts) == snapshot("""\
+$ pachinko-client --base-url http://pachinko.invalid readyz
+sent| GET http://pachinko.invalid/readyz
+out| {"ready": true}
+exit 0
+
+$ pachinko-client --base-url http://pachinko.invalid readyz
+sent| GET http://pachinko.invalid/readyz
+out| {"ready": false, "message": "starting"}
+exit 3
+
+$ pachinko-client --base-url http://pachinko.invalid readyz
+sent| GET http://pachinko.invalid/readyz
+out| {"ready": false, "message": "stopping"}
+exit 3
+""")
+
 
 def test_cli_handles_lone_surrogates_in_refusal_and_readyz_json(
     respx2_router: respx2.MockRouter,
@@ -187,6 +236,23 @@ def test_cli_handles_lone_surrogates_in_refusal_and_readyz_json(
         "message": "\ud800",
     }
 
+    healthz_call, readyz_call = respx2_router.calls
+    transcripts = [
+        cli_transcript(["--base-url", BASE_URL, "healthz"], healthz_res, calls=[healthz_call]),
+        cli_transcript(["--base-url", BASE_URL, "readyz"], readyz_res, calls=[readyz_call]),
+    ]
+    assert "\n".join(transcripts) == snapshot("""\
+$ pachinko-client --base-url http://pachinko.invalid healthz
+sent| GET http://pachinko.invalid/healthz
+err| {"error": "bad_request", "status_code": 400, "message": "\\ud800"}
+exit 20
+
+$ pachinko-client --base-url http://pachinko.invalid readyz
+sent| GET http://pachinko.invalid/readyz
+out| {"ready": false, "message": "\\ud800"}
+exit 3
+""")
+
 
 def test_cli_root_base_url_env_precedence_and_missing_or_invalid_options(
     respx2_router: respx2.MockRouter,
@@ -204,10 +270,17 @@ def test_cli_root_base_url_env_precedence_and_missing_or_invalid_options(
     assert _parse_single_utf8_json_line(env_res.stdout) == {"ok": True}
     assert env_route.call_count == 1
 
-    flag_res = _runner().invoke(app, ["--base-url", flag_url, "healthz"])
+    flag_args = ["--base-url", flag_url, "healthz"]
+    flag_res = _runner().invoke(app, flag_args)
     assert flag_res.exit_code == EXIT_OK
     assert _parse_single_utf8_json_line(flag_res.stdout) == {"ok": True}
     assert flag_route.call_count == 1
+    env = {"PACHINKO_BASE_URL": env_url}
+    env_call, flag_call = respx2_router.calls
+    transcripts = [
+        cli_transcript(["healthz"], env_res, env=env, calls=[env_call]),
+        cli_transcript(flag_args, flag_res, env=env, calls=[flag_call]),
+    ]
 
     # Clear PACHINKO_BASE_URL explicitly so shell state cannot mask missing-base-URL errors.
     monkeypatch.delenv("PACHINKO_BASE_URL", raising=False)
@@ -226,12 +299,75 @@ def test_cli_root_base_url_env_precedence_and_missing_or_invalid_options(
         err = _parse_single_utf8_json_line(res.stderr)
         assert err["error"] == "invalid_argument"
         assert isinstance(err["message"], str)
+        transcripts.append(cli_transcript(bad_args, res, calls=respx2_router.calls[2:]))
 
     monkeypatch.setenv("PACHINKO_BASE_URL", "")
     empty_env_res = _runner().invoke(app, ["healthz"])
     assert empty_env_res.exit_code == EXIT_INVALID_ARGUMENT
     assert empty_env_res.stdout == ""
     assert _parse_single_utf8_json_line(empty_env_res.stderr)["error"] == "invalid_argument"
+    env = {"PACHINKO_BASE_URL": ""}
+    calls = respx2_router.calls[2:]
+    transcripts.append(cli_transcript(["healthz"], empty_env_res, env=env, calls=calls))
+    assert "\n".join(transcripts) == snapshot("""\
+$ PACHINKO_BASE_URL=http://env-host.invalid pachinko-client healthz
+sent| GET http://env-host.invalid/healthz
+out| {"ok": true}
+exit 0
+
+$ PACHINKO_BASE_URL=http://env-host.invalid pachinko-client --base-url http://flag-host.invalid
+...|  healthz
+sent| GET http://flag-host.invalid/healthz
+out| {"ok": true}
+exit 0
+
+$ pachinko-client healthz
+sent| nothing
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+
+$ pachinko-client readyz
+sent| nothing
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+
+$ pachinko-client --base-url '' healthz
+sent| nothing
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+
+$ pachinko-client --base-url ftp://bad.invalid healthz
+sent| nothing
+err| {"error": "invalid_argument", "message": "base_url scheme must be 'http' or 'https'."}
+exit 2
+
+$ pachinko-client --base-url http://pachinko.invalid --timeout 0 healthz
+sent| nothing
+err| {"error": "invalid_argument", "message": "ClientTimeout.connect must be a positive finite
+...|  number."}
+exit 2
+
+$ pachinko-client --base-url http://pachinko.invalid --timeout -1 healthz
+sent| nothing
+err| {"error": "invalid_argument", "message": "ClientTimeout.connect must be a positive finite
+...|  number."}
+exit 2
+
+$ pachinko-client --base-url http://pachinko.invalid --timeout nan healthz
+sent| nothing
+err| {"error": "invalid_argument", "message": "ClientTimeout.connect must be a positive finite
+...|  number."}
+exit 2
+
+$ PACHINKO_BASE_URL='' pachinko-client healthz
+sent| nothing
+err| {"error": "invalid_argument", "message": "Missing required --base-url option or
+...|  PACHINKO_BASE_URL."}
+exit 2
+""")
 
 
 def test_cli_timeout_omitted_uses_default_and_explicit_sets_uniform_phases(
@@ -288,6 +424,26 @@ def test_cli_transport_errors_map_to_exit_10_and_11(
     assert timeout_res.stdout == ""
     assert _parse_single_utf8_json_line(timeout_res.stderr)["error"] == "transport_timeout"
 
+    args = ["--base-url", BASE_URL, "healthz"]
+    runs = (connect_res, timeout_res)
+    transcripts = [
+        cli_transcript(args, run, calls=[call])
+        for run, call in zip(runs, respx2_router.calls, strict=True)
+    ]
+    assert "\n".join(transcripts) == snapshot("""\
+$ pachinko-client --base-url http://pachinko.invalid healthz
+sent| GET http://pachinko.invalid/healthz
+err| {"error": "transport_error", "message": "HTTP transport error during GET /healthz:
+...|  connection refused"}
+exit 10
+
+$ pachinko-client --base-url http://pachinko.invalid healthz
+sent| GET http://pachinko.invalid/healthz
+err| {"error": "transport_timeout", "message": "HTTP transport timeout during GET /healthz:
+...|  timed out"}
+exit 11
+""")
+
 
 @pytest.mark.parametrize(
     ("env_var", "env_val"),
@@ -299,6 +455,7 @@ def test_cli_transport_errors_map_to_exit_10_and_11(
     ],
 )
 def test_cli_trust_env_invalid_proxy_or_cert_env_exits_two(
+    request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
     env_var: str,
     env_val: str,
@@ -320,12 +477,47 @@ def test_cli_trust_env_invalid_proxy_or_cert_env_exits_two(
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(env_var, env_val)
 
-    res = _runner().invoke(app, ["--base-url", BASE_URL, "--trust-env", "healthz"])
+    args = ["--base-url", BASE_URL, "--trust-env", "healthz"]
+    res = _runner().invoke(app, args)
     assert res.exit_code == EXIT_INVALID_ARGUMENT, res.output
     assert res.stdout == ""
     err = _parse_single_utf8_json_line(res.stderr)
     assert err["error"] == "invalid_argument"
     assert isinstance(err["message"], str)
+    expected = snapshot(
+        {
+            "malformed-proxy-url": """\
+$ HTTP_PROXY=http://127.0.0.1:abc pachinko-client --base-url http://pachinko.invalid
+...|  --trust-env healthz
+err| {"error": "invalid_argument", "message": "Invalid HTTP client environment configuration:
+...|  Invalid port: 'abc'"}
+exit 2
+""",
+            "unsupported-proxy-scheme": """\
+$ HTTP_PROXY=ftp://127.0.0.1:8080 pachinko-client --base-url http://pachinko.invalid
+...|  --trust-env healthz
+err| {"error": "invalid_argument", "message": "Invalid HTTP client environment configuration:
+...|  Unknown scheme for proxy URL URL('ftp://127.0.0.1:8080')"}
+exit 2
+""",
+            "socks-without-socksio": """\
+$ HTTP_PROXY=socks5://127.0.0.1:1080 pachinko-client --base-url http://pachinko.invalid
+...|  --trust-env healthz
+err| {"error": "invalid_argument", "message": "Invalid HTTP client environment configuration:
+...|  Using SOCKS proxy, but the 'socksio' package is not installed. Make sure to install httpx
+...|  using `pip install httpx[socks]`."}
+exit 2
+""",
+            "missing-ssl-cert": """\
+$ SSL_CERT_FILE=/nonexistent/pachinko-ca.pem pachinko-client --base-url http://pachinko.invalid
+...|  --trust-env healthz
+err| {"error": "invalid_argument", "message": "Invalid HTTP client environment configuration:
+...|  [Errno 2] No such file or directory"}
+exit 2
+""",
+        }
+    )
+    assert cli_transcript(args, res, env={env_var: env_val}) == expected[case_name(request)]
 
 
 def test_cli_no_trust_env_ignores_bad_proxy_env_var(
@@ -364,10 +556,18 @@ def test_cli_stream_error_exits_ten(
     monkeypatch.delenv("PACHINKO_BASE_URL", raising=False)
     respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=httpx2.StreamClosed())
 
-    res = _runner().invoke(app, ["--base-url", BASE_URL, "healthz"])
+    args = ["--base-url", BASE_URL, "healthz"]
+    res = _runner().invoke(app, args)
     assert res.exit_code == EXIT_TRANSPORT_ERROR, res.output
     assert res.stdout == ""
     assert _parse_single_utf8_json_line(res.stderr)["error"] == "transport_error"
+    assert cli_transcript(args, res, calls=respx2_router.calls) == snapshot("""\
+$ pachinko-client --base-url http://pachinko.invalid healthz
+sent| GET http://pachinko.invalid/healthz
+err| {"error": "transport_error", "message": "HTTP transport error during GET /healthz:
+...|  Attempted to read or stream content, but the stream has been closed."}
+exit 10
+""")
 
 
 class _CliResult(Protocol):
