@@ -488,12 +488,8 @@ async def test_pull_rejects_unserializable_huge_limit_chained_from_value_error(
 
     assert isinstance(exc_info.value.__cause__, ValueError)
     assert respx2_router.calls.call_count == 0
-    assert error_view(exc_info.value) == snapshot("""\
-raised| InvalidArgumentError: limit cannot be serialized to JSON: Exceeds the limit (4300
-...|  digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the
-...|  limit
-cause| ValueError
-""")
+    # The rest of the message is Python's own and names its configurable digit limit.
+    assert str(exc_info.value).startswith("limit cannot be serialized to JSON: ")
 
 
 @pytest.mark.parametrize(

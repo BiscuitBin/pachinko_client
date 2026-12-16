@@ -465,23 +465,66 @@ async def test_get_lease_encodes_consumer_id_path_segment_verbatim(
     # Both clients must send the same request, so they share one entry.
     expected = snapshot(
         {
-            "http://pachinko.invalid a/b": "sent| GET http://pachinko.invalid/consumers/a%2Fb/lease\n",
-            "http://pachinko.invalid/api/v1 a/b": "sent| GET http://pachinko.invalid/api/v1/consumers/a%2Fb/lease\n",
-            "http://pachinko.invalid 100%done": "sent| GET http://pachinko.invalid/consumers/100%25done/lease\n",
-            "http://pachinko.invalid/api/v1 100%done": "sent| GET http://pachinko.invalid/api/v1/consumers/100%25done/lease\n",
-            "http://pachinko.invalid a b": "sent| GET http://pachinko.invalid/consumers/a%20b/lease\n",
-            "http://pachinko.invalid/api/v1 a b": "sent| GET http://pachinko.invalid/api/v1/consumers/a%20b/lease\n",
-            "http://pachinko.invalid é/日本語": "sent| GET http://pachinko.invalid/consumers/%C3%A9%2F%E6%97%A5%E6%9C%AC%E8%AA%9E/lease\n",
-            "http://pachinko.invalid/api/v1 é/日本語": "sent| GET http://pachinko.invalid/api/v1/consumers/%C3%A9%2F%E6%97%A5%E6%9C%AC%E8%AA%9E/lease\n",
-            "http://pachinko.invalid .": "sent| GET http://pachinko.invalid/consumers/%2E/lease\n",
-            "http://pachinko.invalid/api/v1 .": "sent| GET http://pachinko.invalid/api/v1/consumers/%2E/lease\n",
-            "http://pachinko.invalid ..": "sent| GET http://pachinko.invalid/consumers/%2E%2E/lease\n",
-            "http://pachinko.invalid/api/v1 ..": "sent| GET http://pachinko.invalid/api/v1/consumers/%2E%2E/lease\n",
-            "http://pachinko.invalid q?x#y+z": "sent| GET http://pachinko.invalid/consumers/q%3Fx%23y%2Bz/lease\n",
-            "http://pachinko.invalid/api/v1 q?x#y+z": "sent| GET http://pachinko.invalid/api/v1/consumers/q%3Fx%23y%2Bz/lease\n",
+            "http://pachinko.invalid a/b": """\
+get_lease('a/b')
+sent| GET http://pachinko.invalid/consumers/a%2Fb/lease
+""",
+            "http://pachinko.invalid/api/v1 a/b": """\
+get_lease('a/b')
+sent| GET http://pachinko.invalid/api/v1/consumers/a%2Fb/lease
+""",
+            "http://pachinko.invalid 100%done": """\
+get_lease('100%done')
+sent| GET http://pachinko.invalid/consumers/100%25done/lease
+""",
+            "http://pachinko.invalid/api/v1 100%done": """\
+get_lease('100%done')
+sent| GET http://pachinko.invalid/api/v1/consumers/100%25done/lease
+""",
+            "http://pachinko.invalid a b": """\
+get_lease('a b')
+sent| GET http://pachinko.invalid/consumers/a%20b/lease
+""",
+            "http://pachinko.invalid/api/v1 a b": """\
+get_lease('a b')
+sent| GET http://pachinko.invalid/api/v1/consumers/a%20b/lease
+""",
+            "http://pachinko.invalid é/日本語": """\
+get_lease('é/日本語')
+sent| GET http://pachinko.invalid/consumers/%C3%A9%2F%E6%97%A5%E6%9C%AC%E8%AA%9E/lease
+""",
+            "http://pachinko.invalid/api/v1 é/日本語": """\
+get_lease('é/日本語')
+sent| GET http://pachinko.invalid/api/v1/consumers/%C3%A9%2F%E6%97%A5%E6%9C%AC%E8%AA%9E/lease
+""",
+            "http://pachinko.invalid .": """\
+get_lease('.')
+sent| GET http://pachinko.invalid/consumers/%2E/lease
+""",
+            "http://pachinko.invalid/api/v1 .": """\
+get_lease('.')
+sent| GET http://pachinko.invalid/api/v1/consumers/%2E/lease
+""",
+            "http://pachinko.invalid ..": """\
+get_lease('..')
+sent| GET http://pachinko.invalid/consumers/%2E%2E/lease
+""",
+            "http://pachinko.invalid/api/v1 ..": """\
+get_lease('..')
+sent| GET http://pachinko.invalid/api/v1/consumers/%2E%2E/lease
+""",
+            "http://pachinko.invalid q?x#y+z": """\
+get_lease('q?x#y+z')
+sent| GET http://pachinko.invalid/consumers/q%3Fx%23y%2Bz/lease
+""",
+            "http://pachinko.invalid/api/v1 q?x#y+z": """\
+get_lease('q?x#y+z')
+sent| GET http://pachinko.invalid/api/v1/consumers/q%3Fx%23y%2Bz/lease
+""",
         }
     )
-    assert request_view(respx2_router.calls) == expected[f"{raw_base} {consumer_id}"]
+    view = f"get_lease({consumer_id!r})\n" + request_view(respx2_router.calls)
+    assert view == expected[f"{raw_base} {consumer_id}"]
 
 
 @pytest.mark.parametrize(

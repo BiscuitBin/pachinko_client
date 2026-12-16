@@ -807,17 +807,30 @@ exit 0
 
 
 @pytest.mark.parametrize(
-    "command_args",
+    ("command_args", "reason"),
     [
-        pytest.param(["pull"], id="pull-missing-consumer-id"),
-        pytest.param(["lease"], id="lease-missing-consumer-id"),
-        pytest.param(["pull", "consumer-1", "--limit", "many"], id="pull-non-integer-limit"),
+        pytest.param(
+            ["pull"],
+            "Missing argument 'CONSUMER_ID'.",
+            id="pull-missing-consumer-id",
+        ),
+        pytest.param(
+            ["lease"],
+            "Missing argument 'CONSUMER_ID'.",
+            id="lease-missing-consumer-id",
+        ),
+        pytest.param(
+            ["pull", "consumer-1", "--limit", "many"],
+            "Invalid value for '--limit'",
+            id="pull-non-integer-limit",
+        ),
     ],
 )
 def test_cli_pull_and_lease_usage_errors_exit_two_with_zero_requests(
     request: pytest.FixtureRequest,
     respx2_router: respx2.MockRouter,
     command_args: list[str],
+    reason: str,
 ) -> None:
     """A missing consumer id or non-integer `--limit` keeps Typer's usage text and exits 2."""
     args = ["--base-url", BASE_URL, *command_args]
@@ -826,6 +839,7 @@ def test_cli_pull_and_lease_usage_errors_exit_two_with_zero_requests(
     assert res.exit_code == EXIT_INVALID_ARGUMENT, res.output
     assert res.stdout == ""
     assert f"Usage: pachinko-client {command_args[0]} [OPTIONS] {{CONSUMER_ID}}" in res.stderr
+    assert reason in res.stderr
     assert respx2_router.calls.call_count == 0
     expected = snapshot(
         {
