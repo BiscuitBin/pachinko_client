@@ -5,9 +5,9 @@
 import io
 import json
 import os
-import select
 import sys
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -270,33 +270,17 @@ def readyz_command(ctx: typer.Context) -> None:
     _run_client_command(ctx, _op)
 
 
-_STDIN_CHUNK_BYTES: int = 64 * 1024
-
-
 def _read_stdin_bytes(buffer: BinaryIO) -> bytes:
-    """Read binary stdin to end of file, even when it is non-blocking.
+    """Read binary stdin to end of file, refusing a non-blocking stream.
 
-    On a non-blocking stream `buffer.read()` stops at the first gap, or returns `None` when nothing
-    has arrived. The flag is shared with every process that holds the stream, so this waits for the
-    rest and never changes it.
+    On a non-blocking stream `buffer.read()` stops at the first gap, so a cut payload would be
+    published as if it were whole.
     """
-    data: bytes | None = buffer.read()
-    try:
-        fd = buffer.fileno()
-    except io.UnsupportedOperation:
-        return data or b""
-    if sys.platform == "win32" or os.get_blocking(fd):
-        return data or b""
-    chunks = [data or b""]
-    while True:
-        try:
-            chunk = os.read(fd, _STDIN_CHUNK_BYTES)
-        except BlockingIOError:
-            select.select([fd], [], [])
-            continue
-        if not chunk:
-            return b"".join(chunks)
-        chunks.append(chunk)
+    with suppress(io.UnsupportedOperation):
+        if sys.platform != "win32" and not os.get_blocking(buffer.fileno()):
+            msg = "Cannot read payload from '-': stdin is non-blocking; pass a file instead."
+            raise InvalidArgumentError(msg)
+    return buffer.read()
 
 
 def _read_payload_bytes(payload_file: str) -> bytes:
