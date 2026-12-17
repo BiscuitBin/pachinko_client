@@ -22,7 +22,7 @@ from typer import rich_utils
 from typer.testing import CliRunner
 
 from pachinko_client import InvalidArgumentError
-from pachinko_client.cli import _read_payload_bytes, app
+from pachinko_client.cli import _read_binary_stream, _read_payload_bytes, app
 from pact_harness import managed_pact_harness
 from snapshot_views import HELP_WIDTH, case_name, cli_transcript
 
@@ -692,6 +692,130 @@ err| {"error": "invalid_argument", "message": "Cannot read payload from '-': std
 ...|  non-blocking; pass a file instead."}
 exit 2
 """)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX non-blocking pipes")
+@pytest.mark.parametrize("written", [b"part1", b""], ids=["some-bytes", "no-bytes"])
+def test_read_binary_stream_refuses_non_blocking_path_unread(written: bytes) -> None:
+    """Non-blocking streams opened from a path are refused unread, naming the path as given."""
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    if written:
+        os.write(write_fd, written)
+    os.close(write_fd)
+    with os.fdopen(read_fd, "rb") as stream:
+        with pytest.raises(
+            InvalidArgumentError,
+            match=r"Cannot read payload from '/dev/stdin': input is non-blocking\.",
+        ):
+            _read_binary_stream(stream, source="/dev/stdin", label="payload")
+
+        assert os.get_blocking(read_fd) is False
+        assert os.read(read_fd, len(BINARY_PAYLOAD)) == written
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin",
+    reason="on Linux opening /dev/stdin on a pipe yields a new blocking descriptor",
+)
+@pytest.mark.parametrize("written", [b"part1", b""], ids=["some-bytes", "no-bytes"])
+def test_cli_publish_subprocess_non_blocking_dev_stdin_exits_2_without_request(
+    written: bytes,
+) -> None:
+    """On macOS, `--payload-file /dev/stdin` on a non-blocking pipe exits 2 without sending."""
+    base_url = f"http://127.0.0.1:{_closed_loopback_port()}"
+    args = [
+        "--base-url",
+        base_url,
+        "publish",
+        "orders",
+        "rec-1",
+        "--rank",
+        "1",
+        "--payload-file",
+        "/dev/stdin",
+    ]
+    read_fd, write_fd = os.pipe()
+    try:
+        os.set_blocking(read_fd, False)
+        if written:
+            os.write(write_fd, written)
+        proc = subprocess.run(
+            [_console_script(), *args],
+            stdin=read_fd,
+            env=_subprocess_env(),
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+    finally:
+        os.close(write_fd)
+        os.close(read_fd)
+
+    assert proc.returncode == EXIT_INVALID_ARGUMENT, proc.stderr
+    assert proc.stdout == b""
+    assert _parse_single_utf8_json_line(proc.stderr) == {
+        "error": "invalid_argument",
+        "message": "Cannot read payload from '/dev/stdin': input is non-blocking.",
+    }
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX named pipes")
+def test_cli_publish_named_pipe_reads_whole_payload_across_pause(
+    respx2_router: respx2.MockRouter,
+    tmp_path: Path,
+) -> None:
+    """A blocking named pipe whose writer pauses between two parts is read whole."""
+    fifo_path = tmp_path / "payload.fifo"
+    os.mkfifo(fifo_path)
+    part1 = BINARY_PAYLOAD[:3]
+    part2 = BINARY_PAYLOAD[3:]
+    writer_code = (
+        "import pathlib, sys, time; "
+        "p = pathlib.Path(sys.argv[1]); "
+        "f = p.open('wb'); "
+        "f.write(bytes.fromhex(sys.argv[2])); f.flush(); "
+        "time.sleep(0.05); "
+        "f.write(bytes.fromhex(sys.argv[3])); f.flush(); "
+        "f.close()"
+    )
+    route = respx2_router.put(f"{BASE_URL}/pockets/orders/records/rec-fifo").mock(
+        return_value=httpx2.Response(HTTPStatus.OK, json={"outcome": "created"})
+    )
+    args = [
+        "--base-url",
+        BASE_URL,
+        "publish",
+        "orders",
+        "rec-fifo",
+        "--rank",
+        "4",
+        "--payload-file",
+        str(fifo_path),
+    ]
+    with subprocess.Popen(
+        [sys.executable, "-c", writer_code, str(fifo_path), part1.hex(), part2.hex()],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as writer:
+        try:
+            result = _runner().invoke(app, args)
+            if result.exit_code != EXIT_OK and writer.poll() is None:
+                writer.terminate()
+            _writer_out, writer_err = writer.communicate(timeout=5)
+        except BaseException:
+            writer.kill()
+            raise
+
+    assert result.exit_code == EXIT_OK, result.output
+    assert writer.returncode == 0, writer_err.decode("utf-8", errors="replace")
+    assert result.stderr == ""
+    assert _parse_single_utf8_json_line(result.stdout) == {"outcome": "created"}
+    assert route.call_count == 1
+    assert json.loads(route.calls[0].request.content.decode("utf-8")) == {
+        "rank": 4,
+        "payload": BINARY_PAYLOAD_B64,
+    }
 
 
 @pytest.mark.parametrize(

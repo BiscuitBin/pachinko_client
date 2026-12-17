@@ -43,6 +43,7 @@ depends_on = []
 from = ["pachinko_client"]
 expose = [
   "BadRequestError",
+  "BatchPublishOutcome",
   "BodyTooLargeError",
   "EqualRankError",
   "InvalidArgumentError",
@@ -55,6 +56,7 @@ expose = [
   "PachinkoError",
   "PayloadTooLargeError",
   "ProtocolError",
+  "PublishRecord",
   "PullTimeoutError",
   "RecordNotHeldError",
   "RefusalError",
@@ -63,6 +65,7 @@ expose = [
   "TransportError",
   "TransportTimeoutError",
   "__version__",
+  "decode_payload",
   "encode_payload",
 ]
 

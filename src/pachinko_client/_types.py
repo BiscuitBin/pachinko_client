@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal, TypeAlias
 
-from pachinko_client._codecs import LeaseId
+from pachinko_client._codecs import LeaseId, validate_identifier, validate_rank
 from pachinko_client._errors import InvalidArgumentError
 
 
@@ -76,6 +76,43 @@ class PublishOutcome(StrEnum):
     NEW_KEY = "new_key"
     SUPERSEDED = "superseded"
     STALE = "stale"
+
+
+class BatchPublishOutcome(StrEnum):
+    """Per-row outcome returned by `PachinkoClient.publish_batch()` (`200 {"outcomes": [...]}`)."""
+
+    CREATED = "created"
+    NEW_KEY = "new_key"
+    SUPERSEDED = "superseded"
+    STALE = "stale"
+    EQUAL_RANK = "equal_rank"
+
+
+@dataclass(frozen=True, slots=True)
+class PublishRecord:
+    """One validated input record for `PachinkoClient.publish_batch()`."""
+
+    pocket_key: str
+    record_key: str
+    rank: int
+    payload: bytes
+
+    def __post_init__(self) -> None:
+        """Validate keys, signed 64-bit rank, and strict bytes payload via shared codecs."""
+        validate_identifier(self.pocket_key, field="pocket_key", allow_empty=False)
+        validate_identifier(self.record_key, field="record_key", allow_empty=False)
+        validate_rank(self.rank)
+        raw_payload: object = self.payload
+        if not isinstance(raw_payload, bytes):
+            msg = "payload must be bytes."
+            raise InvalidArgumentError(msg)
+
+
+@dataclass(frozen=True, slots=True)
+class BatchPublishResult:
+    """Result returned by `PachinkoClient.publish_batch()`, one outcome per row in row order."""
+
+    outcomes: tuple[BatchPublishOutcome, ...]
 
 
 class Mark(StrEnum):

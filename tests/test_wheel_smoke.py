@@ -593,7 +593,7 @@ def test_smoke_strips_hostile_proxy_env_vars_for_probe(
     }
     help_line = (
         "--version --base-url --timeout --trust-env "
-        "healthz publish readyz pull lease ack nack renew release"
+        "healthz publish publish-batch readyz pull lease ack nack renew release"
     )
     forbidden_tuple = repr(tuple(hostile_vars))
     canary_cli = (
@@ -661,7 +661,7 @@ def test_smoke_fails_when_probe_exits_zero_or_writes_stdout(
     _dist_dir, wheel, _sdist = built_dist
     help_line = (
         "--version --base-url --timeout --trust-env "
-        "healthz publish readyz pull lease ack nack renew release"
+        "healthz publish publish-batch readyz pull lease ack nack renew release"
     )
     fake_cli = (
         "import importlib.metadata\n"
@@ -699,7 +699,7 @@ def test_smoke_fails_when_help_lists_nack_without_ack(
     _dist_dir, wheel, _sdist = built_dist
     help_line = (
         "--version --base-url --timeout --trust-env "
-        "healthz publish readyz pull lease nack renew release"
+        "healthz publish publish-batch readyz pull lease nack renew release"
     )
     fake_cli = (
         "import importlib.metadata\n"
