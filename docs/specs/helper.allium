@@ -89,15 +89,16 @@ entity HeldLease {
     renew_error: LeaseLostError?
     release_error: LeaseReleaseError?
     body_exit: no_exit | normal_return | helper_cancelled | body_raised | outer_cancelled
-    hold_state: starting | active | renew_failed | releasing | startup_aborted
+    hold_state: starting | active | renew_failed | stopping_renewal | releasing | startup_aborted
         | completed | failed_lease_lost | failed_release | failed_body | cancelled_outer
 
     transitions hold_state {
         starting -> active
         starting -> startup_aborted
         active -> renew_failed
-        active -> releasing
-        renew_failed -> releasing
+        active -> stopping_renewal
+        renew_failed -> stopping_renewal
+        stopping_renewal -> releasing
         releasing -> completed
         releasing -> failed_lease_lost
         releasing -> failed_release
@@ -212,9 +213,14 @@ surface HeldLeaseLibrarySurface {
         -- halt renewals while the body drains in-flight work. On every exit
         -- path (normal return, body exception, helper cancellation, or outer
         -- cancellation), cleanup runs inside a shielded scope that cancels the
-        -- background renewal task and waits for it to finish before releasing
-        -- or exiting, guaranteeing no helper task outlives the `async with`
-        -- block on either `asyncio` or `trio`.
+        -- background renewal task and waits for it to finish before reading
+        -- `renew_error`, deciding whether to skip exit `release`, or exiting,
+        -- guaranteeing no helper task outlives the `async with` block on
+        -- either `asyncio` or `trio`. If an in-flight renewal completes with a
+        -- fatal failure during that shutdown window before the renewal task
+        -- finishes, that failure is still recorded as `renew_error` (and skips
+        -- exit `release` when its cause is `LeaseNotActiveError` or
+        -- `LeaseNotYoursError`).
 
     @guarantee ReadOnlyHeldLeaseHandle
         -- `HeldLease` exposes strictly four read-only properties: `lease_id`,
@@ -337,11 +343,13 @@ surface HeldLeaseLibrarySurface {
     @guarantee CallerOwnedLostBatchRecovery
         -- `hold_lease` only holds an existing lease and never calls `pull` or
         -- `get_lease`. Recovering a lost batch after `PullTimeoutError`,
-        -- `TransportError`/`TransportTimeoutError`, or `ProtocolError` on
-        -- `pull` is the caller's responsibility: call `get_lease(consumer_id)`
-        -- and then `renew(lease.lease_id, consumer_id)` (handling
-        -- `LeaseNotActiveError` if the lease lapsed meanwhile) before entering
-        -- `hold_lease`.
+        -- `TransportError`/`TransportTimeoutError`, `ProtocolError`, or
+        -- `ClientClosedError` (when an owned or caller-supplied HTTP client is
+        -- closed while `pull` is in flight, per maintainer ruling R1 of
+        -- 2026-12-12) on `pull` is the caller's responsibility: call
+        -- `get_lease(consumer_id)` (with a working client) and then
+        -- `renew(lease.lease_id, consumer_id)` (handling `LeaseNotActiveError`
+        -- if the lease lapsed meanwhile) before entering `hold_lease`.
 
     @guarantee NoCliHelperCommand
         -- The CLI exposes no held-lease helper command and stays strictly one
@@ -367,15 +375,17 @@ surface HeldLeaseServiceSurface {
         ConfirmRenewLoopStarted(service, held)
             when held.hold_state = starting
         DeliverBackgroundRenewSuccess(service, held, new_expires_at)
-            when held.hold_state = active
+            when held.hold_state in {active, stopping_renewal} and held.renew_error = null
         DeliverBackgroundRenewRetryableFailure(service, held, failure_cause)
             when held.hold_state = active
         DeliverBackgroundRenewExhausted(service, held, failure_cause)
-            when held.hold_state = active
+            when held.hold_state in {active, stopping_renewal} and held.renew_error = null
         DeliverBackgroundRenewLeaseEnded(service, held, failure_cause)
-            when held.hold_state = active
+            when held.hold_state in {active, stopping_renewal} and held.renew_error = null
         DeliverBackgroundRenewOtherFatalFailure(service, held, failure_cause)
-            when held.hold_state = active
+            when held.hold_state in {active, stopping_renewal} and held.renew_error = null
+        ConfirmRenewLoopStopped(service, held)
+            when held.hold_state = stopping_renewal
         DeliverExitReleaseSuccess(service, held, pocket)
             when held.hold_state = releasing and not held.skip_exit_release
         DeliverExitReleaseFailure(service, held, failure_cause)
@@ -460,7 +470,8 @@ rule AbortHoldLeaseStartup {
 
 rule DeliverBackgroundRenewSuccess {
     when: DeliverBackgroundRenewSuccess(service, held, new_expires_at)
-    requires: held.hold_state = active
+    requires: held.hold_state in {active, stopping_renewal}
+    requires: held.renew_error = null
     requires: new_expires_at >= 0
     ensures: held.expires_at = new_expires_at
     ensures: held.renew_retries_used = 0
@@ -501,6 +512,27 @@ rule DeliverBackgroundRenewExhausted {
     ensures: held.hold_state = renew_failed
 }
 
+rule DeliverShutdownRenewExhausted {
+    when: DeliverBackgroundRenewExhausted(service, held, failure_cause)
+    requires: held.hold_state = stopping_renewal
+    requires: held.renew_error = null
+    requires: held.renew_retries_used = held.policy.renew_retry_delays.count
+    requires:
+        (failure_cause.cause_kind = from_pachinko_error
+            and failure_cause.pachinko_error.kind in {TransportError, TransportTimeoutError})
+        or (failure_cause.cause_kind = from_refusal_error
+            and failure_cause.refusal_error.kind in {RequestTimeoutError, PullTimeoutError})
+    ensures:
+        let lost_error = LeaseLostError.created(
+            lease_id: held.lease_id,
+            consumer_id: held.consumer_id,
+            cause: failure_cause
+        )
+        held.renew_error = lost_error
+    ensures: held.skip_exit_release = false
+    ensures: held.hold_state = releasing
+}
+
 rule DeliverBackgroundRenewLeaseEnded {
     when: DeliverBackgroundRenewLeaseEnded(service, held, failure_cause)
     requires: held.hold_state = active
@@ -515,6 +547,23 @@ rule DeliverBackgroundRenewLeaseEnded {
         held.renew_error = lost_error
     ensures: held.skip_exit_release = true
     ensures: held.hold_state = renew_failed
+}
+
+rule DeliverShutdownRenewLeaseEnded {
+    when: DeliverBackgroundRenewLeaseEnded(service, held, failure_cause)
+    requires: held.hold_state = stopping_renewal
+    requires: held.renew_error = null
+    requires: failure_cause.cause_kind = from_refusal_error
+        and failure_cause.refusal_error.code in {lease_not_active, lease_not_yours}
+    ensures:
+        let lost_error = LeaseLostError.created(
+            lease_id: held.lease_id,
+            consumer_id: held.consumer_id,
+            cause: failure_cause
+        )
+        held.renew_error = lost_error
+    ensures: held.skip_exit_release = true
+    ensures: held.hold_state = releasing
 }
 
 -- Immediately fatal non-retryable renew failures other than `lease_not_active`
@@ -541,31 +590,61 @@ rule DeliverBackgroundRenewOtherFatalFailure {
     ensures: held.hold_state = renew_failed
 }
 
+rule DeliverShutdownRenewOtherFatalFailure {
+    when: DeliverBackgroundRenewOtherFatalFailure(service, held, failure_cause)
+    requires: held.hold_state = stopping_renewal
+    requires: held.renew_error = null
+    requires:
+        (failure_cause.cause_kind = from_pachinko_error
+            and failure_cause.pachinko_error.kind in {ClientClosedError, InvalidArgumentError, ProtocolError})
+        or (failure_cause.cause_kind = from_refusal_error
+            and failure_cause.refusal_error.code not in {lease_not_active, lease_not_yours, request_timeout})
+        or failure_cause.cause_kind = from_foreign_exception
+    ensures:
+        let lost_error = LeaseLostError.created(
+            lease_id: held.lease_id,
+            consumer_id: held.consumer_id,
+            cause: failure_cause
+        )
+        held.renew_error = lost_error
+    ensures: held.skip_exit_release = false
+    ensures: held.hold_state = releasing
+}
+
 rule FinishHeldBodyNormally {
     when: FinishHeldBodyNormally(caller, held)
     requires: held.hold_state in {active, renew_failed}
     ensures: held.body_exit = normal_return
-    ensures: held.hold_state = releasing
+    ensures: held.hold_state = stopping_renewal
 }
 
 rule FinishHeldBodyAfterHelperCancel {
     when: FinishHeldBodyAfterHelperCancel(caller, held)
     requires: held.hold_state = renew_failed
     ensures: held.body_exit = helper_cancelled
-    ensures: held.hold_state = releasing
+    ensures: held.hold_state = stopping_renewal
 }
 
 rule FailHeldBodyWithException {
     when: FailHeldBodyWithException(caller, held)
     requires: held.hold_state in {active, renew_failed}
     ensures: held.body_exit = body_raised
-    ensures: held.hold_state = releasing
+    ensures: held.hold_state = stopping_renewal
 }
 
 rule CancelHeldBodyExternally {
     when: CancelHeldBodyExternally(caller, held)
     requires: held.hold_state in {active, renew_failed}
     ensures: held.body_exit = outer_cancelled
+    ensures: held.hold_state = stopping_renewal
+}
+
+-- Completes shielded renewal-task shutdown (`renew_scope.cancel()` plus
+-- `renew_done.wait()`) when renewal had already failed or stopped cleanly
+-- without recording a shutdown-window fatal failure.
+rule ConfirmRenewLoopStopped {
+    when: ConfirmRenewLoopStopped(service, held)
+    requires: held.hold_state = stopping_renewal
     ensures: held.hold_state = releasing
 }
 
