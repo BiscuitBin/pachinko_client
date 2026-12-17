@@ -30,7 +30,7 @@ async def test_pact_renew_returns_expires_at(pact_server: PactHarness) -> None:
         .with_request("POST", f"/leases/{VALID_UUIDV7}/renew")
         .with_body({"consumer_id": "consumer-1"}, content_type="application/json")
         .will_respond_with(HTTPStatus.OK)
-        .with_body({"expires_at": EXPIRES_AT}, content_type="application/json")
+        .with_body({"expires_at": match.int(EXPIRES_AT)}, content_type="application/json")
     )
     base_url = pact_server.start()
 
