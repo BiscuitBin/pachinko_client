@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from enum import Enum, StrEnum
 from http import HTTPStatus
 from types import TracebackType
-from typing import Protocol, Self
+from typing import Literal, Protocol, Self
 
 import anyio
 import anyio.lowlevel
@@ -16,6 +16,8 @@ import httpx2
 
 from pachinko_client._codecs import (
     JsonObjectReader,
+    LeaseId,
+    coerce_lease_id,
     encode_path_segment,
     encode_payload,
     parse_json_object,
@@ -41,6 +43,7 @@ from pachinko_client._types import (
     HeldRecord,
     Lease,
     Mark,
+    MarkResult,
     NoPocket,
     PublishOutcome,
     PulledRecord,
@@ -597,6 +600,89 @@ class PachinkoClient:
         if response.status_code == HTTPStatus.OK:
             return _decode_lease_response(response)
         raise self._decode_refusal(response)
+
+    async def _settle(
+        self,
+        action: Literal["ack", "nack"],
+        lease_id: LeaseId | str,
+        consumer_id: str,
+        record_key: str,
+    ) -> MarkResult:
+        """Send `POST /leases/{lease_id}/{action}` with exact two-key body and decode expiry."""
+        self._active_http_client()
+        coerced_lease_id = coerce_lease_id(lease_id)
+        encoded_lease_id = encode_path_segment(coerced_lease_id.value)
+        validated_consumer_id = validate_identifier(
+            consumer_id,
+            field="consumer_id",
+            allow_empty=False,
+        )
+        validated_record_key = validate_identifier(
+            record_key,
+            field="record_key",
+            allow_empty=True,
+        )
+
+        response = await self._request(
+            "POST",
+            f"/leases/{encoded_lease_id}/{action}",
+            json_body={
+                "consumer_id": validated_consumer_id,
+                "record_key": validated_record_key,
+            },
+        )
+        if response.status_code == HTTPStatus.OK:
+            reader = parse_json_object(response.content, status_code=response.status_code)
+            return MarkResult(expires_at=reader.require_non_negative_int("expires_at"))
+        raise self._decode_refusal(response)
+
+    async def ack(
+        self,
+        lease_id: LeaseId | str,
+        consumer_id: str,
+        record_key: str,
+    ) -> MarkResult:
+        """Mark a held record acked via `POST /leases/{lease_id}/ack`.
+
+        Sends exact JSON body `{"consumer_id": ..., "record_key": ...}` (unencoded; empty
+        `record_key` is accepted). The first mark stands: repeating `ack` sets `expires_at`
+        just as a first mark does, may answer the same value, and returns `MarkResult` with
+        nothing telling a repeat from a first mark; attempting `nack` on an acked record
+        raises `MarkConflictError`. A refused action changes and resets nothing.
+
+        This method is never retried automatically. Retrying the same mark (with a working
+        client) after `RequestTimeoutError` (HTTP 408), `TransportError`,
+        `TransportTimeoutError`, `ProtocolError`, or `ClientClosedError` is safe because
+        the route is fenced to `lease_id`; however, `LeaseNotActiveError` (HTTP 409) after
+        the lease ended does not prove whether the first mark applied. `MarkResult.expires_at`
+        is milliseconds since the Unix epoch on the service's anchored monotonic clock and is
+        not comparable with local wall time.
+        """
+        return await self._settle("ack", lease_id, consumer_id, record_key)
+
+    async def nack(
+        self,
+        lease_id: LeaseId | str,
+        consumer_id: str,
+        record_key: str,
+    ) -> MarkResult:
+        """Mark a held record nacked via `POST /leases/{lease_id}/nack`.
+
+        Sends exact JSON body `{"consumer_id": ..., "record_key": ...}` (unencoded; empty
+        `record_key` is accepted). The first mark stands: repeating `nack` sets `expires_at`
+        just as a first mark does, may answer the same value, and returns `MarkResult` with
+        nothing telling a repeat from a first mark; attempting `ack` on a nacked record
+        raises `MarkConflictError`. A refused action changes and resets nothing.
+
+        This method is never retried automatically. Retrying the same mark (with a working
+        client) after `RequestTimeoutError` (HTTP 408), `TransportError`,
+        `TransportTimeoutError`, `ProtocolError`, or `ClientClosedError` is safe because
+        the route is fenced to `lease_id`; however, `LeaseNotActiveError` (HTTP 409) after
+        the lease ended does not prove whether the first mark applied. `MarkResult.expires_at`
+        is milliseconds since the Unix epoch on the service's anchored monotonic clock and is
+        not comparable with local wall time.
+        """
+        return await self._settle("nack", lease_id, consumer_id, record_key)
 
 
 def _response_body_excerpt(response: httpx2.Response) -> str | None:

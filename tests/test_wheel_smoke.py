@@ -591,7 +591,9 @@ def test_smoke_strips_hostile_proxy_env_vars_for_probe(
         "no_proxy": "127.0.0.1",
         "PACHINKO_BASE_URL": "http://ambient-shell.invalid",
     }
-    help_line = "--version --base-url --timeout --trust-env healthz publish readyz pull lease"
+    help_line = (
+        "--version --base-url --timeout --trust-env healthz publish readyz pull lease ack nack"
+    )
     forbidden_tuple = repr(tuple(hostile_vars))
     canary_cli = (
         "import importlib.metadata\n"
@@ -656,7 +658,9 @@ def test_smoke_fails_when_probe_exits_zero_or_writes_stdout(
 ) -> None:
     """A wheel whose `healthz` probe exits 0 or writes to stdout fails the CLI smoke check."""
     _dist_dir, wheel, _sdist = built_dist
-    help_line = "--version --base-url --timeout --trust-env healthz publish readyz pull lease"
+    help_line = (
+        "--version --base-url --timeout --trust-env healthz publish readyz pull lease ack nack"
+    )
     fake_cli = (
         "import importlib.metadata\n"
         "import sys\n"
@@ -683,6 +687,40 @@ def test_smoke_fails_when_probe_exits_zero_or_writes_stdout(
     result = _run_smoke("--wheel", str(broken))
     assert result.returncode != 0, result.stdout + result.stderr
     assert expected_error in result.stderr, result.stderr
+
+
+def test_smoke_fails_when_help_lists_nack_without_ack(
+    built_dist: tuple[Path, Path, Path],
+    tmp_path: Path,
+) -> None:
+    """A wheel whose `--help` lists `nack` without `ack` fails naming `'ack'` (whole-token)."""
+    _dist_dir, wheel, _sdist = built_dist
+    help_line = "--version --base-url --timeout --trust-env healthz publish readyz pull lease nack"
+    fake_cli = (
+        "import importlib.metadata\n"
+        "import sys\n"
+        "def app(*_args, **_kwargs):\n"
+        "    args = sys.argv[1:]\n"
+        '    ver = importlib.metadata.version("pachinko-client")\n'
+        '    if args in (["--version"], ["version"]):\n'
+        '        sys.stdout.write(f"pachinko-client {ver}\\n")\n'
+        "        raise SystemExit(0)\n"
+        '    if args == ["--help"]:\n'
+        f'        sys.stdout.write("{help_line}\\n")\n'
+        "        raise SystemExit(0)\n"
+        '    if "healthz" in args:\n'
+        '        sys.stderr.write(\'{"error": "transport_error", "message": "x"}\\n\')\n'
+        "        raise SystemExit(10)\n"
+        "    raise SystemExit(2)\n"
+    ).encode()
+    broken = _repack_wheel(
+        wheel,
+        tmp_path / wheel.name,
+        replace={"pachinko_client/cli.py": fake_cli},
+    )
+    result = _run_smoke("--wheel", str(broken))
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "pachinko-client --help output missing ['ack']" in result.stderr, result.stderr
 
 
 def test_smoke_fails_on_broken_cli_even_with_source_tree_on_pythonpath(
