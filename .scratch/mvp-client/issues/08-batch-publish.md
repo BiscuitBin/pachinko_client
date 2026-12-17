@@ -73,7 +73,7 @@ Ruled changes that have not landed (`.scratch/mvp-client/README.md`, "Ruled, not
 
 - [x] `just check` passes *(last full run before the hand-back edits: `b428b6a`, 2,576 tests; see "Fail-then-pass evidence", item 6)*
 - [x] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
-- [x] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Tickets 06 and 07 may land first. Re-run `just check`, then run the `handback` review, and fix or rebut each finding. *(`main` was merged at `9e80256`, `1166776` and `b428b6a` rather than rebased because a live remote builder rules out a force-push; every finding of `handback` rounds 1 to 3 has a disposition below.)*
+- [x] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Tickets 06 and 07 may land first. Re-run `just check`, then run the `handback` review, and fix or rebut each finding. *(`main` was merged at `9e80256`, `1166776` and `b428b6a` rather than rebased because a live remote builder rules out a force-push; every finding of `handback` rounds 1 to 4 has a disposition below.)*
 - [x] Fail-then-pass evidence in the hand-back: the mixed-batch Pact interaction failing when the client reorders or drops an outcome, then passing.
 - [x] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections.
 
@@ -262,6 +262,9 @@ HTTP test doubles are Pact and `respx2` only (no monkeypatched `httpx2.AsyncClie
 | H3N1 | Neon | `handback round 3` (`a2a339f`, same scope) | "Wire facts relied on" credits `http-api.md` with facts it does not state: the 400 for an out-of-range rank, and "canonical" base64. The key rules that the tests rely on are not listed as risks. | Fixed (this commit): corrected those rows and added "Risks (not stated in `http-api.md`)". |
 | H3N2 | Neon | `handback round 3` (`a2a339f`, same scope) | Done boxes 1 and 3 were ticked before the final gate and round 3 had run. | Fixed (this commit): `just check` passed at `a2a339f` and round 3 is complete, so both boxes now hold. |
 | H3N3 | Neon | `handback round 3` (`a2a339f`, same scope) | "Spec divergence" leaves out four amendments: LF-only splitting, line-by-line decoding, the client's own error text, and the base64 sentence. | Fixed (this commit): added. |
+| — | Astra | `handback round 4` (`e6a17aa`, scoped to the conflict resolution in `b428b6a` and the hand-back text that records it) | No findings. | Verified (`e6a17aa`). |
+| H4N1 | Neon | `handback round 4` (`e6a17aa`, same scope) | Done boxes 1 and 3 cited `b428b6a` before the gate had run on the later ticket text and before round 4 had finished, and the note to run the gate again was gone. | Fixed (this commit): round 4 is complete, box 3 names it, and the note on the final gate run is back. |
+| H4N2 | Neon | `handback round 4` (`e6a17aa`, same scope) | The evidence still said that `a2a339f` holds the last test changes, but `b428b6a` changed tests after it. | Fixed (this commit): limited the claim to the time before the pull request. |
 
 ### Fail-then-pass evidence
 
@@ -300,8 +303,8 @@ All probes below were run by the manager in a scratch clone on whole test files 
 6. **Full gate (`just check`) and Python versions:**
    - `just check` exited `0` at `9e80256`, `9aff4b3` (1,666 tests), `f64b68c` (1,783 tests), `2f219af` (1,797 tests), and `1166776` (2,228 tests).
    - The new test files also pass on Python 3.11 and 3.14 at `9aff4b3`, `f64b68c`, and `2f219af`.
-   - At `a2a339f`, which holds the last test changes, `just check` exited `0` (2,228 tests). Only this ticket changed between that and the pull request, which opened at `ed7307c`.
-   - At `b428b6a`, after ticket 07 was merged in, `just check` exited `0` (2,576 tests). Only this ticket changed after that.
+   - At `a2a339f`, which held the last test changes before the pull request, `just check` exited `0` (2,228 tests). Only this ticket changed between that and the pull request, which opened at `ed7307c`.
+   - At `b428b6a`, after ticket 07 was merged in, `just check` exited `0` (2,576 tests). Only this ticket changed after that. The manager runs the gate again on the final text before pushing it.
 
 ### Wire facts relied on
 
@@ -365,7 +368,7 @@ All amendments below were committed in [`docs/specs/publish.allium`](../../../do
 
 - **Merges from `main`:** `main` was merged, not rebased, at `9e80256` (ticket 05, pull and lease), `1166776` (ticket 06, ack and nack) and `b428b6a` (ticket 07, renew and release), because a live remote builder rules out a force-push.
 - **Authorization:** The maintainer authorized pushing this branch and opening its pull request on 2026-12-11.
-- **Reviews:** `design` at `4fd1829` (Astra and Neon); `handback` at `f64b68c` (Astra, Neon, and `code-review` skill); `handback round 2` at `2f219af`, scoped to `f64b68c..2f219af` (Astra and Neon); `handback round 3` at `a2a339f`, scoped to the conflict resolution in `1166776`, the fixes in `1a8d52a` and the hand-back text (Astra and Neon). Round 3 changed only this ticket, so no round 4 followed. Neon ran in the no-shell form from the start and delivered every time.
+- **Reviews:** `design` at `4fd1829` (Astra and Neon); `handback` at `f64b68c` (Astra, Neon, and `code-review` skill); `handback round 2` at `2f219af`, scoped to `f64b68c..2f219af` (Astra and Neon); `handback round 3` at `a2a339f`, scoped to the conflict resolution in `1166776`, the fixes in `1a8d52a` and the hand-back text (Astra and Neon). `handback round 4` at `e6a17aa`, scoped to the conflict resolution in `b428b6a` and the hand-back text that records it (Astra and Neon). Rounds 3 and 4 led to changes in this ticket only, so no further round followed. Neon ran in the no-shell form from the start and delivered every time.
 - **Builder:** Remote Antigravity agent, model `gemini-4-neon-high`, in one session with no relaunch.
 - **Commits by the manager:** The manager made `9aff4b3`, `f64b68c`, and the three merge commits (`9e80256`, `1166776`, `b428b6a`) while the builder was idle.
 - **For ticket 04:** CR1 (`296e038`, `f1e6bab`, `2f219af`, `1a8d52a`) also changes `publish` (`src/pachinko_client/cli.py`, `docs/specs/publish.allium`, and `tests/test_cli_publish.py`).
