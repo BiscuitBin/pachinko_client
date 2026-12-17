@@ -256,6 +256,7 @@ Every ordinary assertion comes first, with an empty `snapshot()` placed beside i
 | — | Astra, Neon | handback, round 2 (`fb20408..a640cff`) | No findings. | — |
 | — | Astra, Neon | handback, round 3 (merge `8ae2fdc` only) | No findings. | — |
 | M2 | manager | handback, after the merge of `main` | In `tests/test_pact_renew_release.py`, `test_pact_renew_returns_expires_at` pins the literal `EXPIRES_AT` in the `200` response body, which would fail provider verification because the service computes `expires_at` from its clock; use `match.int(EXPIRES_AT)` as `tests/test_pact_ack_nack.py` does while keeping the exact `RenewResult` assertion and leaving the two release bodies exact. | fixed in `c478101` (`tests/test_pact_renew_release.py` uses `match.int(EXPIRES_AT)` in `test_pact_renew_returns_expires_at` and keeps `assert result == RenewResult(expires_at=EXPIRES_AT)`) |
+| — | Astra, Neon | handback, round 4 (`438ae7c..482a9ec`, the M2 fix) | No findings. | — |
 
 ### Overridden checkboxes (decision 0018 re-pin at `2df967e`)
 
@@ -267,7 +268,7 @@ Under `.scratch/mvp-client/README.md`'s precedence rule, [decision 0018](../../.
 
 ### Gate and fail-then-pass evidence
 
-- **`just check` after merging `main` (manager):** exit 0 at `8ae2fdc`, worktree unchanged: `2195 passed in 215.39s`, total coverage `99.04%`, spec gate 0 errors and 0 warnings, wheel smoke verified. The one commit after it changes this ticket only.
+- **`just check` after merging `main` (manager):** exit 0 at `482a9ec`, which has the merge and the M2 fix, worktree unchanged: `2195 passed in 246.47s`, total coverage `99.04%`, spec gate 0 errors and 0 warnings, wheel smoke verified. It also passed at the merge itself, `8ae2fdc` (`2195 passed`). The commit after `482a9ec` changes this ticket only.
 - **`just snapshots` after merging `main` (manager):** exit 0 before the merge was committed, with an empty diff.
 - **`just check` before the merge (manager):** exit 0 at `a640cff`, worktree unchanged: `1763 passed in 222.56s`, total coverage `99.01%`, wheel smoke verified. It also passed at `4c71a75` (`1417 passed`) and at `fb20408` (`1761 passed`). The baseline at `59830b1` was `1417 passed`. The commits after `3f85f23` change this ticket only.
 - **`just spec-gate` (manager, inside `just check` at `a640cff`):** `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`.
@@ -359,12 +360,12 @@ Authoritative upstream pin: `BiscuitBin/pachinko`, branch `quint-spec`, commit `
 ### Process notes
 
 - **Maintainer rulings:** none were needed. No finding was structural, and none touched decision 0018 or 0019.
-- **Reviews:** `design` at `4c71a75` by Astra and Neon; `handback` at `fb20408` by Astra, Neon, and the `code-review` skill; `handback` round 2 over `fb20408..a640cff` by Astra and Neon. The worktree was unchanged after each Astra and Neon run.
+- **Reviews:** `design` at `4c71a75` by Astra and Neon; `handback` at `fb20408` by Astra, Neon, and the `code-review` skill; `handback` round 2 over `fb20408..a640cff`, round 3 over the merge `8ae2fdc`, and round 4 over `438ae7c..482a9ec`, each by Astra and Neon. The worktree was unchanged after each Astra and Neon run.
 - **Neon at `fb20408` came back empty once.** Headless mode denied it a shell command. The README's one re-run used the form with no shell commands and the diff supplied as a file, and it produced HN1. Round 2 used that form from the start. Neon therefore read files but ran no commands in those two reviews.
 - **`main`:** ticket 06 merged as `ea7d7e5` while this pull request was open. The manager brought it in by merge (`8ae2fdc`), not rebase, because the brief rules out a force-push. The conflicts were additions at the same places, in `AGENTS.md`, `README.md`, `scripts/wheel_smoke.py`, `_client.py`, `_types.py`, `cli.py`, `tests/test_cli.py`, and `tests/test_wheel_smoke.py`. Both tickets' entries are kept, `ack` and `nack` first. Two places that Git merged cleanly also needed `renew` and `release`: ticket 06's `_has_command_row` control in `tests/test_cli.py`, and the fake help text in `test_smoke_fails_when_help_lists_nack_without_ack`. If ticket 08 merges before this one, `main` comes in the same way again.
-- **Reviews of the merge:** Neon used the form with no shell commands. Astra's sandbox could not run the tests. The manager's `just check` is the only test run of the merged code before CI.
+- **Reviews of the merge and of M2:** Neon used the form with no shell commands. Astra's sandbox could not run the tests. The manager's `just check` is the only test run of the merged code before CI.
 - **Snapshots:** the manager generated and committed them (`fb20408`), because they have to come from real local runs. The builder wrote the assertions and the empty `snapshot()` calls.
 - **For ticket 09:** `respx2` does not record a call that is cancelled in flight, so `call_count` stays 0 and a test must count attempts in its own side effect. `test_inflight_cancellation_propagates_with_single_attempt` shows the pattern.
 - **Builder:** remote Antigravity agent, model `gemini-4-neon-high`, one session, no relaunch. No workspace trust prompt appeared.
-- **Session name:** the manager renamed its Rex session by mistake at the start, and a review run renamed it once more. The manager restored the name both times.
+- **Session name:** the manager renamed its Rex session by mistake at the start, and review runs renamed it twice more. The manager restored the name each time.
 - **Authorization:** the maintainer authorized pushing this branch and opening its pull request on 2026-12-11.
