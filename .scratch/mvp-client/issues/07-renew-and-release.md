@@ -255,6 +255,7 @@ Every ordinary assertion comes first, with an empty `snapshot()` placed beside i
 | M1 | manager | handback | Invalid-argument and malformed-`200` tests asserted class/code without asserting the reason outside inline snapshots; assert the reason in the library malformed-`lease_id`, invalid-`consumer_id`, and malformed-`200` tests (each case asserting the field or check it is named after) and for all four inputs in the CLI invalid-argument test, without editing snapshots. | fixed in `3f85f23` (`tests/test_renew_release.py` and `tests/test_cli_renew_release.py` assert exact reason messages and chained causes alongside the untouched snapshots) |
 | — | Astra, Neon | handback, round 2 (`fb20408..a640cff`) | No findings. | — |
 | — | Astra, Neon | handback, round 3 (merge `8ae2fdc` only) | No findings. | — |
+| M2 | manager | handback, after the merge of `main` | In `tests/test_pact_renew_release.py`, `test_pact_renew_returns_expires_at` pins the literal `EXPIRES_AT` in the `200` response body, which would fail provider verification because the service computes `expires_at` from its clock; use `match.int(EXPIRES_AT)` as `tests/test_pact_ack_nack.py` does while keeping the exact `RenewResult` assertion and leaving the two release bodies exact. | fixed in `c478101` (`tests/test_pact_renew_release.py` uses `match.int(EXPIRES_AT)` in `test_pact_renew_returns_expires_at` and keeps `assert result == RenewResult(expires_at=EXPIRES_AT)`) |
 
 ### Overridden checkboxes (decision 0018 re-pin at `2df967e`)
 
