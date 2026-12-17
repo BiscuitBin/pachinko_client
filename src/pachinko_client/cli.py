@@ -11,13 +11,14 @@ from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Annotated, BinaryIO
+from typing import Annotated, BinaryIO, NoReturn
 
 import anyio
 import typer
 
 from pachinko_client import (
     BadRequestError,
+    BatchPublishOutcome,
     BodyTooLargeError,
     EqualRankError,
     InvalidArgumentError,
@@ -30,6 +31,7 @@ from pachinko_client import (
     PachinkoError,
     PayloadTooLargeError,
     ProtocolError,
+    PublishRecord,
     PullTimeoutError,
     RecordNotHeldError,
     RefusalError,
@@ -38,6 +40,7 @@ from pachinko_client import (
     TransportError,
     TransportTimeoutError,
     __version__,
+    decode_payload,
     encode_payload,
 )
 
@@ -51,6 +54,7 @@ class _DataOutcome(Enum):
     NOT_READY = "not_ready"
     NO_POCKET = "no_pocket"
     NO_LEASE = "no_lease"
+    BATCH_EQUAL_RANK = "batch_equal_rank"
 
 
 _INTERNAL_ERROR_EXIT_CODE: int = 1
@@ -61,6 +65,7 @@ ERROR_EXIT_CODES: dict[type[PachinkoError] | _DataOutcome, int] = {
     _DataOutcome.NOT_READY: 3,
     _DataOutcome.NO_POCKET: 4,
     _DataOutcome.NO_LEASE: 5,
+    _DataOutcome.BATCH_EQUAL_RANK: 6,
     TransportError: 10,
     TransportTimeoutError: 11,
     ProtocolError: 12,
@@ -276,32 +281,156 @@ def readyz_command(ctx: typer.Context) -> None:
     _run_client_command(ctx, _op)
 
 
-def _read_stdin_bytes(buffer: BinaryIO) -> bytes:
-    """Read binary stdin to end of file, refusing a non-blocking stream.
+_BATCH_ROW_KEYS: frozenset[str] = frozenset({"pocket_key", "record_key", "rank", "payload"})
 
-    On a non-blocking stream `buffer.read()` stops at the first gap, so a cut payload would be
+
+class _DuplicateJsonKeyError(Exception):
+    """Internal signal raised when a JSON object repeats a key."""
+
+    def __init__(self, key: str) -> None:
+        super().__init__(key)
+        self.key = key
+
+
+class _NonStandardJsonConstantError(Exception):
+    """Internal signal raised on `NaN`, `Infinity`, or `-Infinity` in JSON input."""
+
+    def __init__(self, constant: str) -> None:
+        super().__init__(constant)
+        self.constant = constant
+
+
+def _reject_batch_json_constant(constant: str) -> NoReturn:
+    """Reject non-standard JSON constants (`NaN`, `Infinity`, `-Infinity`)."""
+    raise _NonStandardJsonConstantError(constant)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Build a JSON object dict, rejecting any repeated key."""
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise _DuplicateJsonKeyError(key)
+        obj[key] = value
+    return obj
+
+
+def _parse_batch_json_object(line: str, *, line_no: int) -> dict[str, object]:
+    """Parse one non-blank NDJSON line as a strict JSON object with no repeated keys."""
+    try:
+        parsed: object = json.loads(
+            line,
+            parse_constant=_reject_batch_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except _DuplicateJsonKeyError as exc:
+        msg = f"Line {line_no}: duplicate JSON key {exc.key!r}."
+        raise InvalidArgumentError(msg) from exc
+    except _NonStandardJsonConstantError as exc:
+        msg = f"Line {line_no}: non-standard JSON constant {exc.constant!r} is not allowed."
+        raise InvalidArgumentError(msg) from exc
+    except RecursionError as exc:
+        msg = f"Line {line_no}: JSON nesting is too deep."
+        raise InvalidArgumentError(msg) from exc
+    except ValueError as exc:
+        msg = f"Line {line_no}: invalid JSON."
+        raise InvalidArgumentError(msg) from exc
+    if not isinstance(parsed, dict):
+        msg = f"Line {line_no}: expected a JSON object."
+        raise InvalidArgumentError(msg)
+    return parsed
+
+
+def _build_batch_record(parsed: dict[str, object], *, line_no: int) -> PublishRecord:
+    """Validate exact batch row fields, decode canonical base64, and build `PublishRecord`."""
+    missing = sorted(_BATCH_ROW_KEYS - parsed.keys())
+    if missing:
+        msg = f"Line {line_no}: missing required field(s): {', '.join(missing)}."
+        raise InvalidArgumentError(msg)
+    extra = sorted(parsed.keys() - _BATCH_ROW_KEYS)
+    if extra:
+        msg = f"Line {line_no}: unknown field(s): {', '.join(extra)}."
+        raise InvalidArgumentError(msg)
+
+    pocket_key = parsed["pocket_key"]
+    if not isinstance(pocket_key, str):
+        msg = f"Line {line_no}: pocket_key must be a str."
+        raise InvalidArgumentError(msg)
+    record_key = parsed["record_key"]
+    if not isinstance(record_key, str):
+        msg = f"Line {line_no}: record_key must be a str."
+        raise InvalidArgumentError(msg)
+    rank = parsed["rank"]
+    if isinstance(rank, bool) or not isinstance(rank, int):
+        msg = f"Line {line_no}: rank must be an int, not bool or another type."
+        raise InvalidArgumentError(msg)
+    raw_payload = parsed["payload"]
+    if not isinstance(raw_payload, str):
+        msg = f"Line {line_no}: payload must be a str."
+        raise InvalidArgumentError(msg)
+
+    try:
+        payload = decode_payload(raw_payload)
+        return PublishRecord(
+            pocket_key=pocket_key,
+            record_key=record_key,
+            rank=rank,
+            payload=payload,
+        )
+    except InvalidArgumentError as exc:
+        msg = f"Line {line_no}: {exc}"
+        raise InvalidArgumentError(msg) from exc
+
+
+def _parse_batch_records(raw_bytes: bytes) -> list[PublishRecord]:
+    """Split raw NDJSON bytes on LF, decode strict UTF-8 in order, and buffer `PublishRecord`s."""
+    records: list[PublishRecord] = []
+    for line_no, raw_line in enumerate(raw_bytes.split(b"\n"), start=1):
+        try:
+            line = raw_line.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            msg = f"Line {line_no}: input is not valid UTF-8."
+            raise InvalidArgumentError(msg) from exc
+        if line.strip(" \t\r") == "":
+            continue
+        parsed = _parse_batch_json_object(line, line_no=line_no)
+        records.append(_build_batch_record(parsed, line_no=line_no))
+    if not records:
+        msg = "Batch input contains no records."
+        raise InvalidArgumentError(msg)
+    return records
+
+
+def _read_binary_stream(stream: BinaryIO, *, source: str, label: str = "payload") -> bytes:
+    """Read a binary stream to end of file, refusing a non-blocking descriptor.
+
+    On a non-blocking stream `stream.read()` stops at the first gap, so a cut input would be
     published as if it were whole.
     """
     with suppress(io.UnsupportedOperation):
-        if sys.platform != "win32" and not os.get_blocking(buffer.fileno()):
-            msg = "Cannot read payload from '-': stdin is non-blocking; pass a file instead."
+        if sys.platform != "win32" and not os.get_blocking(stream.fileno()):
+            if source == "-":
+                msg = f"Cannot read {label} from '-': stdin is non-blocking; pass a file instead."
+            else:
+                msg = f"Cannot read {label} from {source!r}: input is non-blocking."
             raise InvalidArgumentError(msg)
-    return buffer.read()
+    return stream.read()
 
 
-def _read_payload_bytes(payload_file: str) -> bytes:
-    """Read raw payload bytes from `payload_file`, or binary stdin when `payload_file == '-'`."""
+def _read_payload_bytes(payload_file: str, *, label: str = "payload") -> bytes:
+    """Read raw input bytes from `payload_file`, or binary stdin when `payload_file == '-'`."""
     stdin = sys.stdin if payload_file == "-" else None
     if payload_file == "-" and stdin is None:
-        msg = "Cannot read payload from '-': stdin is closed."
+        msg = f"Cannot read {label} from '-': stdin is closed."
         raise InvalidArgumentError(msg)
     try:
         if stdin is not None:
-            return _read_stdin_bytes(stdin.buffer)
-        return Path(payload_file).read_bytes()
+            return _read_binary_stream(stdin.buffer, source="-", label=label)
+        with Path(payload_file).open("rb") as handle:
+            return _read_binary_stream(handle, source=payload_file, label=label)
     except (OSError, ValueError) as exc:
         reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
-        msg = f"Cannot read payload from {payload_file!r}: {reason}"
+        msg = f"Cannot read {label} from {payload_file!r}: {reason}"
         raise InvalidArgumentError(msg) from exc
 
 
@@ -354,6 +483,54 @@ def publish_command(
     async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
         outcome = await client.publish(pocket_key, record_key, rank, payload)
         return {"outcome": outcome.value}, _DataOutcome.OK
+
+    _run_client_command(ctx, _op)
+
+
+@app.command("publish-batch")
+def publish_batch_command(
+    ctx: typer.Context,
+    *,
+    input_path: Annotated[
+        str,
+        typer.Option(
+            "--input",
+            metavar="PATH",
+            help=(
+                "File path to read JSON Lines (NDJSON) records from, or '-' for binary stdin. "
+                "For large batches on slow links, pass the root --timeout option before the "
+                "command (e.g. `pachinko-client --timeout 60 publish-batch ...`): it sets every "
+                "HTTP phase, including the whole-upload write timeout, and a value below 35 s "
+                "also lowers the 35 s read timeout sitting above the service's default 30 s "
+                "request timeout."
+            ),
+        ),
+    ] = "-",
+) -> None:
+    """Publish many records from JSON Lines input.
+
+    The default write timeout (10 s) covers the whole JSON upload, not an idle stall, and batch
+    bodies are the largest requests the client sends. For large batches on slow links, pass the
+    root `--timeout` option before the command (for example `pachinko-client --timeout 60
+    publish-batch ...`); it sets every HTTP phase, and a value below 35 s also lowers the 35 s
+    read timeout sitting above the service's default 30 s request timeout.
+    """
+    _require_cli_options(ctx)
+    try:
+        raw_bytes = _read_payload_bytes(input_path, label="batch input")
+        records = _parse_batch_records(raw_bytes)
+    except InvalidArgumentError as exc:
+        _write_json_stderr(_format_error_payload(exc))
+        raise typer.Exit(code=ERROR_EXIT_CODES[InvalidArgumentError]) from exc
+
+    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
+        result = await client.publish_batch(records)
+        outcome = (
+            _DataOutcome.BATCH_EQUAL_RANK
+            if BatchPublishOutcome.EQUAL_RANK in result.outcomes
+            else _DataOutcome.OK
+        )
+        return {"outcomes": [row_outcome.value for row_outcome in result.outcomes]}, outcome
 
     _run_client_command(ctx, _op)
 

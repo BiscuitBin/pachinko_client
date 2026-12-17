@@ -36,6 +36,7 @@ _EXACT_TACH_PIN_RE = re.compile(r"^tach==([0-9][0-9A-Za-z._+-]*)$")
 
 EXPECTED_CLI_EXPORTS: list[str] = [
     "BadRequestError",
+    "BatchPublishOutcome",
     "BodyTooLargeError",
     "EqualRankError",
     "InvalidArgumentError",
@@ -48,6 +49,7 @@ EXPECTED_CLI_EXPORTS: list[str] = [
     "PachinkoError",
     "PayloadTooLargeError",
     "ProtocolError",
+    "PublishRecord",
     "PullTimeoutError",
     "RecordNotHeldError",
     "RefusalError",
@@ -56,6 +58,7 @@ EXPECTED_CLI_EXPORTS: list[str] = [
     "TransportError",
     "TransportTimeoutError",
     "__version__",
+    "decode_payload",
     "encode_payload",
 ]
 

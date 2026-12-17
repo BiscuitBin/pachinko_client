@@ -99,6 +99,7 @@ def test_help_lists_version_option_and_command() -> None:
     for command in (
         "healthz",
         "publish",
+        "publish-batch",
         "readyz",
         "pull",
         "lease",
@@ -129,16 +130,17 @@ out| │                                           [default: no-trust-env]      
 out| │ --help                           <bool>   Show this message and exit.                │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 out| ╭─ Commands ───────────────────────────────────────────────────────────────────────────╮
-out| │ version  Print the version.                                                          │
-out| │ healthz  Check whether the pachinko service process is alive.                        │
-out| │ readyz   Check whether the pachinko service is ready to serve requests.              │
-out| │ publish  Publish one record to a pocket.                                             │
-out| │ pull     Pull a batch of records for a consumer.                                     │
-out| │ lease    Read a consumer's active lease without extending it.                        │
-out| │ ack      Ack a held record.                                                          │
-out| │ nack     Nack a held record.                                                         │
-out| │ renew    Extend a consumer's active lease.                                           │
-out| │ release  Release a consumer's active lease and reconcile its held records.           │
+out| │ version        Print the version.                                                    │
+out| │ healthz        Check whether the pachinko service process is alive.                  │
+out| │ readyz         Check whether the pachinko service is ready to serve requests.        │
+out| │ publish        Publish one record to a pocket.                                       │
+out| │ publish-batch  Publish many records from JSON Lines input.                           │
+out| │ pull           Pull a batch of records for a consumer.                               │
+out| │ lease          Read a consumer's active lease without extending it.                  │
+out| │ ack            Ack a held record.                                                    │
+out| │ nack           Nack a held record.                                                   │
+out| │ renew          Extend a consumer's active lease.                                     │
+out| │ release        Release a consumer's active lease and reconcile its held records.     │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 out|
 exit 0
@@ -147,7 +149,18 @@ exit 0
 
 @pytest.mark.parametrize(
     "command",
-    ["healthz", "readyz", "publish", "pull", "lease", "ack", "nack", "renew", "release"],
+    [
+        "healthz",
+        "readyz",
+        "publish",
+        "publish-batch",
+        "pull",
+        "lease",
+        "ack",
+        "nack",
+        "renew",
+        "release",
+    ],
 )
 def test_command_row_check_catches_any_missing_route_command(command: str) -> None:
     """Dropping any route command's row from real `--help` causes `_has_command_row` to fail."""
@@ -193,6 +206,7 @@ def test_no_arguments_prints_help_and_exits_2() -> None:
     for command in (
         "healthz",
         "publish",
+        "publish-batch",
         "readyz",
         "pull",
         "lease",
@@ -223,16 +237,17 @@ out| │                                           [default: no-trust-env]      
 out| │ --help                           <bool>   Show this message and exit.                │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 out| ╭─ Commands ───────────────────────────────────────────────────────────────────────────╮
-out| │ version  Print the version.                                                          │
-out| │ healthz  Check whether the pachinko service process is alive.                        │
-out| │ readyz   Check whether the pachinko service is ready to serve requests.              │
-out| │ publish  Publish one record to a pocket.                                             │
-out| │ pull     Pull a batch of records for a consumer.                                     │
-out| │ lease    Read a consumer's active lease without extending it.                        │
-out| │ ack      Ack a held record.                                                          │
-out| │ nack     Nack a held record.                                                         │
-out| │ renew    Extend a consumer's active lease.                                           │
-out| │ release  Release a consumer's active lease and reconcile its held records.           │
+out| │ version        Print the version.                                                    │
+out| │ healthz        Check whether the pachinko service process is alive.                  │
+out| │ readyz         Check whether the pachinko service is ready to serve requests.        │
+out| │ publish        Publish one record to a pocket.                                       │
+out| │ publish-batch  Publish many records from JSON Lines input.                           │
+out| │ pull           Pull a batch of records for a consumer.                               │
+out| │ lease          Read a consumer's active lease without extending it.                  │
+out| │ ack            Ack a held record.                                                    │
+out| │ nack           Nack a held record.                                                   │
+out| │ renew          Extend a consumer's active lease.                                     │
+out| │ release        Release a consumer's active lease and reconcile its held records.     │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 exit 2
 """)
