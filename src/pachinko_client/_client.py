@@ -648,7 +648,7 @@ class PachinkoClient:
 def _snapshot_batch_records(records: Sequence[PublishRecord]) -> tuple[PublishRecord, ...]:
     """Validate and snapshot `records` into a non-empty immutable tuple before sending."""
     raw: object = records
-    if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, Sequence):
+    if isinstance(raw, (str, bytes, bytearray, memoryview)) or not isinstance(raw, Sequence):
         msg = "records must be a non-empty Sequence of PublishRecord instances."
         raise InvalidArgumentError(msg)
     snapshot_records = tuple(raw)

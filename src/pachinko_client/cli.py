@@ -401,17 +401,20 @@ def _parse_batch_records(raw_bytes: bytes) -> list[PublishRecord]:
     return records
 
 
-def _read_stdin_bytes(buffer: BinaryIO, *, label: str = "payload") -> bytes:
-    """Read binary stdin to end of file, refusing a non-blocking stream.
+def _read_binary_stream(stream: BinaryIO, *, source: str, label: str = "payload") -> bytes:
+    """Read a binary stream to end of file, refusing a non-blocking descriptor.
 
-    On a non-blocking stream `buffer.read()` stops at the first gap, so a cut input would be
+    On a non-blocking stream `stream.read()` stops at the first gap, so a cut input would be
     published as if it were whole.
     """
     with suppress(io.UnsupportedOperation):
-        if sys.platform != "win32" and not os.get_blocking(buffer.fileno()):
-            msg = f"Cannot read {label} from '-': stdin is non-blocking; pass a file instead."
+        if sys.platform != "win32" and not os.get_blocking(stream.fileno()):
+            if source == "-":
+                msg = f"Cannot read {label} from '-': stdin is non-blocking; pass a file instead."
+            else:
+                msg = f"Cannot read {label} from {source!r}: input is non-blocking."
             raise InvalidArgumentError(msg)
-    return buffer.read()
+    return stream.read()
 
 
 def _read_payload_bytes(payload_file: str, *, label: str = "payload") -> bytes:
@@ -422,8 +425,9 @@ def _read_payload_bytes(payload_file: str, *, label: str = "payload") -> bytes:
         raise InvalidArgumentError(msg)
     try:
         if stdin is not None:
-            return _read_stdin_bytes(stdin.buffer, label=label)
-        return Path(payload_file).read_bytes()
+            return _read_binary_stream(stdin.buffer, source="-", label=label)
+        with Path(payload_file).open("rb") as handle:
+            return _read_binary_stream(handle, source=payload_file, label=label)
     except (OSError, ValueError) as exc:
         reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
         msg = f"Cannot read {label} from {payload_file!r}: {reason}"
