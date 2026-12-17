@@ -68,8 +68,21 @@ exit 0
     assert cli_transcript(args, result, replace=replace) == expected[args[0]]
 
 
+def _has_help_token(text: str, token: str) -> bool:
+    """Return True iff `token` appears in `text` as a whole token (not inside another word)."""
+    return re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", text) is not None
+
+
+def _has_command_row(text: str, command: str) -> bool:
+    """Return True iff `command` starts a row of a Rich panel.
+
+    In the root help only the Commands panel can match, because option rows start with `--`.
+    """
+    return re.search(rf"^│ {re.escape(command)}(?!\S)", text, re.MULTILINE) is not None
+
+
 def test_help_lists_version_option_and_command() -> None:
-    """`--help` prints usage naming shared options, version, and probe commands, and exits 0."""
+    """`--help` prints usage naming shared options, version, and shipped commands, and exits 0."""
     result = runner().invoke(app, ["--help"], prog_name="pachinko-client")
 
     assert result.exit_code == 0, result.output
@@ -81,14 +94,19 @@ def test_help_lists_version_option_and_command() -> None:
         "--trust-env",
         "--no-trust-env",
         "Print the version.",
+    ):
+        assert _has_help_token(result.stdout, token), f"missing whole token {token!r}"
+    for command in (
         "healthz",
         "publish",
         "publish-batch",
         "readyz",
         "pull",
         "lease",
+        "ack",
+        "nack",
     ):
-        assert token in result.stdout
+        assert _has_command_row(result.stdout, command), f"missing command row {command!r}"
     assert result.stderr == ""
     assert cli_transcript(["--help"], result) == snapshot("""\
 $ pachinko-client --help
@@ -117,10 +135,45 @@ out| │ publish        Publish one record to a pocket.                         
 out| │ publish-batch  Publish many records from JSON Lines input.                           │
 out| │ pull           Pull a batch of records for a consumer.                               │
 out| │ lease          Read a consumer's active lease without extending it.                  │
+out| │ ack            Ack a held record.                                                    │
+out| │ nack           Nack a held record.                                                   │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 out|
 exit 0
 """)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["healthz", "readyz", "publish", "publish-batch", "pull", "lease", "ack", "nack"],
+)
+def test_command_row_check_catches_any_missing_route_command(command: str) -> None:
+    """Dropping any route command's row from real `--help` causes `_has_command_row` to fail."""
+    result = runner().invoke(app, ["--help"], prog_name="pachinko-client")
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines(keepends=True)
+    row_pattern = re.compile(rf"^│ {re.escape(command)}(?!\S)")
+    kept = [line for line in lines if not row_pattern.match(line)]
+    assert len(kept) == len(lines) - 1, f"expected one help row for {command!r}"
+    without_command = "".join(kept)
+    assert not _has_command_row(without_command, command)
+
+
+def test_command_row_check_ignores_command_name_in_other_summary() -> None:
+    """A command name only in another command's summary does not satisfy `_has_command_row`."""
+    help_text = (
+        "╭─ Commands ──────────────────────────────────────────────────────────────────╮\n"
+        "│ renew          Extend a consumer's active lease.                            │\n"
+        "│ release        Release a consumer's active lease and reconcile its records. │\n"
+        "│ publish-batch  Publish multiple records to a pocket.                        │\n"
+        "╰─────────────────────────────────────────────────────────────────────────────╯\n"
+    )
+    assert _has_help_token(help_text, "lease")
+    assert not _has_command_row(help_text, "lease")
+    assert not _has_command_row(help_text, "publish")
+    assert _has_command_row(help_text, "renew")
+    assert _has_command_row(help_text, "release")
+    assert _has_command_row(help_text, "publish-batch")
 
 
 def test_no_arguments_prints_help_and_exits_2() -> None:
@@ -133,14 +186,19 @@ def test_no_arguments_prints_help_and_exits_2() -> None:
         "--base-url",
         "--timeout",
         "--trust-env",
+    ):
+        assert _has_help_token(result.stdout, token), f"missing whole token {token!r}"
+    for command in (
         "healthz",
         "publish",
         "publish-batch",
         "readyz",
         "pull",
         "lease",
+        "ack",
+        "nack",
     ):
-        assert token in result.stdout
+        assert _has_command_row(result.stdout, command), f"missing command row {command!r}"
     assert result.stderr == ""
     assert cli_transcript([], result) == snapshot("""\
 $ pachinko-client
@@ -169,6 +227,8 @@ out| │ publish        Publish one record to a pocket.                         
 out| │ publish-batch  Publish many records from JSON Lines input.                           │
 out| │ pull           Pull a batch of records for a consumer.                               │
 out| │ lease          Read a consumer's active lease without extending it.                  │
+out| │ ack            Ack a held record.                                                    │
+out| │ nack           Nack a held record.                                                   │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 exit 2
 """)
