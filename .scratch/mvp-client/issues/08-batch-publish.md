@@ -35,7 +35,7 @@ Ruled changes that have not landed (`.scratch/mvp-client/README.md`, "Ruled, not
 
 **Blocked by:** 04 (Publish one record)
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Library
 
@@ -71,9 +71,9 @@ Ruled changes that have not landed (`.scratch/mvp-client/README.md`, "Ruled, not
 
 ## Done
 
-- [x] `just check` passes *(passed at `9e80256`, `9aff4b3`, `f64b68c`, `2f219af`, and `1166776`; final commit: MANAGER TO RUN)*
+- [x] `just check` passes *(last full run before the hand-back edits: `a2a339f`, 2,228 tests; see "Fail-then-pass evidence", item 6)*
 - [x] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
-- [x] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Tickets 06 and 07 may land first. Re-run `just check`, then run the `handback` review, and fix or rebut each finding. *(`main` was merged at `9e80256` and `1166776` rather than rebased because a live remote builder rules out a force-push; `handback` and round 2 are fixed, round 3 follows.)*
+- [x] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Tickets 06 and 07 may land first. Re-run `just check`, then run the `handback` review, and fix or rebut each finding. *(`main` was merged at `9e80256` and `1166776` rather than rebased because a live remote builder rules out a force-push; every finding of `handback` rounds 1 to 3 has a disposition below.)*
 - [x] Fail-then-pass evidence in the hand-back: the mixed-batch Pact interaction failing when the client reorders or drops an outcome, then passing.
 - [x] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections.
 
@@ -258,7 +258,10 @@ HTTP test doubles are Pact and `respx2` only (no monkeypatched `httpx2.AsyncClie
 | — | Astra | `handback round 2` (`2f219af`, scoped to `f64b68c..2f219af`) | No findings. | Verified (`2f219af`). |
 | H2N1 | Neon | `handback round 2` (`2f219af`, scoped to `f64b68c..2f219af`) | Both named-pipe tests (`tests/test_cli_publish.py` and `tests/test_cli_batch_publish.py`) asserted `writer.returncode == 0` before `result.exit_code == EXIT_OK`, hiding a CLI failure behind the terminated writer's exit code. | Fixed (`1a8d52a`): assert `result.exit_code == EXIT_OK` before `writer.returncode == 0` in both tests. |
 | H2N2 | Neon | `handback round 2` (`2f219af`, scoped to `f64b68c..2f219af`) | Both named-pipe tests did not use the writer `Popen` as a context manager, so pipes could leak on error paths. | Fixed (`1a8d52a`): use `subprocess.Popen` as a context manager and kill the writer on `BaseException` so leaving the block cannot hang. |
-| — | Astra / Neon | `handback round 3` | MANAGER TO RUN | MANAGER TO RUN |
+| — | Astra | `handback round 3` (`a2a339f`, scoped to the conflict resolution in `1166776`, the test fixes in `1a8d52a` and the hand-back text) | No findings. | Verified (`a2a339f`). |
+| H3N1 | Neon | `handback round 3` (`a2a339f`, same scope) | "Wire facts relied on" credits `http-api.md` with facts it does not state: the 400 for an out-of-range rank, and "canonical" base64. The key rules that the tests rely on are not listed as risks. | Fixed (this commit): corrected those rows and added "Risks (not stated in `http-api.md`)". |
+| H3N2 | Neon | `handback round 3` (`a2a339f`, same scope) | Done boxes 1 and 3 were ticked before the final gate and round 3 had run. | Fixed (this commit): `just check` passed at `a2a339f` and round 3 is complete, so both boxes now hold. |
+| H3N3 | Neon | `handback round 3` (`a2a339f`, same scope) | "Spec divergence" leaves out four amendments: LF-only splitting, line-by-line decoding, the client's own error text, and the base64 sentence. | Fixed (this commit): added. |
 
 ### Fail-then-pass evidence
 
@@ -297,7 +300,7 @@ All probes below were run by the manager in a scratch clone on whole test files 
 6. **Full gate (`just check`) and Python versions:**
    - `just check` exited `0` at `9e80256`, `9aff4b3` (1,666 tests), `f64b68c` (1,783 tests), `2f219af` (1,797 tests), and `1166776` (2,228 tests).
    - The new test files also pass on Python 3.11 and 3.14 at `9aff4b3`, `f64b68c`, and `2f219af`.
-   - Final gate after `1a8d52a` and this commit: MANAGER TO RUN.
+   - At `a2a339f`, which holds the last test changes, `just check` exited `0` (2,228 tests). Only this ticket changed after that. The manager runs the gate again on the last commit before opening the pull request.
 
 ### Wire facts relied on
 
@@ -305,12 +308,21 @@ Authoritative pin: `BiscuitBin/pachinko`, branch `quint-spec`, commit `2df967e41
 
 | Wire fact | Upstream `docs/reference/http-api.md` section at `2df967e4149c31a71b515d55093835d84905494e` |
 | --- | --- |
-| Method and path `POST /records`, JSON request body `{"records": [{"pocket_key", "record_key", "rank", "payload"}, ...]}`, keys unencoded in JSON body, signed 64-bit integer `rank`, canonical padded standard base64 `payload` | "Routes" and "Batch publish" |
+| Method and path `POST /records`, JSON request body `{"records": [{"pocket_key", "record_key", "rank", "payload"}, ...]}`, keys unencoded in JSON body, signed 64-bit integer `rank` | "Routes" and "Batch publish" |
+| `payload` is base64 in the standard alphabet, with padding. Refusing non-canonical base64 is decision 0018 Section 4's client rule, not a wire fact | Page introduction |
 | Exact fields only: unknown fields on the body or any row are refused with `400 bad_request` (serde 0-based `records[n]` path on rows) and no row in the batch is applied (T54) | "Routes", "Batch publish", and "Errors" |
 | HTTP `200 {"outcomes": [...]}` with one outcome per row in row order (`created`, `new_key`, `superseded`, `stale`, or `equal_rank`); per-row `equal_rank` is data (not 409); rows apply in order and independently as one command to the owner without undoing earlier rows or the batch | "Routes" and "Batch publish" |
-| Five ordered whole-batch refusals before any row applies: (1) `413 body_too_large`, (2) `400 bad_request` (invalid JSON, unknown/missing/wrongly typed field, out-of-range rank, empty `records`), (3) `413 too_many_rows`, (4) `400 bad_request` naming the first bad base64 row (`row N:`), (5) `413 payload_too_large` naming the first oversized row (`row N`); all rows checked for base64 before size; two row namings (`records[n]` 0-based vs `row N` 1-based) | "Batch publish" and "Errors" |
+| Five ordered whole-batch refusals before any row applies: (1) `413 body_too_large`, (2) `400 bad_request` (invalid JSON, unknown/missing/wrongly typed field, empty `records`; for an out-of-range rank, see Risks), (3) `413 too_many_rows`, (4) `400 bad_request` naming the first bad base64 row (`row N:`), (5) `413 payload_too_large` naming the first oversized row (`row N`); all rows checked for base64 before size; two row namings (`records[n]` 0-based vs `row N` 1-based) | "Batch publish" and "Errors" |
 | Refusal body `{"error": "<code>", "message": "<text>"}` and fixed 11-row status map (`400 bad_request`, `409 equal_rank`, `409 lease_not_active`, `403 lease_not_yours`, `404 record_not_held`, `409 mark_conflict`, `413 too_many_rows`, `413 payload_too_large`, `413 body_too_large`, `503 not_ready`, `408 request_timeout`) | "Errors" |
 | A batch answered `408 request_timeout` may still have been applied (a command already sent to the owner is not withdrawn); `503 not_ready` is returned once the owner stops; retrying after `408` or shutdown disconnect is safe, and `stale` / `equal_rank` on retry shows that rank or higher is stored rather than proving the first attempt landed | "Request timeout", "Shutdown", and "Errors" |
+
+### Risks (not stated in `http-api.md`)
+
+Only `http-api.md` owns the wire, so these facts are listed as risks, with their upstream source:
+
+- **Out-of-range rank (`tickets/T48-bound-rank-to-signed-64-bit.md`, "Context", as quoted in this ticket; `docs/decisions/0025-caller-contract.md`, "Today's refusals"):** a rank outside the signed 64-bit range on any row is a `400 bad_request` for the whole batch. `http-api.md` says only that `rank` is read as a signed 64-bit number, and 0025 says the refusal was read from the code, with no test. The client refuses such a rank before sending, so it does not depend on this.
+- **Keys the pinned service accepts (`tickets/T60-record-names-and-put-route.md`, "Context"):** `POST /records` accepts NUL bytes, `/` inside `record_key`, very long keys and empty keys. The client sends all of these except empty keys, which decision 0018 refuses. Tests pin this for NUL, CR, LF, `/`, `.`, `..` and 1,025-byte keys.
+- **Unlanded T60 (`tickets/T60-record-names-and-put-route.md`, "The ruling this ticket lands"):** once T60 lands, keys that break its rules answer `400 bad_request` for a bad row, checked across all rows before any row applies, and `equal_rank` stays a per-row outcome. Its place among the other checks is still open. A re-pin ticket absorbs it.
 
 ### Refusals tested through `respx2` instead of Pact
 
@@ -334,6 +346,10 @@ All amendments below were committed in [`docs/specs/publish.allium`](../../../do
 - **(P1) Repeated key in one NDJSON row (`@guarantee PublishBatchCliCommand`, `db207b5`, `d4f93bb`):** Decision 0018 is silent; both Astra and Neon confirmed in `design` review that this does not contradict 0018. Duplicate keys in a JSON object on a row are refused via `object_pairs_hook` with `invalid_argument` JSON (naming the 1-based line and duplicate key), zero requests, and exit `2`.
 - **(P2) Definition of "blank line" (`@guarantee PublishBatchCliCommand`, `db207b5`, `d4f93bb`):** Decision 0018 is silent; both Astra and Neon confirmed in `design` review that this does not contradict 0018. A blank line contains only RFC 8259 JSON whitespace (space `U+0020`, tab `U+0009`, CR `U+000D`, including an empty line); other whitespace (`\v`, `\f`, `\u00a0`, `\u2028`, UTF-8 BOM `\ufeff`) is not blank and fails JSON parsing on its 1-based line.
 - **(P3) Non-`Sequence` `records` plus `str`/`bytes`/`bytearray`/`memoryview` (`@guarantee PublishBatchWireContract`, `db207b5`, `d4f93bb`, `296e038`):** Decision 0018 is silent; both Astra and Neon confirmed in `design` review that this does not contradict 0018. Non-`Sequence` values (such as generators, `set`, `dict`, or `None`) and `str`/`bytes`/`bytearray`/`memoryview` (extended with `memoryview` for HN1 in `296e038`) raise `InvalidArgumentError` before sending without consuming generators or leaking `TypeError`/`ValueError`.
+- **LF-only line splitting (`@guarantee PublishBatchCliCommand`, `db207b5`, `d4f93bb`):** Decision 0018 says one JSON object per non-blank line and does not define a line ending. Input is split on LF only, so `U+2028` inside a string and a bare CR between JSON tokens do not cut a row, a CRLF ending is accepted, and two objects separated only by a bare CR are refused (DA2).
+- **Lines decoded and parsed in order (`@guarantee PublishBatchCliCommand`, `d4f93bb`):** the first bad line is the one reported, including for invalid UTF-8 (DN7).
+- **The client's own error text (`@guarantee PublishBatchCliCommand`, `db207b5`, `d4f93bb`):** every UTF-8 and JSON error, including `NaN`, `Infinity`, over-long integers and over-deep nesting, has fixed text instead of Python's, which differs between versions (DN7).
+- **Payload encoding stated (`@guarantee PublishBatchWireContract`, `d4f93bb`):** the batch contract now says, as the single one does, that `payload` is canonical padded base64 and that empty and non-UTF-8 bytes are kept (DN4). This repeats decision 0018 Section 4 and changes nothing.
 - **Ticket 04 CLI rulings carried over to `publish-batch` (`@guarantee PublishBatchCliCommand`, `db207b5`, `d4f93bb`):** Base URL is checked before reading `--input`/stdin; closed or unreadable stdin (`-`) and NUL-byte `PATH` emit `invalid_argument` JSON naming the path and reason (exit `2`, zero requests); non-blocking stdin is refused before reading (not checked on Windows).
 - **Whole-upload write timeout note (`@guarantee PublishBatchWireContract`, `db207b5`, `d4f93bb`):** Same documentation-only note as ticket 04's CR2 ruling (2026-12-15), noting batch bodies are the largest requests sent, with no change to `_request` or timeout defaults.
 - **Correction on `408 request_timeout` (`@guarantee PublishBatchWireContract`, `DA1`, `d4f93bb`):** Limited the "before any row takes effect" statement strictly to the five ordered checks and stated separately that a batch answered `408` may still have been applied (`http-api.md`, "Request timeout").
@@ -348,7 +364,7 @@ All amendments below were committed in [`docs/specs/publish.allium`](../../../do
 
 - **Merges from `main`:** `main` was merged, not rebased, at `9e80256` (ticket 05, pull and lease) and `1166776` (ticket 06, ack and nack), because a live remote builder rules out a force-push.
 - **Authorization:** The maintainer authorized pushing this branch and opening its pull request on 2026-12-11.
-- **Reviews:** `design` at `4fd1829` (Astra and Neon); `handback` at `f64b68c` (Astra, Neon, and `code-review` skill); `handback round 2` at `2f219af`, scoped to `f64b68c..2f219af` (Astra and Neon); `handback round 3` follows (`MANAGER TO RUN`). Neon ran in the no-shell form from the start and delivered every time.
+- **Reviews:** `design` at `4fd1829` (Astra and Neon); `handback` at `f64b68c` (Astra, Neon, and `code-review` skill); `handback round 2` at `2f219af`, scoped to `f64b68c..2f219af` (Astra and Neon); `handback round 3` at `a2a339f`, scoped to the conflict resolution in `1166776`, the fixes in `1a8d52a` and the hand-back text (Astra and Neon). Round 3 changed only this ticket, so no round 4 followed. Neon ran in the no-shell form from the start and delivered every time.
 - **Builder:** Remote Antigravity agent, model `gemini-4-neon-high`, in one session with no relaunch.
 - **Commits by the manager:** The manager made `9aff4b3`, `f64b68c`, and both merge commits (`9e80256`, `1166776`) while the builder was idle.
 - **For ticket 04:** CR1 (`296e038`, `f1e6bab`, `2f219af`, `1a8d52a`) also changes `publish` (`src/pachinko_client/cli.py`, `docs/specs/publish.allium`, and `tests/test_cli_publish.py`).
