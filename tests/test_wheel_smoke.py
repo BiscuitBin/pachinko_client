@@ -592,7 +592,8 @@ def test_smoke_strips_hostile_proxy_env_vars_for_probe(
         "PACHINKO_BASE_URL": "http://ambient-shell.invalid",
     }
     help_line = (
-        "--version --base-url --timeout --trust-env healthz publish readyz pull lease ack nack"
+        "--version --base-url --timeout --trust-env "
+        "healthz publish readyz pull lease ack nack renew release"
     )
     forbidden_tuple = repr(tuple(hostile_vars))
     canary_cli = (
@@ -659,7 +660,8 @@ def test_smoke_fails_when_probe_exits_zero_or_writes_stdout(
     """A wheel whose `healthz` probe exits 0 or writes to stdout fails the CLI smoke check."""
     _dist_dir, wheel, _sdist = built_dist
     help_line = (
-        "--version --base-url --timeout --trust-env healthz publish readyz pull lease ack nack"
+        "--version --base-url --timeout --trust-env "
+        "healthz publish readyz pull lease ack nack renew release"
     )
     fake_cli = (
         "import importlib.metadata\n"
@@ -695,7 +697,10 @@ def test_smoke_fails_when_help_lists_nack_without_ack(
 ) -> None:
     """A wheel whose `--help` lists `nack` without `ack` fails naming `'ack'` (whole-token)."""
     _dist_dir, wheel, _sdist = built_dist
-    help_line = "--version --base-url --timeout --trust-env healthz publish readyz pull lease nack"
+    help_line = (
+        "--version --base-url --timeout --trust-env "
+        "healthz publish readyz pull lease nack renew release"
+    )
     fake_cli = (
         "import importlib.metadata\n"
         "import sys\n"

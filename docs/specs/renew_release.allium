@@ -129,17 +129,29 @@ surface RenewReleaseLibrarySurface {
     @guarantee ReleaseWireContract
         -- `PachinkoClient.release(lease_id, consumer_id) -> ReleaseResult`
         -- sends `POST /leases/{lease_id}/release` with exact JSON body
-        -- `{"consumer_id": "..."}` and no extra fields. Post-T51 HTTP `200`
-        -- with `{"pocket": "queued" | "idle", "lease_id": "<uuidv7>"}` returns
+        -- `{"consumer_id": "..."}` and no extra fields (T54 refuses unknown
+        -- fields; `consumer_id` is unencoded in JSON). `lease_id`
+        -- (`LeaseId | str`) is shape-checked without inspecting version or
+        -- variant bits (so well-formed non-v7 UUIDs such as UUIDv4 reach the
+        -- service for `409 lease_not_active`) and percent-encoded in the path;
+        -- `consumer_id` must be non-empty strict UTF-8. Invalid inputs raise
+        -- `InvalidArgumentError` before sending. Post-T51 HTTP `200` with
+        -- `{"pocket": "queued" | "idle", "lease_id": "<uuidv7>"}` returns
         -- `ReleaseResult(pocket=PocketFate, lease_id=LeaseId)`, requiring the
         -- returned `lease_id` to equal the requested `lease_id`. Pre-T51
         -- replies omitting `lease_id`, invalid `lease_id` shapes, mismatched
-        -- `lease_id` values, unknown `pocket` values, or malformed JSON fail
-        -- closed with `ProtocolError`. Retrying `release` after `408` or a
-        -- post-send transport failure is not safe (and never automatic): if the
-        -- first release applied, a retry answers `409 lease_not_active` and the
-        -- `PocketFate` is lost. A late release applied before the service
-        -- sweeps the lapse succeeds and reconciles the held set.
+        -- `lease_id` values, missing, non-string, or unknown `pocket` values,
+        -- or malformed JSON fail closed with `ProtocolError`. Retrying
+        -- `release` after `408` (`RequestTimeoutError`), a post-send
+        -- `TransportError` or `TransportTimeoutError`, a `ProtocolError` (such
+        -- as a proxy `502`/`504` after the service applied the release, or a
+        -- malformed `200` body), or `ClientClosedError` (when an owned or
+        -- caller-supplied HTTP client is closed while `release` is in flight,
+        -- per maintainer ruling R1 of 2026-12-12) is not safe (and never
+        -- automatic): if the first release applied, a retry (with a working
+        -- client) answers `409 lease_not_active` and the `PocketFate` is lost.
+        -- A late release applied before the service sweeps the lapse succeeds
+        -- and reconciles the held set.
 
     @guarantee LeaseControlRefusalCheckOrder
         -- Service refusal check order (`http-api.md`, "Routes"):

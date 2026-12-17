@@ -493,3 +493,48 @@ def nack_command(
         return {"expires_at": result.expires_at}, _DataOutcome.OK
 
     _run_client_command(ctx, _op)
+
+
+@app.command("renew")
+def renew_command(
+    ctx: typer.Context,
+    lease_id: Annotated[
+        str,
+        typer.Argument(metavar="LEASE_ID", help="Active lease identifier (UUID)."),
+    ],
+    consumer_id: Annotated[
+        str,
+        typer.Argument(metavar="CONSUMER_ID", help="Consumer identifier."),
+    ],
+) -> None:
+    """Extend a consumer's active lease."""
+
+    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
+        result = await client.renew(lease_id, consumer_id)
+        return {"expires_at": result.expires_at}, _DataOutcome.OK
+
+    _run_client_command(ctx, _op)
+
+
+@app.command("release")
+def release_command(
+    ctx: typer.Context,
+    lease_id: Annotated[
+        str,
+        typer.Argument(metavar="LEASE_ID", help="Active lease identifier (UUID)."),
+    ],
+    consumer_id: Annotated[
+        str,
+        typer.Argument(metavar="CONSUMER_ID", help="Consumer identifier."),
+    ],
+) -> None:
+    """Release a consumer's active lease and reconcile its held records."""
+
+    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
+        result = await client.release(lease_id, consumer_id)
+        return (
+            {"pocket": result.pocket.value, "lease_id": result.lease_id.value},
+            _DataOutcome.OK,
+        )
+
+    _run_client_command(ctx, _op)
