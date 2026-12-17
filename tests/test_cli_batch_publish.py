@@ -1455,23 +1455,22 @@ def test_cli_publish_batch_named_pipe_reads_whole_batch_across_pause(
         )
     )
     args = ["--base-url", BASE_URL, "publish-batch", "--input", str(fifo_path)]
-    writer = subprocess.Popen(
+    with subprocess.Popen(
         [sys.executable, "-c", writer_code, str(fifo_path), part1.hex(), part2.hex()],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-    )
-    try:
-        result = _runner().invoke(app, args)
-        if result.exit_code != EXIT_OK and writer.poll() is None:
-            writer.terminate()
-        _writer_out, writer_err = writer.communicate(timeout=5)
-    except BaseException:
-        writer.kill()
-        writer.wait()
-        raise
+    ) as writer:
+        try:
+            result = _runner().invoke(app, args)
+            if result.exit_code != EXIT_OK and writer.poll() is None:
+                writer.terminate()
+            _writer_out, writer_err = writer.communicate(timeout=5)
+        except BaseException:
+            writer.kill()
+            raise
 
-    assert writer.returncode == 0, writer_err.decode("utf-8", errors="replace")
     assert result.exit_code == EXIT_OK, result.output
+    assert writer.returncode == 0, writer_err.decode("utf-8", errors="replace")
     assert result.stderr == ""
     assert _parse_single_utf8_json_line(result.stdout) == {
         "outcomes": ["created", "new_key", "superseded"],
