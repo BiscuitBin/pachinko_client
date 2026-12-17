@@ -174,10 +174,11 @@ surface PublishLibrarySurface {
         -- and strict `bytes` `payload`, which is encoded as canonical padded
         -- base64 so empty and non-UTF-8 bytes round-trip). Passing a `records`
         -- value that is not a `Sequence` (such as a generator, `set`, `dict`,
-        -- or `None`), a `str`/`bytes`/`bytearray`, an empty sequence, or any
-        -- element that is not a `PublishRecord` raises `InvalidArgumentError`
-        -- before sending. `publish_batch` snapshots `records` into an
-        -- immutable tuple before sending `POST /records` with exact JSON body
+        -- or `None`), a `str`/`bytes`/`bytearray`/`memoryview`, an empty
+        -- sequence, or any element that is not a `PublishRecord` raises
+        -- `InvalidArgumentError` before sending. `publish_batch` snapshots
+        -- `records` into an immutable tuple before sending `POST /records` with
+        -- exact JSON body
         -- `{"records": [{"pocket_key", "record_key", "rank", "payload"}, ...]}`
         -- and no extra fields (unknown request fields are refused by the
         -- service with `400 bad_request` for the whole batch). Keys in JSON
@@ -285,12 +286,14 @@ surface PublishCliSurface {
         -- naming the path as given and the reason (OS reason on `OSError`,
         -- closed-buffer or NUL-byte-path `ValueError`, or closed stdin) to
         -- stderr (empty stdout), sends zero requests, and exits `2`. A
-        -- non-blocking stdin is refused the same way before it is read, because
-        -- a read that stops at the first gap would publish a cut payload (not
-        -- checked on Windows). On
-        -- success, prints `{"outcome": "<created|new_key|superseded|stale>"}`
-        -- to stdout (empty stderr) and exits `0`. `EqualRankError` exits `21`;
-        -- other refusals and errors follow `client/CliRouteInvocation`.
+        -- non-blocking stream — whether stdin (`-`) or an opened `PATH` (such
+        -- as `/dev/stdin` or `/dev/fd/0` on macOS) — is refused the same way
+        -- before it is read, naming the path as given, because a read that
+        -- stops at the first gap would publish a cut payload (not checked on
+        -- Windows). Blocking named pipes are read whole. On success, prints
+        -- `{"outcome": "<created|new_key|superseded|stale>"}` to stdout (empty
+        -- stderr) and exits `0`. `EqualRankError` exits `21`; other refusals
+        -- and errors follow `client/CliRouteInvocation`.
 
     @guarantee PublishBatchCliCommand
         -- `pachinko-client [OPTIONS] publish-batch [--input PATH]` requires a
@@ -304,12 +307,15 @@ surface PublishCliSurface {
         -- `{"error": "invalid_argument", "message": "<detail>"}` naming the
         -- path as given and the reason (OS reason on `OSError`, closed-buffer
         -- or NUL-byte-path `ValueError`, or closed stdin) to stderr (empty
-        -- stdout), sends zero requests, and exits `2`. A non-blocking stdin is
-        -- refused the same way before it is read, because a read that stops at
-        -- the first gap would read a cut batch (not checked on Windows). Raw
-        -- input bytes are split on LF (`\n`, never `splitlines()`, so valid
-        -- rows are not cut at `U+2028` or bare CR while a CRLF trailing CR or
-        -- bare CR between JSON tokens stays as JSON whitespace), and each line
+        -- stdout), sends zero requests, and exits `2`. A non-blocking stream —
+        -- whether stdin (`-`) or an opened `PATH` (such as `/dev/stdin` or
+        -- `/dev/fd/0` on macOS) — is refused the same way before it is read,
+        -- naming the path as given, because a read that stops at the first gap
+        -- would read a cut batch (not checked on Windows). Blocking named
+        -- pipes are read whole. Raw input bytes are split on LF (`\n`, never
+        -- `splitlines()`, so valid rows are not cut at `U+2028` or bare CR
+        -- while a CRLF trailing CR or bare CR between JSON tokens stays as JSON
+        -- whitespace), and each line
         -- is decoded as strict UTF-8 and parsed in order so the first bad line
         -- is the one reported (including for invalid UTF-8), buffering all
         -- `PublishRecord` rows in memory before sending one `POST /records`
