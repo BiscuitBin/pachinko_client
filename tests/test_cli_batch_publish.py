@@ -3,6 +3,7 @@
 """CLI tests for `pachinko-client publish-batch` (CliRunner, respx2, Pact, and subprocesses)."""
 
 import base64
+import errno
 import io
 import json
 import os
@@ -22,7 +23,7 @@ from typer import rich_utils
 from typer.testing import CliRunner
 
 from pachinko_client import InvalidArgumentError
-from pachinko_client.cli import _read_payload_bytes, app
+from pachinko_client.cli import _read_binary_stream, _read_payload_bytes, app
 from pact_harness import managed_pact_harness
 from snapshot_views import HELP_WIDTH, case_name, cli_transcript
 
@@ -490,17 +491,16 @@ def test_cli_publish_batch_has_no_client_row_cap(
 ) -> None:
     """A 1,001-row NDJSON file sends one `POST /records` holding all rows and returns all 1,001."""
     input_file = tmp_path / "large.jsonl"
-    lines = [
-        json.dumps(
-            {
-                "pocket_key": f"pocket-{idx % 5}",
-                "record_key": f"rec-{idx}",
-                "rank": idx,
-                "payload": base64.b64encode(f"v{idx}".encode()).decode("ascii"),
-            }
-        )
+    expected_wire_records = [
+        {
+            "pocket_key": f"pocket-{idx % 5}",
+            "record_key": f"rec-{idx}",
+            "rank": idx,
+            "payload": base64.b64encode(f"v{idx}".encode()).decode("ascii"),
+        }
         for idx in range(NO_CLIENT_CAP_ROW_COUNT)
     ]
+    lines = [json.dumps(row) for row in expected_wire_records]
     input_file.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
     wire_outcomes = [
         "created" if idx % 2 == 0 else "new_key" for idx in range(NO_CLIENT_CAP_ROW_COUNT)
@@ -520,9 +520,7 @@ def test_cli_publish_batch_has_no_client_row_cap(
     assert _parse_single_utf8_json_line(result.stdout) == {"outcomes": wire_outcomes}
     assert route.call_count == 1
     decoded = json.loads(route.calls[0].request.content.decode("utf-8"))
-    assert len(decoded["records"]) == NO_CLIENT_CAP_ROW_COUNT
-    assert decoded["records"][0]["record_key"] == "rec-0"
-    assert decoded["records"][-1]["record_key"] == f"rec-{NO_CLIENT_CAP_ROW_COUNT - 1}"
+    assert decoded == {"records": expected_wire_records}
 
 
 @pytest.mark.parametrize(
@@ -1368,6 +1366,122 @@ exit 2
 """)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX non-blocking pipes")
+@pytest.mark.parametrize("written", [VALID_ROW_BYTES, b""], ids=["some-bytes", "no-bytes"])
+def test_read_binary_stream_refuses_non_blocking_batch_path_unread(written: bytes) -> None:
+    """Non-blocking streams opened from a batch path are refused unread, naming the path."""
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    if written:
+        os.write(write_fd, written)
+    os.close(write_fd)
+    with os.fdopen(read_fd, "rb") as stream:
+        with pytest.raises(
+            InvalidArgumentError,
+            match=r"Cannot read batch input from '/dev/stdin': input is non-blocking\.",
+        ):
+            _read_binary_stream(stream, source="/dev/stdin", label="batch input")
+
+        assert os.get_blocking(read_fd) is False
+        assert os.read(read_fd, len(VALID_ROW_BYTES)) == written
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin",
+    reason="on Linux opening /dev/stdin on a pipe yields a new blocking descriptor",
+)
+@pytest.mark.parametrize("written", [VALID_ROW_BYTES, b""], ids=["some-bytes", "no-bytes"])
+def test_cli_publish_batch_subprocess_non_blocking_dev_stdin_exits_2_without_request(
+    written: bytes,
+) -> None:
+    """On macOS, `--input /dev/stdin` on a non-blocking pipe exits 2 without sending."""
+    base_url = f"http://127.0.0.1:{_closed_loopback_port()}"
+    args = ["--base-url", base_url, "publish-batch", "--input", "/dev/stdin"]
+    read_fd, write_fd = os.pipe()
+    try:
+        os.set_blocking(read_fd, False)
+        if written:
+            os.write(write_fd, written)
+        proc = subprocess.run(
+            [_console_script(), *args],
+            stdin=read_fd,
+            env=_subprocess_env(),
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+    finally:
+        os.close(write_fd)
+        os.close(read_fd)
+
+    assert proc.returncode == EXIT_INVALID_ARGUMENT, proc.stderr
+    assert proc.stdout == b""
+    assert _parse_single_utf8_json_line(proc.stderr) == {
+        "error": "invalid_argument",
+        "message": "Cannot read batch input from '/dev/stdin': input is non-blocking.",
+    }
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX named pipes")
+def test_cli_publish_batch_named_pipe_reads_whole_batch_across_pause(
+    respx2_router: respx2.MockRouter,
+    tmp_path: Path,
+) -> None:
+    """A blocking named pipe whose writer pauses between two parts is read whole."""
+    fifo_path = tmp_path / "batch.fifo"
+    os.mkfifo(fifo_path)
+    expected_records = [
+        {"pocket_key": "orders", "record_key": "rec-1", "rank": 1, "payload": "YQ=="},
+        {"pocket_key": "orders", "record_key": "rec-2", "rank": 2, "payload": BINARY_PAYLOAD_B64},
+        {"pocket_key": "orders", "record_key": "rec-3", "rank": 3, "payload": ""},
+    ]
+    ndjson = ("\n".join(json.dumps(row) for row in expected_records) + "\n").encode("utf-8")
+    split_at = len(ndjson) // 2
+    part1 = ndjson[:split_at]
+    part2 = ndjson[split_at:]
+    writer_code = (
+        "import pathlib, sys, time; "
+        "p = pathlib.Path(sys.argv[1]); "
+        "f = p.open('wb'); "
+        "f.write(bytes.fromhex(sys.argv[2])); f.flush(); "
+        "time.sleep(0.05); "
+        "f.write(bytes.fromhex(sys.argv[3])); f.flush(); "
+        "f.close()"
+    )
+    route = respx2_router.post(f"{BASE_URL}/records").mock(
+        return_value=httpx2.Response(
+            HTTPStatus.OK,
+            json={"outcomes": ["created", "new_key", "superseded"]},
+        )
+    )
+    args = ["--base-url", BASE_URL, "publish-batch", "--input", str(fifo_path)]
+    writer = subprocess.Popen(
+        [sys.executable, "-c", writer_code, str(fifo_path), part1.hex(), part2.hex()],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        result = _runner().invoke(app, args)
+        if result.exit_code != EXIT_OK and writer.poll() is None:
+            writer.terminate()
+        _writer_out, writer_err = writer.communicate(timeout=5)
+    except BaseException:
+        writer.kill()
+        writer.wait()
+        raise
+
+    assert writer.returncode == 0, writer_err.decode("utf-8", errors="replace")
+    assert result.exit_code == EXIT_OK, result.output
+    assert result.stderr == ""
+    assert _parse_single_utf8_json_line(result.stdout) == {
+        "outcomes": ["created", "new_key", "superseded"],
+    }
+    assert route.call_count == 1
+    assert json.loads(route.calls[0].request.content.decode("utf-8")) == {
+        "records": expected_records,
+    }
+
+
 @pytest.mark.parametrize(
     "path_kind",
     ["missing", "unnormalized-missing", "empty", "nul-byte", "directory"],
@@ -1401,7 +1515,16 @@ def test_cli_publish_batch_unreadable_input_file_names_path_as_given_and_sends_n
     assert err["error"] == "invalid_argument"
     message = err["message"]
     assert isinstance(message, str)
-    assert repr(raw_path) in message
+    prefix = f"Cannot read batch input from {raw_path!r}: "
+    assert message.startswith(prefix), message
+    reason = message.removeprefix(prefix)
+    assert reason.strip() != ""
+    if path_kind in {"missing", "unnormalized-missing"}:
+        assert reason == os.strerror(errno.ENOENT)
+    elif path_kind in {"empty", "directory"} and sys.platform != "win32":
+        assert reason == os.strerror(errno.EISDIR)
+    elif path_kind == "nul-byte":
+        assert "null" in reason.lower()
     assert len(respx2_router.calls) == 0
 
 

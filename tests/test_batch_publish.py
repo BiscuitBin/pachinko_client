@@ -625,19 +625,16 @@ async def test_publish_batch_has_no_client_row_cap(respx2_router: respx2.MockRou
 
     assert route.call_count == 1
     decoded = json.loads(route.calls[0].request.content.decode("utf-8"))
-    assert len(decoded["records"]) == NO_CLIENT_CAP_ROW_COUNT
-    assert decoded["records"][0] == {
-        "pocket_key": "pocket-0",
-        "record_key": "rec-0",
-        "rank": 0,
-        "payload": base64.b64encode(b"row-0").decode("ascii"),
-    }
-    assert decoded["records"][-1] == {
-        "pocket_key": f"pocket-{(NO_CLIENT_CAP_ROW_COUNT - 1) % 7}",
-        "record_key": f"rec-{NO_CLIENT_CAP_ROW_COUNT - 1}",
-        "rank": NO_CLIENT_CAP_ROW_COUNT - 1,
-        "payload": base64.b64encode(f"row-{NO_CLIENT_CAP_ROW_COUNT - 1}".encode()).decode("ascii"),
-    }
+    expected_wire_records = [
+        {
+            "pocket_key": record.pocket_key,
+            "record_key": record.record_key,
+            "rank": record.rank,
+            "payload": base64.b64encode(record.payload).decode("ascii"),
+        }
+        for record in records
+    ]
+    assert decoded == {"records": expected_wire_records}
     assert result == BatchPublishResult(outcomes=expected_outcomes)
     assert len(result.outcomes) == NO_CLIENT_CAP_ROW_COUNT
 
@@ -737,6 +734,29 @@ cause| None
         }
     )
     assert error_view(exc_info.value) == expected[case_name(request)]
+
+
+@pytest.mark.parametrize("released", [False, True], ids=["live", "released"])
+async def test_publish_batch_rejects_memoryview_records_before_sending(
+    respx2_router: respx2.MockRouter,
+    *,
+    released: bool,
+) -> None:
+    """Live and released `memoryview` values raise `InvalidArgumentError`, not `ValueError`."""
+    view = memoryview(b"abc")
+    if released:
+        view.release()
+    try:
+        async with PachinkoClient(BASE_URL) as client:
+            with pytest.raises(
+                InvalidArgumentError,
+                match=r"records must be a non-empty Sequence of PublishRecord instances\.",
+            ):
+                await client.publish_batch(cast("Sequence[PublishRecord]", view))
+    finally:
+        view.release()
+
+    assert len(respx2_router.calls) == 0
 
 
 async def test_publish_batch_rejects_generator_without_consuming_it(
