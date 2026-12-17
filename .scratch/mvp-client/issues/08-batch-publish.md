@@ -71,9 +71,9 @@ Ruled changes that have not landed (`.scratch/mvp-client/README.md`, "Ruled, not
 
 ## Done
 
-- [x] `just check` passes *(last full run before the hand-back edits: `a2a339f`, 2,228 tests; see "Fail-then-pass evidence", item 6)*
+- [x] `just check` passes *(last full run before the hand-back edits: `b428b6a`, 2,576 tests; see "Fail-then-pass evidence", item 6)*
 - [x] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
-- [x] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Tickets 06 and 07 may land first. Re-run `just check`, then run the `handback` review, and fix or rebut each finding. *(`main` was merged at `9e80256` and `1166776` rather than rebased because a live remote builder rules out a force-push; every finding of `handback` rounds 1 to 3 has a disposition below.)*
+- [x] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Tickets 06 and 07 may land first. Re-run `just check`, then run the `handback` review, and fix or rebut each finding. *(`main` was merged at `9e80256`, `1166776` and `b428b6a` rather than rebased because a live remote builder rules out a force-push; every finding of `handback` rounds 1 to 3 has a disposition below.)*
 - [x] Fail-then-pass evidence in the hand-back: the mixed-batch Pact interaction failing when the client reorders or drops an outcome, then passing.
 - [x] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections.
 
@@ -124,32 +124,32 @@ Reviewed at `4fd1829` by Astra and Neon; all findings accepted and applied to `d
 - **Refusal message handling (Library checkbox 4):** Per decision 0018 Section 5, refusal `message` text is never parsed; both serde 0-based `records[n]` and route 1-based `row N` messages reach the caller verbatim on `RefusalError.message` (and CLI stderr JSON `"message"`).
 - **CLI format and exit codes (CLI checkboxes 1 and 2):** Per decision 0018 Section 9, `publish-batch` takes `--input PATH` (`str`, `metavar="PATH"`, default `"-"` for binary stdin), reads JSON Lines (NDJSON), decodes payloads via `pachinko_client.decode_payload`, buffers all rows in memory with no client-side row count cap, prints single-line UTF-8 JSON `{"outcomes": [...]}` on stdout, and exits `0` (`_DataOutcome.OK`) when no row is `equal_rank` or `6` (`_DataOutcome.BATCH_EQUAL_RANK`, added alongside existing `_DataOutcome.OK` `0`, `NOT_READY` `3`, `NO_POCKET` `4`, and `NO_LEASE` `5` in `ERROR_EXIT_CODES`, zero literal exit codes in branches) when at least one row is `BatchPublishOutcome.EQUAL_RANK`.
 - **Interface controls (CLI checkbox 3):** Per decision 0018 Section 7:
-  - `BatchPublishOutcome`, `BatchPublishResult`, and `PublishRecord` are added alphabetically to `pachinko_client.__all__` (37 names on `main` after ticket 06 merged at `1166776`, including `MarkResult` -> 40 names total) and its exact assertions in `tests/test_api.py` and `scripts/wheel_smoke.py`.
-  - Only `BatchPublishOutcome`, `PublishRecord`, and `decode_payload` are added alphabetically to `tach.toml` `[[interfaces]] expose`, `docs/boundaries.md`, and `EXPECTED_CLI_EXPORTS` in `tests/test_boundaries.py` (22 names on `main` -> 25 names total; ticket 06 left `expose` unchanged); `BatchPublishResult` stays out of `expose` because `cli.py` reads `.outcomes` inline without importing `BatchPublishResult`.
+  - `BatchPublishOutcome`, `BatchPublishResult`, and `PublishRecord` are added alphabetically to `pachinko_client.__all__` (40 names on `main` after tickets 06 and 07, merged at `1166776` and `b428b6a`, including `MarkResult`, `PocketFate`, `ReleaseResult` and `RenewResult` -> 43 names total) and its exact assertions in `tests/test_api.py` and `scripts/wheel_smoke.py`.
+  - Only `BatchPublishOutcome`, `PublishRecord`, and `decode_payload` are added alphabetically to `tach.toml` `[[interfaces]] expose`, `docs/boundaries.md`, and `EXPECTED_CLI_EXPORTS` in `tests/test_boundaries.py` (22 names on `main` -> 25 names total; tickets 06 and 07 left `expose` unchanged); `BatchPublishResult` stays out of `expose` because `cli.py` reads `.outcomes` inline without importing `BatchPublishResult`.
   - No new module is added under `src/pachinko_client/`, so `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES` in `scripts/wheel_smoke.py` stay unchanged.
 
 ### Shared files that change (and files left untouched)
 
-Ticket 05 (pull and lease) merged into this branch at `9e80256`, and ticket 06 (ack and nack) merged at `1166776`. Ticket 07 edits overlapping shared files in parallel; edits stay minimal and alphabetical.
+Ticket 05 (pull and lease) merged into this branch at `9e80256`, ticket 06 (ack and nack) at `1166776`, and ticket 07 (renew and release) at `b428b6a`. Edits to the shared files stay minimal and alphabetical.
 
 | File | Phase 2 change |
 | --- | --- |
 | `docs/specs/publish.allium` | Amended in Phase 1 (`db207b5`), design-review update (`d4f93bb`), and hand-back round 1 (`296e038` for HN1 `memoryview` and CR1 non-blocking opened paths in both `PublishCliCommand` and `PublishBatchCliCommand`). |
 | `src/pachinko_client/_types.py` | Add `BatchPublishOutcome(StrEnum)` (`CREATED`, `NEW_KEY`, `SUPERSEDED`, `STALE`, `EQUAL_RANK`), `PublishRecord` (`@dataclass(frozen=True, slots=True)` validating via `validate_identifier`, `validate_rank`, and strict `bytes` check in `__post_init__`), and `BatchPublishResult` (`@dataclass(frozen=True, slots=True)` with `outcomes: tuple[BatchPublishOutcome, ...]`). |
 | `src/pachinko_client/_client.py` | Add `PachinkoClient.publish_batch(records: Sequence[PublishRecord]) -> BatchPublishResult`, calling `_active_http_client()` before argument validation, rejecting non-`Sequence`/`str`/`bytes`/`bytearray`/`memoryview`/empty/non-`PublishRecord` inputs, snapshotting to a `tuple` before `_request("POST", "/records", json_body=...)`, decoding via `parse_json_object`, `JsonObjectReader.require_enum_list`, `JsonObjectReader.protocol_error` on count mismatch against the snapshot tuple, and `_decode_refusal`. |
-| `src/pachinko_client/__init__.py` | Import and export `"BatchPublishOutcome"`, `"BatchPublishResult"`, and `"PublishRecord"` alphabetically in `__all__` (37 -> 40 names after ticket 06's `MarkResult`). |
+| `src/pachinko_client/__init__.py` | Import and export `"BatchPublishOutcome"`, `"BatchPublishResult"`, and `"PublishRecord"` alphabetically in `__all__` (40 -> 43 names after tickets 06 and 07). |
 | `src/pachinko_client/cli.py` | Import `BatchPublishOutcome`, `PublishRecord`, and `decode_payload` alphabetically from `pachinko_client` (alongside existing `NoPocket` and `encode_payload`); add `_DataOutcome.BATCH_EQUAL_RANK = "batch_equal_rank"` and `_DataOutcome.BATCH_EQUAL_RANK: 6` in `ERROR_EXIT_CODES` (alongside existing `OK` `0`, `NOT_READY` `3`, `NO_POCKET` `4`, and `NO_LEASE` `5`); rename `_read_stdin_bytes` to `_read_binary_stream(stream, *, source, label="payload")` and route both stdin (`"-"`) and `Path(payload_file).open("rb")` through it (CR1, `2f219af`, keeping `publish`'s `"-"` messages byte for byte unchanged); add LF-split strict NDJSON parser helper (ordered line-by-line decode/parse, `parse_constant`, duplicate-key `object_pairs_hook`, JSON-whitespace blank lines, and stable client-authored detail text for every UTF-8 and JSON error) and `publish_batch_command` (`@app.command("publish-batch")`, `--input PATH` default `"-"`, write-timeout docstring and help). |
 | `tach.toml` | Add `"BatchPublishOutcome"`, `"PublishRecord"`, and `"decode_payload"` alphabetically to `[[interfaces]] expose` (22 -> 25 names, keeping existing `NoPocket` and `encode_payload`; `BatchPublishResult` stays out). |
 | `docs/boundaries.md` | Mirror the exact `tach.toml` `expose` additions in the stated-exactly configuration block (22 -> 25 names). |
 | `tests/test_boundaries.py` | Add `"BatchPublishOutcome"`, `"PublishRecord"`, and `"decode_payload"` alphabetically to `EXPECTED_CLI_EXPORTS` (22 -> 25 names). |
-| `tests/test_api.py` | Add `"BatchPublishOutcome"`, `"BatchPublishResult"`, and `"PublishRecord"` alphabetically to `EXPECTED_PUBLIC_ALL` (37 -> 40 names). |
-| `scripts/wheel_smoke.py` | Add `"BatchPublishOutcome"`, `"BatchPublishResult"`, and `"PublishRecord"` alphabetically to `EXPECTED_PUBLIC_ALL` (37 -> 40 names), and `"publish-batch"` to `required_help_tokens` (alongside `healthz`, `publish`, `readyz`, `pull`, `lease`, `ack`, and `nack`). |
+| `tests/test_api.py` | Add `"BatchPublishOutcome"`, `"BatchPublishResult"`, and `"PublishRecord"` alphabetically to `EXPECTED_PUBLIC_ALL` (40 -> 43 names). |
+| `scripts/wheel_smoke.py` | Add `"BatchPublishOutcome"`, `"BatchPublishResult"`, and `"PublishRecord"` alphabetically to `EXPECTED_PUBLIC_ALL` (40 -> 43 names), and `"publish-batch"` to `required_help_tokens` (alongside `healthz`, `publish`, `readyz`, `pull`, `lease`, `ack`, `nack`, `renew`, and `release`). |
 | `tests/test_wheel_smoke.py` | Add `publish-batch` to all three `help_line` fakes (`test_smoke_strips_hostile_proxy_env_vars_for_probe`, `test_smoke_fails_when_probe_exits_zero_or_writes_stdout`, and ticket 06's `test_smoke_fails_when_help_lists_nack_without_ack`, M3 in `1166776`). |
-| `tests/test_cli.py` | Add `"publish-batch"` to command-row checks (`_has_command_row`) alongside `healthz`, `publish`, `readyz`, `pull`, `lease`, `ack`, and `nack`, plus the dropped-command control test (`1166776`); root help snapshots refreshed by the manager via `just snapshots`. |
+| `tests/test_cli.py` | Add `"publish-batch"` to command-row checks (`_has_command_row`) alongside `healthz`, `publish`, `readyz`, `pull`, `lease`, `ack`, `nack`, `renew`, and `release`, plus the dropped-command control test (`1166776`, `b428b6a`); root help snapshots refreshed by the manager via `just snapshots`. |
 | `tests/test_cli_probes.py` | Add the `_DataOutcome.BATCH_EQUAL_RANK` (exit `6`) row and its trigger helper to `UNIFIED_EXIT_CODE_CASES` alongside existing `NO_POCKET` (`4`) and `NO_LEASE` (`5`) rows (add row only). |
 | `tests/test_cli_publish.py` | Add CR1 tests (`f1e6bab`, refined in `1a8d52a` for H2N1/H2N2): `_read_binary_stream` non-blocking path unit test, macOS-only `/dev/stdin` console-script tests, and POSIX named-pipe test across a writer pause. |
-| `README.md` | Update the Status paragraph to name `healthz`, `readyz`, `publish`, `publish-batch`, `pull`, `lease`, `ack`, and `nack`, leaving `renew`, `release`, and `hold_lease` as remaining queue routes. |
-| `AGENTS.md` | Update line 3 to name `healthz`, `readyz`, `publish`, `publish-batch`, `pull`, `lease`, `ack`, and `nack` routes. |
+| `README.md` | Update the Status paragraph to name `healthz`, `readyz`, `publish`, `publish-batch`, `pull`, `lease`, `ack`, `nack`, `renew`, and `release`, leaving only the `hold_lease` library helper to follow. |
+| `AGENTS.md` | Update line 3 to name the `healthz`, `readyz`, `publish`, `publish-batch`, `pull`, `lease`, `ack`, `nack`, `renew`, and `release` routes, and to say that only the `hold_lease` library helper is still to come. |
 
 Shared files explicitly left untouched: `scripts/check_boundaries.py`, `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES` in `scripts/wheel_smoke.py`, `tests/conftest.py` (both-backends audit untouched; no empty-argname parametrization), `docs/decisions/0018-mvp-client-scope.md`, `docs/decisions/0019-client-spec-layout-and-wire-imports.md`, `docs/decisions/0020-inline-snapshots.md`, `tests/test_pact.py`, `tests/test_respx2.py`, `tests/test_publish.py`, `tests/test_publish_pact.py`, `tests/test_pull.py`, `tests/test_lease.py`, `tests/test_pact_lease.py`, `tests/test_cli_pull.py`, `tests/test_ack_nack.py`, `tests/test_pact_ack_nack.py`, `tests/test_cli_ack_nack.py`, `pyproject.toml`, and `uv.lock`.
 
@@ -300,7 +300,8 @@ All probes below were run by the manager in a scratch clone on whole test files 
 6. **Full gate (`just check`) and Python versions:**
    - `just check` exited `0` at `9e80256`, `9aff4b3` (1,666 tests), `f64b68c` (1,783 tests), `2f219af` (1,797 tests), and `1166776` (2,228 tests).
    - The new test files also pass on Python 3.11 and 3.14 at `9aff4b3`, `f64b68c`, and `2f219af`.
-   - At `a2a339f`, which holds the last test changes, `just check` exited `0` (2,228 tests). Only this ticket changed after that. The manager runs the gate again on the last commit before opening the pull request.
+   - At `a2a339f`, which holds the last test changes, `just check` exited `0` (2,228 tests). Only this ticket changed between that and the pull request, which opened at `ed7307c`.
+   - At `b428b6a`, after ticket 07 was merged in, `just check` exited `0` (2,576 tests). Only this ticket changed after that.
 
 ### Wire facts relied on
 
@@ -336,8 +337,8 @@ Only `http-api.md` owns the wire, so these facts are listed as risks, with their
 - **Library checkboxes 2 and 3:** Empty `records`, non-`Sequence` / `str`/`bytes`/`bytearray`/`memoryview` `records`, non-`PublishRecord` elements, empty or non-strict-UTF-8 keys, out-of-range or `bool`/non-`int` ranks, and non-`bytes` payloads are refused on the client (`InvalidArgumentError`) before sending. Keys that only unlanded T60 forbids are sent unencoded at pin `2df967e4149c31a71b515d55093835d84905494e`.
 - **Library checkbox 4:** Refusal `message` text is never parsed; both 0-based `records[n]` and 1-based `row N` messages pass through verbatim on `RefusalError.message` and CLI stderr JSON `"message"`.
 - **CLI checkboxes 1 and 2:** `publish-batch` takes `--input PATH` (default `"-"` for binary stdin), reads LF-split JSON Lines with `decode_payload`, buffers all rows in memory with no client row cap, prints `{"outcomes": [...]}` on stdout, and exits `0` (`_DataOutcome.OK`) or `6` (`_DataOutcome.BATCH_EQUAL_RANK`) when any row is `equal_rank`.
-- **CLI checkbox 3:** `BatchPublishOutcome`, `BatchPublishResult`, and `PublishRecord` are added to `pachinko_client.__all__`, `tests/test_api.py`, and `scripts/wheel_smoke.py` (37 -> 40 names after ticket 06's `MarkResult`). Only `BatchPublishOutcome`, `PublishRecord`, and `decode_payload` are added to `tach.toml` `expose`, `docs/boundaries.md`, and `tests/test_boundaries.py` (22 -> 25 names; `BatchPublishResult` stays out). No new module is added, so `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES` stay unchanged.
-- **Done checkbox 3:** `main` was merged (`9e80256`, `1166776`), not rebased; see Process notes.
+- **CLI checkbox 3:** `BatchPublishOutcome`, `BatchPublishResult`, and `PublishRecord` are added to `pachinko_client.__all__`, `tests/test_api.py`, and `scripts/wheel_smoke.py` (40 -> 43 names after tickets 06 and 07). Only `BatchPublishOutcome`, `PublishRecord`, and `decode_payload` are added to `tach.toml` `expose`, `docs/boundaries.md`, and `tests/test_boundaries.py` (22 -> 25 names; `BatchPublishResult` stays out). No new module is added, so `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES` stay unchanged.
+- **Done checkbox 3:** `main` was merged (`9e80256`, `1166776`, `b428b6a`), not rebased; see Process notes.
 
 ### Spec divergence
 
@@ -362,9 +363,9 @@ All amendments below were committed in [`docs/specs/publish.allium`](../../../do
 
 ### Process notes
 
-- **Merges from `main`:** `main` was merged, not rebased, at `9e80256` (ticket 05, pull and lease) and `1166776` (ticket 06, ack and nack), because a live remote builder rules out a force-push.
+- **Merges from `main`:** `main` was merged, not rebased, at `9e80256` (ticket 05, pull and lease), `1166776` (ticket 06, ack and nack) and `b428b6a` (ticket 07, renew and release), because a live remote builder rules out a force-push.
 - **Authorization:** The maintainer authorized pushing this branch and opening its pull request on 2026-12-11.
 - **Reviews:** `design` at `4fd1829` (Astra and Neon); `handback` at `f64b68c` (Astra, Neon, and `code-review` skill); `handback round 2` at `2f219af`, scoped to `f64b68c..2f219af` (Astra and Neon); `handback round 3` at `a2a339f`, scoped to the conflict resolution in `1166776`, the fixes in `1a8d52a` and the hand-back text (Astra and Neon). Round 3 changed only this ticket, so no round 4 followed. Neon ran in the no-shell form from the start and delivered every time.
 - **Builder:** Remote Antigravity agent, model `gemini-4-neon-high`, in one session with no relaunch.
-- **Commits by the manager:** The manager made `9aff4b3`, `f64b68c`, and both merge commits (`9e80256`, `1166776`) while the builder was idle.
+- **Commits by the manager:** The manager made `9aff4b3`, `f64b68c`, and the three merge commits (`9e80256`, `1166776`, `b428b6a`) while the builder was idle.
 - **For ticket 04:** CR1 (`296e038`, `f1e6bab`, `2f219af`, `1a8d52a`) also changes `publish` (`src/pachinko_client/cli.py`, `docs/specs/publish.allium`, and `tests/test_cli_publish.py`).
