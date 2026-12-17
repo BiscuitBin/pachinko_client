@@ -42,6 +42,7 @@ EXPECTED_PUBLIC_ALL: list[str] = [
     "LeaseNotYoursError",
     "Mark",
     "MarkConflictError",
+    "MarkResult",
     "NoPocket",
     "NotReadyError",
     "PachinkoClient",
@@ -594,10 +595,16 @@ def _run_cli_checks(venv_dir: Path, repo_root: Path) -> str:
         "readyz",
         "pull",
         "lease",
+        "ack",
+        "nack",
         "renew",
         "release",
     )
-    missing_tokens = [tok for tok in required_help_tokens if tok not in help_proc.stdout]
+    missing_tokens = [
+        tok
+        for tok in required_help_tokens
+        if re.search(rf"(?<![\w-]){re.escape(tok)}(?![\w-])", help_proc.stdout) is None
+    ]
     if missing_tokens or help_proc.stderr != "":
         msg = (
             f"pachinko-client --help output missing {missing_tokens!r} "

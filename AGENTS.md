@@ -1,6 +1,6 @@
 # Agent instructions
 
-`pachinko-client` is an MVP pure-Python `anyio` client (`pachinko_client`) and Typer CLI (`pachinko-client`) for the `pachinko` work queue (`BiscuitBin/pachinko`). The shared client core (`PachinkoClient`, codecs, refusal decoder, error taxonomy) and the `healthz`, `readyz`, `publish`, `pull`, `lease`, `renew`, and `release` routes (library and CLI) are implemented alongside `--help`, `--version`, `version`, and developer tooling; the remaining wire routes follow in `.scratch/mvp-client/` — do not add them unless a ticket asks for them.
+`pachinko-client` is an MVP pure-Python `anyio` client (`pachinko_client`) and Typer CLI (`pachinko-client`) for the `pachinko` work queue (`BiscuitBin/pachinko`). The shared client core (`PachinkoClient`, codecs, refusal decoder, error taxonomy) and the `healthz`, `readyz`, `publish`, `pull`, `lease`, `ack`, `nack`, `renew`, and `release` routes (library and CLI) are implemented alongside `--help`, `--version`, `version`, and developer tooling; the remaining wire routes follow in `.scratch/mvp-client/` — do not add them unless a ticket asks for them.
 
 ## Setup and definition of done
 

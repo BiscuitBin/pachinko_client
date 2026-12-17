@@ -78,6 +78,7 @@ EXPECTED_PUBLIC_ALL: list[str] = [
     "LeaseNotYoursError",
     "Mark",
     "MarkConflictError",
+    "MarkResult",
     "NoPocket",
     "NotReadyError",
     "PachinkoClient",

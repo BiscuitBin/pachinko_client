@@ -435,6 +435,66 @@ def lease_command(
     _run_client_command(ctx, _op)
 
 
+@app.command("ack")
+def ack_command(
+    ctx: typer.Context,
+    lease_id: Annotated[
+        str,
+        typer.Argument(metavar="LEASE_ID", help="Active lease identifier."),
+    ],
+    consumer_id: Annotated[
+        str,
+        typer.Argument(metavar="CONSUMER_ID", help="Consumer identifier."),
+    ],
+    record_key: Annotated[
+        str,
+        typer.Argument(metavar="RECORD_KEY", help="Held record key (may be empty)."),
+    ],
+) -> None:
+    """Ack a held record.
+
+    If a value starts with `-`, put `--` first: `ack -- LEASE_ID CONSUMER_ID RECORD_KEY`.
+
+    Without `--`, it can be read as an option, and then nothing is sent.
+    """
+
+    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
+        result = await client.ack(lease_id, consumer_id, record_key)
+        return {"expires_at": result.expires_at}, _DataOutcome.OK
+
+    _run_client_command(ctx, _op)
+
+
+@app.command("nack")
+def nack_command(
+    ctx: typer.Context,
+    lease_id: Annotated[
+        str,
+        typer.Argument(metavar="LEASE_ID", help="Active lease identifier."),
+    ],
+    consumer_id: Annotated[
+        str,
+        typer.Argument(metavar="CONSUMER_ID", help="Consumer identifier."),
+    ],
+    record_key: Annotated[
+        str,
+        typer.Argument(metavar="RECORD_KEY", help="Held record key (may be empty)."),
+    ],
+) -> None:
+    """Nack a held record.
+
+    If a value starts with `-`, put `--` first: `nack -- LEASE_ID CONSUMER_ID RECORD_KEY`.
+
+    Without `--`, it can be read as an option, and then nothing is sent.
+    """
+
+    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
+        result = await client.nack(lease_id, consumer_id, record_key)
+        return {"expires_at": result.expires_at}, _DataOutcome.OK
+
+    _run_client_command(ctx, _op)
+
+
 @app.command("renew")
 def renew_command(
     ctx: typer.Context,
