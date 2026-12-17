@@ -27,6 +27,13 @@ from pachinko_client._errors import (
     TransportError,
     TransportTimeoutError,
 )
+from pachinko_client._hold_lease import (
+    DEFAULT_LEASE_HOLD_POLICY,
+    HeldLease,
+    LeaseHoldPolicy,
+    LeaseLostError,
+    LeaseReleaseError,
+)
 from pachinko_client._types import (
     DEFAULT_TIMEOUT,
     Batch,
@@ -52,6 +59,7 @@ from pachinko_client._types import (
 __version__: str = _version("pachinko-client")
 
 __all__ = [
+    "DEFAULT_LEASE_HOLD_POLICY",
     "DEFAULT_TIMEOUT",
     "BadRequestError",
     "Batch",
@@ -62,12 +70,16 @@ __all__ = [
     "ClientTimeout",
     "EqualRankError",
     "HealthStatus",
+    "HeldLease",
     "HeldRecord",
     "InvalidArgumentError",
     "Lease",
+    "LeaseHoldPolicy",
     "LeaseId",
+    "LeaseLostError",
     "LeaseNotActiveError",
     "LeaseNotYoursError",
+    "LeaseReleaseError",
     "Mark",
     "MarkConflictError",
     "MarkResult",

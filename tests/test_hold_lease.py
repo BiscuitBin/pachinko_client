@@ -149,17 +149,17 @@ class _WatchdogState:
 @asynccontextmanager
 async def _watchdog(
     *,
-    timeout: float = WATCHDOG_SECONDS,
+    limit_seconds: float = WATCHDOG_SECONDS,
     fake_sleep: _FakeSleep | None = None,
     events: Sequence[anyio.Event] = (),
     scopes: Sequence[anyio.CancelScope] = (),
 ) -> AsyncIterator[_WatchdogState]:
-    """Run an in-test sibling watchdog that unblocks every gate after `timeout` seconds."""
+    """Run an in-test sibling watchdog that unblocks every gate after `limit_seconds`."""
     state = _WatchdogState(fake_sleep=fake_sleep, events=events, scopes=scopes)
     async with anyio.create_task_group() as watchdog_tg:
 
         async def _timer() -> None:
-            await anyio.sleep(timeout)
+            await anyio.sleep(limit_seconds)
             state.trip()
 
         watchdog_tg.start_soon(_timer)
@@ -187,7 +187,7 @@ def _renew_response(expires_at: int = EXPIRES_AT) -> httpx2.Response:
 
 def test_lease_hold_policy_defaults_immutability_and_validation() -> None:
     """`LeaseHoldPolicy` validates all five fields on construction and is frozen and slotted."""
-    assert DEFAULT_LEASE_HOLD_POLICY == LeaseHoldPolicy()
+    assert LeaseHoldPolicy() == DEFAULT_LEASE_HOLD_POLICY
     assert DEFAULT_LEASE_HOLD_POLICY.renew_interval == DEFAULT_RENEW_INTERVAL
     assert DEFAULT_LEASE_HOLD_POLICY.renew_attempt_timeout == DEFAULT_RENEW_ATTEMPT_TIMEOUT
     assert DEFAULT_LEASE_HOLD_POLICY.renew_retry_delays == DEFAULT_RENEW_RETRY_DELAYS
@@ -201,7 +201,7 @@ def test_lease_hold_policy_defaults_immutability_and_validation() -> None:
         release_timeout=3,
         sleep=_FakeSleep(),
     )
-    assert custom.renew_retry_delays == (0, 0.5, 2)
+    assert custom.renew_retry_delays == (0.0, 0.5, 2.0)
     empty_retries = LeaseHoldPolicy(renew_retry_delays=())
     assert empty_retries.renew_retry_delays == ()
 
@@ -303,11 +303,133 @@ def test_lease_hold_policy_rejects_invalid_values(
     kwargs: dict[str, object],
     expected_field: str,
 ) -> None:
-    """Invalid `LeaseHoldPolicy` arguments fail fast on construction with `InvalidArgumentError`."""
+    """Invalid `LeaseHoldPolicy` arguments fail fast with `InvalidArgumentError`."""
     with pytest.raises(InvalidArgumentError) as exc_info:
         LeaseHoldPolicy(**kwargs)  # type: ignore[arg-type]
     assert expected_field in str(exc_info.value)
-    assert error_view(exc_info.value) == snapshot()[case_name(request)]
+    assert (
+        error_view(exc_info.value)
+        == snapshot(
+            {
+                "renew-interval-zero": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_interval must be a positive finite number.
+cause| None
+""",
+                "renew-interval-negative": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_interval must be a positive finite number.
+cause| None
+""",
+                "renew-interval-bool": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_interval must be a positive finite number.
+cause| None
+""",
+                "renew-interval-nan": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_interval must be a positive finite number.
+cause| None
+""",
+                "renew-interval-inf": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_interval must be a positive finite number.
+cause| None
+""",
+                "renew-interval-overflow": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_interval must be a positive finite number.
+cause| OverflowError
+""",
+                "renew-interval-str": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_interval must be a positive finite number.
+cause| None
+""",
+                "attempt-timeout-zero": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_attempt_timeout must be a positive finite
+...|  number.
+cause| None
+""",
+                "attempt-timeout-bool": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_attempt_timeout must be a positive finite
+...|  number.
+cause| None
+""",
+                "attempt-timeout-neg-inf": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_attempt_timeout must be a positive finite
+...|  number.
+cause| None
+""",
+                "attempt-timeout-overflow": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_attempt_timeout must be a positive finite
+...|  number.
+cause| OverflowError
+""",
+                "release-timeout-zero": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.release_timeout must be a positive finite number.
+cause| None
+""",
+                "release-timeout-negative": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.release_timeout must be a positive finite number.
+cause| None
+""",
+                "release-timeout-bool": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.release_timeout must be a positive finite number.
+cause| None
+""",
+                "release-timeout-nan": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.release_timeout must be a positive finite number.
+cause| None
+""",
+                "release-timeout-overflow": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.release_timeout must be a positive finite number.
+cause| OverflowError
+""",
+                "retry-delays-list": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_retry_delays must be a tuple of
+...|  non-negative finite numbers.
+cause| None
+""",
+                "retry-delays-str": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_retry_delays must be a tuple of
+...|  non-negative finite numbers.
+cause| None
+""",
+                "retry-delays-none": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_retry_delays must be a tuple of
+...|  non-negative finite numbers.
+cause| None
+""",
+                "retry-delays-negative": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_retry_delays[1] must be a non-negative
+...|  finite number.
+cause| None
+""",
+                "retry-delays-bool": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_retry_delays[0] must be a non-negative
+...|  finite number.
+cause| None
+""",
+                "retry-delays-inf": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_retry_delays[0] must be a non-negative
+...|  finite number.
+cause| None
+""",
+                "retry-delays-overflow": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_retry_delays[0] must be a non-negative
+...|  finite number.
+cause| OverflowError
+""",
+                "retry-delays-str-elem": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.renew_retry_delays[0] must be a non-negative
+...|  finite number.
+cause| None
+""",
+                "sleep-none": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.sleep must be callable.
+cause| None
+""",
+                "sleep-int": """\
+raised| InvalidArgumentError: LeaseHoldPolicy.sleep must be callable.
+cause| None
+""",
+            }
+        )[case_name(request)]
+    )
 
 
 async def test_held_lease_has_strictly_four_readonly_properties_and_no_methods(
@@ -321,38 +443,41 @@ async def test_held_lease_has_strictly_four_readonly_properties_and_no_methods(
     fake_sleep = _FakeSleep()
     policy = LeaseHoldPolicy(sleep=fake_sleep)
 
-    async with PachinkoClient(BASE_URL) as client, anyio.create_task_group() as tg:
-        async with client.hold_lease(
+    async with (
+        PachinkoClient(BASE_URL) as client,
+        anyio.create_task_group() as tg,
+        client.hold_lease(
             VALID_UUIDV7,
             "consumer-1",
             task_group=tg,
             initial_expires_at=EXPIRES_AT,
             policy=policy,
-        ) as held:
-            assert isinstance(held, HeldLease)
-            public_names = sorted(name for name in dir(held) if not name.startswith("_"))
-            assert public_names == ["consumer_id", "expires_at", "lease_id", "release_result"]
-            for name in public_names:
-                assert not callable(getattr(held, name))
-            assert not hasattr(held, "ack")
-            assert not hasattr(held, "nack")
-            assert not hasattr(held, "release")
-            assert held.lease_id == LeaseId(VALID_UUIDV7)
-            assert held.consumer_id == "consumer-1"
-            assert held.expires_at == EXPIRES_AT
-            assert held.release_result is None
-            with pytest.raises(AttributeError):
-                held.lease_id = LeaseId(OTHER_UUIDV7)  # type: ignore[misc]
-            with pytest.raises(AttributeError):
-                held.consumer_id = "other"  # type: ignore[misc]
-            with pytest.raises(AttributeError):
-                held.expires_at = 0  # type: ignore[misc]
-            with pytest.raises(AttributeError):
-                held.release_result = None  # type: ignore[misc]
-            with pytest.raises(AttributeError):
-                del held.expires_at  # type: ignore[misc]
-            with pytest.raises(AttributeError):
-                held.extra = 1  # type: ignore[attr-defined]
+        ) as held,
+    ):
+        assert isinstance(held, HeldLease)
+        public_names = sorted(name for name in dir(held) if not name.startswith("_"))
+        assert public_names == ["consumer_id", "expires_at", "lease_id", "release_result"]
+        for name in public_names:
+            assert not callable(getattr(held, name))
+        assert not hasattr(held, "ack")
+        assert not hasattr(held, "nack")
+        assert not hasattr(held, "release")
+        assert held.lease_id == LeaseId(VALID_UUIDV7)
+        assert held.consumer_id == "consumer-1"
+        assert held.expires_at == EXPIRES_AT
+        assert held.release_result is None
+        with pytest.raises(AttributeError):
+            held.lease_id = LeaseId(OTHER_UUIDV7)  # type: ignore[misc]
+        with pytest.raises(AttributeError):
+            held.consumer_id = "other"  # type: ignore[misc]
+        with pytest.raises(AttributeError):
+            held.expires_at = 0  # type: ignore[misc]
+        with pytest.raises(AttributeError):
+            held.release_result = None  # type: ignore[misc]
+        with pytest.raises(AttributeError):
+            del held.expires_at
+        with pytest.raises(AttributeError):
+            held.extra = 1  # type: ignore[attr-defined]
 
     assert held.release_result == ReleaseResult(
         pocket=PocketFate.IDLE,
@@ -409,38 +534,69 @@ def test_lease_lost_and_release_error_hierarchy_invariants_and_pickle() -> None:
             assert getattr(round_tripped, "__notes__", []) == getattr(original, "__notes__", [])
 
     # Constructor invariant checks (N7).
-    for bad_lost_args in (
+    bad_lost_cases: tuple[tuple[object, object, object], ...] = (
         (VALID_UUIDV7, "consumer-1", cause),
         (lease_id, "", cause),
         (lease_id, "bad\ud800", cause),
         (lease_id, "consumer-1", None),
         (lease_id, "consumer-1", "not an exception"),
         (lease_id, "consumer-1", KeyboardInterrupt("base")),
-    ):
+    )
+    for bad_lid, bad_cid, bad_cause in bad_lost_cases:
         with pytest.raises(InvalidArgumentError):
-            LeaseLostError(*bad_lost_args)  # type: ignore[arg-type]
+            LeaseLostError(
+                cast("LeaseId", bad_lid),
+                cast("str", bad_cid),
+                cast("Exception", bad_cause),
+            )
 
-    for bad_release_args, bad_timed_out in (
-        ((VALID_UUIDV7, "consumer-1", None), True),
-        ((lease_id, "", None), True),
-        ((lease_id, "bad\ud800", None), True),
-        ((lease_id, "consumer-1", None), 1),
-        ((lease_id, "consumer-1", cause), 0),
-        ((lease_id, "consumer-1", None), None),
-        ((lease_id, "consumer-1", cause), True),
-        ((lease_id, "consumer-1", None), False),
-        ((lease_id, "consumer-1", "not an exception"), False),
-        ((lease_id, "consumer-1", KeyboardInterrupt("base")), False),
-    ):
+    bad_release_cases: tuple[tuple[object, object, object, object], ...] = (
+        (VALID_UUIDV7, "consumer-1", None, True),
+        (lease_id, "", None, True),
+        (lease_id, "bad\ud800", None, True),
+        (lease_id, "consumer-1", None, 1),
+        (lease_id, "consumer-1", cause, 0),
+        (lease_id, "consumer-1", None, None),
+        (lease_id, "consumer-1", cause, True),
+        (lease_id, "consumer-1", None, False),
+        (lease_id, "consumer-1", "not an exception", False),
+        (lease_id, "consumer-1", KeyboardInterrupt("base"), False),
+    )
+    for bad_lid, bad_cid, bad_cause, bad_timed_out in bad_release_cases:
         with pytest.raises(InvalidArgumentError):
             LeaseReleaseError(
-                *bad_release_args,  # type: ignore[arg-type]
+                cast("LeaseId", bad_lid),
+                cast("str", bad_cid),
+                cast("Exception | None", bad_cause),
                 timed_out=cast("bool", bad_timed_out),
             )
 
-    assert error_view(lost) == snapshot()
-    assert error_view(rel_failed) == snapshot()
-    assert error_view(rel_timeout) == snapshot()
+    assert error_view(lost) == snapshot("""\
+raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
+...|  was lost: LeaseNotActiveError: 409 lease_not_active: lease expired
+lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
+consumer_id| 'consumer-1'
+cause| LeaseNotActiveError('409 lease_not_active: lease expired')
+cause| None
+""")
+    assert error_view(rel_failed) == snapshot("""\
+raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  (consumer 'consumer-1') failed: LeaseNotActiveError: 409 lease_not_active: lease expired
+lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
+consumer_id| 'consumer-1'
+cause| LeaseNotActiveError('409 lease_not_active: lease expired')
+timed_out| False
+cause| None
+""")
+    assert error_view(rel_timeout) == snapshot("""\
+raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
+...|  (consumer 'consumer-1') timed out.
+lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
+consumer_id| 'consumer-1'
+cause| None
+timed_out| True
+cause| None
+""")
 
 
 async def test_hold_lease_call_is_plain_def_and_raises_nothing_until_aenter() -> None:
@@ -499,7 +655,11 @@ async def test_aenter_validation_order_and_invalid_arguments(
         with pytest.raises(ClientClosedError) as closed_new:
             async with new_client.hold_lease("bad", "", task_group=tg):
                 pytest.fail("body must not run")
-        assert error_view(closed_new.value) == snapshot()
+        assert error_view(closed_new.value) == snapshot("""\
+raised| ClientClosedError: PachinkoClient must be entered as an async context manager and not
+...|  closed.
+cause| None
+""")
 
         # CLOSED owned client -> ClientClosedError even with bad args.
         exited_client = PachinkoClient(BASE_URL)
@@ -610,21 +770,24 @@ async def test_outer_cancellation_runs_shielded_release_and_propagates(
     policy = LeaseHoldPolicy(sleep=fake_sleep)
     held_ref: HeldLease | None = None
 
-    async with _watchdog(fake_sleep=fake_sleep) as wd:
-        async with PachinkoClient(BASE_URL) as client, anyio.create_task_group() as tg:
-            with anyio.CancelScope() as outer:
-                wd.watch_scope(outer)
-                async with client.hold_lease(
-                    VALID_UUIDV7,
-                    "consumer-1",
-                    task_group=tg,
-                    policy=policy,
-                ) as held:
-                    held_ref = held
-                    await fake_sleep.wait_started(0)
-                    outer.cancel()
-                    await anyio.lowlevel.checkpoint()
-                    pytest.fail("outer cancellation must cancel the body")
+    async with (
+        _watchdog(fake_sleep=fake_sleep) as wd,
+        PachinkoClient(BASE_URL) as client,
+        anyio.create_task_group() as tg,
+    ):
+        with anyio.CancelScope() as outer:
+            wd.watch_scope(outer)
+            async with client.hold_lease(
+                VALID_UUIDV7,
+                "consumer-1",
+                task_group=tg,
+                policy=policy,
+            ) as held:
+                held_ref = held
+                await fake_sleep.wait_started(0)
+                outer.cancel()
+                await anyio.lowlevel.checkpoint()
+                pytest.fail("outer cancellation must cancel the body")
 
     assert not wd.fired
     assert outer.cancelled_caught is True
@@ -647,38 +810,42 @@ async def test_renew_lease_not_active_cancels_body_skips_release_and_raises_leas
         HTTPStatus.CONFLICT,
         json={"error": "lease_not_active", "message": "lease expired"},
     )
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.OK,
-        json={"pocket": "queued", "lease_id": VALID_UUIDV7},
-    )
     fake_sleep = _FakeSleep()
     policy = LeaseHoldPolicy(sleep=fake_sleep)
     body_gate = anyio.Event()
     body_cancelled = False
     held_ref: HeldLease | None = None
 
-    async with _watchdog(fake_sleep=fake_sleep, events=[body_gate]) as wd:
-        async with PachinkoClient(BASE_URL) as client, anyio.create_task_group() as tg:
-            with pytest.raises(LeaseLostError) as exc_info:
-                async with client.hold_lease(
-                    VALID_UUIDV7,
-                    "consumer-1",
-                    task_group=tg,
-                    policy=policy,
-                ) as held:
-                    held_ref = held
-                    await fake_sleep.wait_started(0)
-                    fake_sleep.release(0)
-                    try:
-                        await body_gate.wait()
-                    except anyio.get_cancelled_exc_class():
-                        body_cancelled = True
-                        raise
+    async with (
+        _watchdog(fake_sleep=fake_sleep, events=[body_gate]) as wd,
+        PachinkoClient(BASE_URL) as client,
+        anyio.create_task_group() as tg,
+    ):
+
+        async def _run() -> None:
+            nonlocal body_cancelled, held_ref
+            async with client.hold_lease(
+                VALID_UUIDV7,
+                "consumer-1",
+                task_group=tg,
+                policy=policy,
+            ) as held:
+                held_ref = held
+                await fake_sleep.wait_started(0)
+                fake_sleep.release(0)
+                try:
+                    await body_gate.wait()
+                except anyio.get_cancelled_exc_class():
+                    body_cancelled = True
+                    raise
+
+        with pytest.raises(LeaseLostError) as exc_info:
+            await _run()
 
     assert not wd.fired
     assert body_cancelled is True
     assert renew_route.call_count == 1
-    assert release_route.call_count == 0
+    assert respx2_router.calls.call_count == 1
     assert fake_sleep.delays == [DEFAULT_RENEW_INTERVAL]
     assert fake_sleep.active == 0
     assert held_ref is not None
@@ -688,4 +855,11 @@ async def test_renew_lease_not_active_cancels_body_skips_release_and_raises_leas
     assert err.consumer_id == "consumer-1"
     assert isinstance(err.cause, LeaseNotActiveError)
     assert err.__cause__ is err.cause
-    assert error_view(err) == snapshot()
+    assert error_view(err) == snapshot("""\
+raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
+...|  was lost: LeaseNotActiveError: 409 lease_not_active: lease expired
+lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
+consumer_id| 'consumer-1'
+cause| LeaseNotActiveError('409 lease_not_active: lease expired')
+cause| LeaseNotActiveError
+""")

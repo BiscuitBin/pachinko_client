@@ -5,6 +5,7 @@
 import json
 import socket
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from enum import Enum, StrEnum
 from http import HTTPStatus
 from types import TracebackType
@@ -13,6 +14,7 @@ from typing import Literal, Protocol, Self
 import anyio
 import anyio.lowlevel
 import httpx2
+from anyio.abc import TaskGroup
 
 from pachinko_client._codecs import (
     JsonObjectReader,
@@ -33,6 +35,14 @@ from pachinko_client._errors import (
     TransportError,
     TransportTimeoutError,
     truncate_body_excerpt,
+)
+from pachinko_client._hold_lease import (
+    DEFAULT_LEASE_HOLD_POLICY,
+    HeldLease,
+    HoldLeaseBindings,
+    HoldLeaseRequest,
+    LeaseHoldPolicy,
+    create_hold_lease_context,
 )
 from pachinko_client._refusals import decode_refusal
 from pachinko_client._types import (
@@ -615,13 +625,39 @@ class PachinkoClient:
         while `pull` is in flight) may each hide an already-granted lease and held records
         that will not be handed out again under that lease.
 
-        Call `get_lease(consumer_id)` with a working client before pulling again. `get_lease`
-        returns `lease_id` and the held records but does not extend the lease, so renew or
-        settle the lease before it lapses. Calling `pull` with `limit=0` is the secondary
-        recovery path: under an active lease it extends the lease and returns `lease_id` with
-        no held records, but before upstream T46 lands it claims a queued pocket if no lease
-        is held (once T46 lands, `limit < 1` with no lease will answer `nothing_claimed`
-        without claiming a pocket).
+        Call `get_lease(consumer_id)` with a working client before pulling again. Because
+        `get_lease` returns `lease_id` and the held records without extending the lease, and
+        `hold_lease` waits `policy.renew_interval` before its first renewal, call
+        `renew(lease.lease_id, consumer_id)` before entering `hold_lease`::
+
+            async with anyio.create_task_group() as tg:
+                lease = await client.get_lease(consumer_id)
+                if lease is not None:
+                    try:
+                        renewed = await client.renew(lease.lease_id, consumer_id)
+                        async with client.hold_lease(
+                            lease.lease_id,
+                            consumer_id,
+                            task_group=tg,
+                            initial_expires_at=renewed.expires_at,
+                        ) as held:
+                            ...
+                    except LeaseNotActiveError:
+                        # Lease lapsed between get_lease and renew; nothing left to hold.
+                        ...
+                    except LeaseLostError:
+                        # Background renewal failed; held records must not be assumed settled.
+                        ...
+                    except LeaseReleaseError:
+                        # Exit release failed or timed out; lease will lapse on the service.
+                        ...
+                    else:
+                        fate = held.release_result
+
+        Calling `pull` with `limit=0` is the secondary recovery path: under an active lease it
+        extends the lease and returns `lease_id` with no held records, but before upstream T46
+        lands it claims a queued pocket if no lease is held (once T46 lands, `limit < 1` with
+        no lease will answer `nothing_claimed` without claiming a pocket).
 
         Two callers sending the same `consumer_id` share one lease. `Batch.expires_at` is
         milliseconds since the Unix epoch on the service's anchored monotonic clock and is
@@ -816,6 +852,78 @@ class PachinkoClient:
         if response.status_code == HTTPStatus.OK:
             return _decode_release_response(response, expected_lease_id=validated_lease_id)
         raise self._decode_refusal(response)
+
+    def _ensure_open(self) -> None:
+        """Verify the client and any supplied `httpx2.AsyncClient` are open."""
+        self._active_http_client()
+
+    def hold_lease(
+        self,
+        lease_id: LeaseId | str,
+        consumer_id: str,
+        *,
+        task_group: TaskGroup,
+        initial_expires_at: int | None = None,
+        policy: LeaseHoldPolicy = DEFAULT_LEASE_HOLD_POLICY,
+    ) -> AbstractAsyncContextManager[HeldLease]:
+        """Hold an existing lease with background renewal and shielded exit release.
+
+        Starts the background renewal task inside the caller's enclosing `task_group` on
+        `__aenter__`, sleeps `policy.renew_interval` before the first `renew` call, yields a
+        read-only `HeldLease`, and sends a shielded, bounded `release` on exit unless renewal
+        already proved the lease ended (`LeaseNotActiveError` or `LeaseNotYoursError`).
+
+        Call `client.ack(...)` and `client.nack(...)` directly inside the block; do not call
+        `client.release(...)` on the held lease inside the body. `HeldLease.expires_at` is
+        milliseconds since the Unix epoch on the service's anchored monotonic clock and is
+        not comparable with local wall time.
+
+        Lost-batch recovery is the caller's responsibility: `hold_lease` only holds an
+        existing lease and never calls `pull` or `get_lease`. After `PullTimeoutError`,
+        `TransportError`, `TransportTimeoutError`, `ProtocolError`, or in-flight
+        `ClientClosedError` on `pull`, call `get_lease(consumer_id)` (with a working client)
+        and then `renew(lease.lease_id, consumer_id)` before entering `hold_lease` (because
+        `get_lease` does not extend the lease and `hold_lease` waits `policy.renew_interval`
+        before its first renew)::
+
+            async with anyio.create_task_group() as tg:
+                lease = await client.get_lease(consumer_id)
+                if lease is not None:
+                    try:
+                        renewed = await client.renew(lease.lease_id, consumer_id)
+                        async with client.hold_lease(
+                            lease.lease_id,
+                            consumer_id,
+                            task_group=tg,
+                            initial_expires_at=renewed.expires_at,
+                        ) as held:
+                            ...
+                    except LeaseNotActiveError:
+                        # Lease lapsed between get_lease and renew; nothing left to hold.
+                        ...
+                    except LeaseLostError:
+                        # Background renewal failed; held records must not be assumed settled.
+                        ...
+                    except LeaseReleaseError:
+                        # Exit release failed or timed out; lease will lapse on the service.
+                        ...
+                    else:
+                        fate = held.release_result
+        """
+        return create_hold_lease_context(
+            HoldLeaseBindings(
+                ensure_open=self._ensure_open,
+                renew=self.renew,
+                release=self.release,
+            ),
+            HoldLeaseRequest(
+                lease_id=lease_id,
+                consumer_id=consumer_id,
+                task_group=task_group,
+                initial_expires_at=initial_expires_at,
+                policy=policy,
+            ),
+        )
 
 
 def _snapshot_batch_records(records: Sequence[PublishRecord]) -> tuple[PublishRecord, ...]:
