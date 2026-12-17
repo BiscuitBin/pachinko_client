@@ -47,11 +47,14 @@ from pachinko_client._types import (
     Mark,
     MarkResult,
     NoPocket,
+    PocketFate,
     PublishOutcome,
     PublishRecord,
     PulledRecord,
     PullResult,
     ReadinessStatus,
+    ReleaseResult,
+    RenewResult,
 )
 
 _ASCII_CONTROL_MAX: int = 0x20
@@ -140,6 +143,30 @@ def _decode_lease_response(response: httpx2.Response) -> Lease:
         expires_at=expires_at,
         records=records,
     )
+
+
+def _decode_renew_response(response: httpx2.Response) -> RenewResult:
+    """Decode an HTTP 200 renew response into `RenewResult`, or fail closed."""
+    reader = parse_json_object(response.content, status_code=response.status_code)
+    return RenewResult(expires_at=reader.require_non_negative_int("expires_at"))
+
+
+def _decode_release_response(
+    response: httpx2.Response,
+    *,
+    expected_lease_id: LeaseId,
+) -> ReleaseResult:
+    """Decode an HTTP 200 release response into `ReleaseResult`, or fail closed."""
+    reader = parse_json_object(response.content, status_code=response.status_code)
+    pocket = reader.require_enum("pocket", PocketFate)
+    returned_lease_id = reader.require_lease_id("lease_id")
+    if returned_lease_id.value != expected_lease_id.value:
+        msg = (
+            f"Mismatched lease_id in HTTP {response.status_code} release response: "
+            f"expected {expected_lease_id.value!r}, got {returned_lease_id.value!r}."
+        )
+        raise reader.protocol_error(msg)
+    return ReleaseResult(pocket=pocket, lease_id=returned_lease_id)
 
 
 class _AsyncCloseable(Protocol):
@@ -729,6 +756,66 @@ class PachinkoClient:
         not comparable with local wall time.
         """
         return await self._settle("nack", lease_id, consumer_id, record_key)
+
+    async def renew(self, lease_id: LeaseId | str, consumer_id: str) -> RenewResult:
+        """Call `POST /leases/{lease_id}/renew` and return `RenewResult`.
+
+        `RenewResult.expires_at` is milliseconds since the Unix epoch on the service's anchored
+        monotonic clock; it is not comparable with the local wall clock and falls behind wall
+        time across a host suspend.
+
+        `renew` is never retried automatically. Retrying after `RequestTimeoutError` (`408`) or a
+        transport failure is safe because `renew` is fenced to `lease_id` (extending the same
+        lease again, or answering `LeaseNotActiveError` if the lease ended). A late renew applied
+        before the service sweeps the lapse succeeds.
+        """
+        self._active_http_client()
+        validated_lease_id = coerce_lease_id(lease_id)
+        validated_consumer_id = validate_identifier(
+            consumer_id,
+            field="consumer_id",
+            allow_empty=False,
+        )
+        encoded_lease_id = encode_path_segment(validated_lease_id.value)
+
+        response = await self._request(
+            "POST",
+            f"/leases/{encoded_lease_id}/renew",
+            json_body={"consumer_id": validated_consumer_id},
+        )
+        if response.status_code == HTTPStatus.OK:
+            return _decode_renew_response(response)
+        raise self._decode_refusal(response)
+
+    async def release(self, lease_id: LeaseId | str, consumer_id: str) -> ReleaseResult:
+        """Call `POST /leases/{lease_id}/release` and return `ReleaseResult`.
+
+        `release` is never retried automatically and is not safe to retry blindly. After
+        `RequestTimeoutError` (`408`), a post-send `TransportError` or `TransportTimeoutError`,
+        a `ProtocolError` (such as a proxy `502`/`504` after the service applied the release or a
+        malformed `200` body), or `ClientClosedError` (when the HTTP client is closed while
+        `release` is in flight), if the first release already applied, a retry answers `409`
+        `lease_not_active` (`LeaseNotActiveError`) and the pocket's `PocketFate` (`queued` or
+        `idle`) is lost. A late release applied before the service sweeps the lapse succeeds and
+        reconciles the held set.
+        """
+        self._active_http_client()
+        validated_lease_id = coerce_lease_id(lease_id)
+        validated_consumer_id = validate_identifier(
+            consumer_id,
+            field="consumer_id",
+            allow_empty=False,
+        )
+        encoded_lease_id = encode_path_segment(validated_lease_id.value)
+
+        response = await self._request(
+            "POST",
+            f"/leases/{encoded_lease_id}/release",
+            json_body={"consumer_id": validated_consumer_id},
+        )
+        if response.status_code == HTTPStatus.OK:
+            return _decode_release_response(response, expected_lease_id=validated_lease_id)
+        raise self._decode_refusal(response)
 
 
 def _snapshot_batch_records(records: Sequence[PublishRecord]) -> tuple[PublishRecord, ...]:

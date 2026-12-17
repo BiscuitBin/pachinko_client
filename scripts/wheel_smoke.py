@@ -50,6 +50,7 @@ EXPECTED_PUBLIC_ALL: list[str] = [
     "PachinkoClient",
     "PachinkoError",
     "PayloadTooLargeError",
+    "PocketFate",
     "ProtocolError",
     "PublishOutcome",
     "PublishRecord",
@@ -59,6 +60,8 @@ EXPECTED_PUBLIC_ALL: list[str] = [
     "ReadinessStatus",
     "RecordNotHeldError",
     "RefusalError",
+    "ReleaseResult",
+    "RenewResult",
     "RequestTimeoutError",
     "TooManyRowsError",
     "TransportError",
@@ -598,6 +601,8 @@ def _run_cli_checks(venv_dir: Path, repo_root: Path) -> str:
         "lease",
         "ack",
         "nack",
+        "renew",
+        "release",
     )
     missing_tokens = [
         tok

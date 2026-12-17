@@ -190,3 +190,30 @@ class MarkResult:
     """
 
     expires_at: int
+
+
+class PocketFate(StrEnum):
+    """Whether a released pocket still has queued or deferred records (`queued`) or goes `idle`."""
+
+    QUEUED = "queued"
+    IDLE = "idle"
+
+
+@dataclass(frozen=True, slots=True)
+class RenewResult:
+    """Result returned by `PachinkoClient.renew()`.
+
+    `expires_at` is milliseconds since the Unix epoch on the service's anchored monotonic
+    clock; it is not comparable with the local wall clock and falls behind wall time across
+    a host suspend.
+    """
+
+    expires_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseResult:
+    """Result returned by `PachinkoClient.release()` carrying pocket fate and ended lease id."""
+
+    pocket: PocketFate
+    lease_id: LeaseId
