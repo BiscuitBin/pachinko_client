@@ -60,7 +60,7 @@ One ruled change has not landed (`.scratch/mvp-client/README.md`, "Ruled, not la
 
 - [x] `just check` passes
 - [x] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
-- [x] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Tickets 06 and 08 may land first. Re-run `just check`, then run the `handback` review, and fix or rebut each finding. *(`main` stayed at `59830b1`, this branch's base, so there was nothing to bring in. See "Process notes".)*
+- [x] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Tickets 06 and 08 may land first. Re-run `just check`, then run the `handback` review, and fix or rebut each finding. *(Ticket 06 landed first, after this branch's pull request opened, so `main` at `ea7d7e5` was brought in by merge as `8ae2fdc`, then gated and reviewed. See "Process notes".)*
 - [x] Fail-then-pass evidence in the hand-back: the release Pact interaction failing when the client omits `consumer_id` from the body, then passing.
 - [x] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections.
 
@@ -254,6 +254,7 @@ Every ordinary assertion comes first, with an empty `snapshot()` placed beside i
 | HN1 | Neon | handback | In `tests/test_pact_renew_release.py`, the `idle` provider state `'with all records settled'` is too weak because a queued or deferred record still yields `queued`; state that every held record is acked and the pocket has no queued or deferred records, and make the `queued` state equally exact (an unsettled held record). | fixed in `3f85f23` (`tests/test_pact_renew_release.py` updated `.given(...)` for both `queued` and `idle` release interactions) |
 | M1 | manager | handback | Invalid-argument and malformed-`200` tests asserted class/code without asserting the reason outside inline snapshots; assert the reason in the library malformed-`lease_id`, invalid-`consumer_id`, and malformed-`200` tests (each case asserting the field or check it is named after) and for all four inputs in the CLI invalid-argument test, without editing snapshots. | fixed in `3f85f23` (`tests/test_renew_release.py` and `tests/test_cli_renew_release.py` assert exact reason messages and chained causes alongside the untouched snapshots) |
 | — | Astra, Neon | handback, round 2 (`fb20408..a640cff`) | No findings. | — |
+| — | Astra, Neon | handback, round 3 (merge `8ae2fdc` only) | No findings. | — |
 
 ### Overridden checkboxes (decision 0018 re-pin at `2df967e`)
 
@@ -265,7 +266,9 @@ Under `.scratch/mvp-client/README.md`'s precedence rule, [decision 0018](../../.
 
 ### Gate and fail-then-pass evidence
 
-- **`just check` (manager):** exit 0 at `a640cff`, worktree unchanged: `1763 passed in 222.56s`, total coverage `99.01%`, wheel smoke verified. It also passed at `4c71a75` (`1417 passed`) and at `fb20408` (`1761 passed`). The baseline at `59830b1` was `1417 passed`. The commits after `3f85f23` change this ticket only.
+- **`just check` after merging `main` (manager):** exit 0 at `8ae2fdc`, worktree unchanged: `2195 passed in 215.39s`, total coverage `99.04%`, spec gate 0 errors and 0 warnings, wheel smoke verified. The one commit after it changes this ticket only.
+- **`just snapshots` after merging `main` (manager):** exit 0 before the merge was committed, with an empty diff.
+- **`just check` before the merge (manager):** exit 0 at `a640cff`, worktree unchanged: `1763 passed in 222.56s`, total coverage `99.01%`, wheel smoke verified. It also passed at `4c71a75` (`1417 passed`) and at `fb20408` (`1761 passed`). The baseline at `59830b1` was `1417 passed`. The commits after `3f85f23` change this ticket only.
 - **`just spec-gate` (manager, inside `just check` at `a640cff`):** `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`.
 - **`just snapshots` (manager):** exit 0 on `4182371`, committed as `fb20408`. It filled the empty snapshots in the two new test files and added the `renew` and `release` lines to the two root-help snapshots in `tests/test_cli.py`. It changed nothing else. The manager read the recorded output against decision 0018.
 - **Local builder checks run on `39c0b05` (Python 3.12.3 `.venv` synced from `uv.lock`):**
@@ -348,12 +351,17 @@ Authoritative upstream pin: `BiscuitBin/pachinko`, branch `quint-spec`, commit `
 - **T51 (`release` carrying `lease_id`):** **Already landed** at `2df967e` (PR #93) and absorbed in this ticket (`ReleaseResult(pocket, lease_id)` requires matching `lease_id`; pre-T51 replies omitting `lease_id` fail closed with `ProtocolError`).
 - **T46 (`nothing_claimed` on `pull`), T48 (signed 64-bit rank bound), T52 (named refusals, no wire change), and T60 (`PUT /records/{*name}`, key rules, `pocket_key` on `ack`/`nack`):** Still unlanded; **change nothing on `renew` or `release`**.
 
+### Known limits
+
+- **Dash-prefixed `CONSUMER_ID`:** as on `pull` and `lease`, a consumer id that starts with `-` is read as an option unless `--` comes first. The manager ran both commands at `8ae2fdc`: `release LEASE_ID --help` prints help, exits 0 and sends nothing; `release LEASE_ID -c1` exits 2; `release -- LEASE_ID -c1` is sent. `renew` does the same. Ticket 06 documents `--` in the help of `ack` and `nack`, and leaves the other commands to the maintainer or ticket 10. This ticket leaves `renew` and `release` with that group.
+
 ### Process notes
 
 - **Maintainer rulings:** none were needed. No finding was structural, and none touched decision 0018 or 0019.
 - **Reviews:** `design` at `4c71a75` by Astra and Neon; `handback` at `fb20408` by Astra, Neon, and the `code-review` skill; `handback` round 2 over `fb20408..a640cff` by Astra and Neon. The worktree was unchanged after each Astra and Neon run.
 - **Neon at `fb20408` came back empty once.** Headless mode denied it a shell command. The README's one re-run used the form with no shell commands and the diff supplied as a file, and it produced HN1. Round 2 used that form from the start. Neon therefore read files but ran no commands in those two reviews.
-- **`main`:** it stayed at `59830b1` throughout. The manager's brief replaces the rebase with a merge, because a live remote builder rules out a force-push. Whichever of tickets 06, 07, and 08 merges later brings `main` in by merge and runs `just snapshots`.
+- **`main`:** ticket 06 merged as `ea7d7e5` while this pull request was open. The manager brought it in by merge (`8ae2fdc`), not rebase, because the brief rules out a force-push. The conflicts were additions at the same places, in `AGENTS.md`, `README.md`, `scripts/wheel_smoke.py`, `_client.py`, `_types.py`, `cli.py`, `tests/test_cli.py`, and `tests/test_wheel_smoke.py`. Both tickets' entries are kept, `ack` and `nack` first. Two places that Git merged cleanly also needed `renew` and `release`: ticket 06's `_has_command_row` control in `tests/test_cli.py`, and the fake help text in `test_smoke_fails_when_help_lists_nack_without_ack`. If ticket 08 merges before this one, `main` comes in the same way again.
+- **Reviews of the merge:** Neon used the form with no shell commands. Astra's sandbox could not run the tests. The manager's `just check` is the only test run of the merged code before CI.
 - **Snapshots:** the manager generated and committed them (`fb20408`), because they have to come from real local runs. The builder wrote the assertions and the empty `snapshot()` calls.
 - **For ticket 09:** `respx2` does not record a call that is cancelled in flight, so `call_count` stays 0 and a test must count attempts in its own side effect. `test_inflight_cancellation_propagates_with_single_attempt` shows the pattern.
 - **Builder:** remote Antigravity agent, model `gemini-4-neon-high`, one session, no relaunch. No workspace trust prompt appeared.
