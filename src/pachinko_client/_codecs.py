@@ -96,6 +96,23 @@ def validate_rank(rank: int) -> int:
     return raw
 
 
+def validate_pull_limit(limit: int) -> int:
+    """Validate that `limit` is a JSON-serializable non-negative integer (rejecting `bool`)."""
+    raw: object = limit
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        msg = "limit must be a non-negative int, not bool or another type."
+        raise InvalidArgumentError(msg)
+    if raw < 0:
+        msg = "limit must be >= 0."
+        raise InvalidArgumentError(msg)
+    try:
+        json.dumps({"limit": raw})
+    except ValueError as exc:
+        msg = f"limit cannot be serialized to JSON: {exc}"
+        raise InvalidArgumentError(msg) from exc
+    return raw
+
+
 @dataclass(frozen=True, slots=True)
 class LeaseId:
     """Validated 36-character hyphenated lower-case UUID lease identifier."""

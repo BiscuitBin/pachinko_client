@@ -551,7 +551,7 @@ def pull_command(
     """Pull a batch of records for a consumer."""
 
     async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
-        result = await client.pull(consumer_id, limit)
+        result = await client.acquire_lease(consumer_id, limit)
         if isinstance(result, NoPocket):
             return {"outcome": "no_pocket"}, _DataOutcome.NO_POCKET
         return (

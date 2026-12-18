@@ -3998,7 +3998,7 @@ async def test_precedence_body_exception_skips_checkpoint_if_cancelled_on_rows_5
 def test_hold_lease_and_pull_docstrings_carry_lost_batch_recovery_and_clock_guidance() -> None:
     """`hold_lease`, `pull`, and `HeldLease` document lost-batch recovery and clock semantics."""
     hold_doc = inspect.getdoc(PachinkoClient.hold_lease) or ""
-    pull_doc = inspect.getdoc(PachinkoClient.pull) or ""
+    pull_doc = inspect.getdoc(PachinkoClient.acquire_lease) or ""
     held_doc = inspect.getdoc(HeldLease) or ""
     expires_doc = inspect.getdoc(HeldLease.expires_at) or ""
 
@@ -4013,11 +4013,11 @@ def test_hold_lease_and_pull_docstrings_carry_lost_batch_recovery_and_clock_guid
         "anchored monotonic",
     ):
         assert token in hold_doc, f"missing {token!r} in PachinkoClient.hold_lease docstring"
-        assert token in pull_doc, f"missing {token!r} in PachinkoClient.pull docstring"
+        assert token in pull_doc, f"missing {token!r} in PachinkoClient.acquire_lease docstring"
 
     for name, raw_doc in (
         ("PachinkoClient.hold_lease", hold_doc),
-        ("PachinkoClient.pull", pull_doc),
+        ("PachinkoClient.acquire_lease", pull_doc),
         ("HeldLease", held_doc),
         ("HeldLease.expires_at", expires_doc),
     ):

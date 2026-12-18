@@ -4,9 +4,11 @@
 
 import math
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from http import HTTPStatus
 from types import TracebackType
 
 import anyio
@@ -24,6 +26,29 @@ from pachinko_client._errors import (
     TransportTimeoutError,
 )
 from pachinko_client._types import ReleaseResult, RenewResult
+
+_MIN_RENEW_GAP_SECONDS: float = 1.0
+_RENEW_ATTEMPT_TIMEOUT_SECONDS: float = 10.0
+_RENEW_RETRY_BASE_DELAY_SECONDS: float = 1.0
+_RENEW_RETRY_MAX_DELAY_SECONDS: float = 16.0
+_RELEASE_TIMEOUT_SECONDS: float = 5.0
+
+
+@dataclass(frozen=True, slots=True)
+class HoldTiming:
+    """Private timing constants and clock/sleep hooks for held-lease operations and tests."""
+
+    min_renew_gap: float = _MIN_RENEW_GAP_SECONDS
+    renew_attempt_timeout: float = _RENEW_ATTEMPT_TIMEOUT_SECONDS
+    renew_retry_base_delay: float = _RENEW_RETRY_BASE_DELAY_SECONDS
+    renew_retry_max_delay: float = _RENEW_RETRY_MAX_DELAY_SECONDS
+    release_timeout: float = _RELEASE_TIMEOUT_SECONDS
+    wall_time: Callable[[], float] = time.time
+    monotonic: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], Awaitable[None]] = anyio.sleep
+
+
+DEFAULT_HOLD_TIMING: HoldTiming = HoldTiming()
 
 
 def _reconstruct_lease_lost_error(
@@ -620,3 +645,74 @@ def create_hold_lease_context(
 ) -> AbstractAsyncContextManager[HeldLease]:
     """Build the async context manager returned by `PachinkoClient.hold_lease`."""
     return _HoldLeaseContextManager(bindings, request)
+
+
+async def _run_bounded_release_call(
+    *,
+    release: Callable[[LeaseId | str, str], Awaitable[ReleaseResult]],
+    lease_id: LeaseId,
+    consumer_id: str,
+    deadline_seconds: float,
+) -> tuple[ReleaseResult | None, LeaseReleaseError | None]:
+    """Run one bounded `release`, returning `(result, None)` or `(None, error)`."""
+    caught: Exception | None = None
+    with anyio.move_on_after(deadline_seconds):
+        try:
+            result = await release(lease_id, consumer_id)
+        except Exception as exc:  # noqa: BLE001 -- bounded release wraps every Exception into LeaseReleaseError (decisions 0018 and 0021).
+            caught = exc
+        else:
+            return result, None
+
+    if caught is not None:
+        return None, LeaseReleaseError(
+            lease_id,
+            consumer_id,
+            caught,
+            timed_out=False,
+        )
+    return None, LeaseReleaseError(
+        lease_id,
+        consumer_id,
+        None,
+        timed_out=True,
+    )
+
+
+async def build_pull_lease_lost(
+    *,
+    release: Callable[[LeaseId | str, str], Awaitable[ReleaseResult]],
+    release_deadline_seconds: float,
+    lease_id: LeaseId,
+    consumer_id: str,
+    unwanted_lease_id: LeaseId | None,
+) -> tuple[LeaseLostError, LeaseNotActiveError]:
+    """Release an unwanted lease from unfenced pull best effort and build `LeaseLostError`."""
+    unwanted_release_error: LeaseReleaseError | None = None
+    if unwanted_lease_id is not None:
+        with anyio.CancelScope(shield=True):
+            _, unwanted_release_error = await _run_bounded_release_call(
+                release=release,
+                lease_id=unwanted_lease_id,
+                consumer_id=consumer_id,
+                deadline_seconds=release_deadline_seconds,
+            )
+        cause_msg = (
+            f"Lease {lease_id.value} is no longer active "
+            f"(pull returned different lease {unwanted_lease_id.value})."
+        )
+    else:
+        cause_msg = f"Lease {lease_id.value} is no longer active (pull returned no_pocket)."
+
+    cause = LeaseNotActiveError(
+        status_code=HTTPStatus.CONFLICT,
+        code="lease_not_active",
+        message=cause_msg,
+    )
+    lost = LeaseLostError(lease_id, consumer_id, cause)
+    if unwanted_release_error is not None and unwanted_lease_id is not None:
+        lost.add_note(
+            f"Releasing unwanted lease {unwanted_lease_id.value} also failed "
+            f"({type(unwanted_release_error).__name__}: {unwanted_release_error})",
+        )
+    return lost, cause

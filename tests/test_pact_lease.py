@@ -56,10 +56,11 @@ async def test_pact_pull_batch_with_records(pact_server: PactHarness) -> None:
     base_url = pact_server.start()
 
     async with PachinkoClient(str(base_url)) as client:
-        result = await client.pull("consumer-1", 2)
+        result = await client.acquire_lease("consumer-1", 2)
 
     assert result == Batch(
         lease_id=LeaseId(VALID_UUIDV7),
+        consumer_id="consumer-1",
         pocket_key="orders",
         expires_at=EXPIRES_AT,
         records=(
@@ -93,10 +94,11 @@ async def test_pact_pull_limit_zero_under_lease_returns_empty_batch(
     base_url = pact_server.start()
 
     async with PachinkoClient(str(base_url)) as client:
-        result = await client.pull("consumer-1", 0)
+        result = await client.acquire_lease("consumer-1", 0)
 
     assert result == Batch(
         lease_id=LeaseId(VALID_UUIDV7),
+        consumer_id="consumer-1",
         pocket_key="orders",
         expires_at=EXPIRES_AT,
         records=(),
@@ -120,7 +122,7 @@ async def test_pact_pull_limit_zero_with_no_lease_and_nothing_queued(
     base_url = pact_server.start()
 
     async with PachinkoClient(str(base_url)) as client:
-        result = await client.pull("consumer-1", 0)
+        result = await client.acquire_lease("consumer-1", 0)
 
     assert result == NoPocket()
 
@@ -138,7 +140,7 @@ async def test_pact_pull_no_pocket(pact_server: PactHarness) -> None:
     base_url = pact_server.start()
 
     async with PachinkoClient(str(base_url)) as client:
-        result = await client.pull("consumer-1", 1)
+        result = await client.acquire_lease("consumer-1", 1)
 
     assert result == NoPocket()
 
@@ -186,6 +188,7 @@ async def test_pact_get_lease_with_records_under_each_mark(pact_server: PactHarn
 
     assert lease == Lease(
         lease_id=LeaseId(VALID_UUIDV7),
+        consumer_id="consumer-1",
         pocket_key="orders",
         expires_at=EXPIRES_AT,
         records=(

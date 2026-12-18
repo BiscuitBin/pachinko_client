@@ -1,6 +1,6 @@
 # Copyright 2026 Steven Cutting
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for pull result types and `PachinkoClient.pull`."""
+"""Tests for pull result types and `PachinkoClient.acquire_lease`."""
 
 import inspect
 import json
@@ -94,6 +94,7 @@ def _sample_lease_payload() -> dict[str, object]:
 def _sample_expected_lease() -> Lease:
     return Lease(
         lease_id=LeaseId(VALID_UUIDV7),
+        consumer_id="consumer-1",
         pocket_key="orders",
         expires_at=EXPIRES_AT,
         records=(
@@ -108,10 +109,11 @@ def _sample_expected_lease() -> Lease:
 
 
 def test_pull_types_are_frozen_slotted_and_comparable() -> None:
-    """`PulledRecord`, `Batch`, `NoPocket`, and `PullResult` obey decision 0018 Section 5."""
+    """`PulledRecord`, `Batch`, `NoPocket`, and `PullResult` obey decisions 0018 and 0021."""
     record = PulledRecord(record_key="rec-1", rank=42, payload=b"\x00\xff")
     batch = Batch(
         lease_id=LeaseId(VALID_UUIDV7),
+        consumer_id="consumer-1",
         pocket_key="orders",
         expires_at=EXPIRES_AT,
         records=(record,),
@@ -123,10 +125,17 @@ def test_pull_types_are_frozen_slotted_and_comparable() -> None:
 
     assert result_batch == Batch(
         lease_id=LeaseId(VALID_UUIDV7),
+        consumer_id="consumer-1",
         pocket_key="orders",
         expires_at=EXPIRES_AT,
         records=(PulledRecord(record_key="rec-1", rank=42, payload=b"\x00\xff"),),
     )
+    assert batch.consumer_id == "consumer-1"
+    assert batch.release_result is None
+    assert Batch.__hash__ is None
+    batch_obj: object = batch
+    with pytest.raises(TypeError):
+        hash(batch_obj)
     assert result_none == NoPocket()
     assert not hasattr(record, "__dict__")
     assert not hasattr(batch, "__dict__")
@@ -142,15 +151,16 @@ def test_pull_types_are_frozen_slotted_and_comparable() -> None:
 
 
 def test_pull_signature_has_no_default_limit() -> None:
-    """`PachinkoClient.pull(self, consumer_id: str, limit: int)` requires `limit` explicitly."""
-    sig = inspect.signature(PachinkoClient.pull)
+    """`PachinkoClient.acquire_lease(self, consumer_id: str, limit: int)` requires `limit`."""
+    assert not hasattr(PachinkoClient, "pull")
+    sig = inspect.signature(PachinkoClient.acquire_lease)
     assert list(sig.parameters) == ["self", "consumer_id", "limit"]
     assert sig.parameters["limit"].default is inspect.Parameter.empty
 
 
 def test_pull_docstring_documents_recover_first_and_clock_rules() -> None:
-    """`pull` docstring documents recover-first, `get_lease`, `limit=0`, T46, and clock rules."""
-    doc = PachinkoClient.pull.__doc__
+    """`acquire_lease` docstring documents recover-first, `get_lease`, `limit=0`, and clock."""
+    doc = PachinkoClient.acquire_lease.__doc__
     assert doc is not None
     for phrase in (
         "PullTimeoutError",
@@ -167,7 +177,7 @@ def test_pull_docstring_documents_recover_first_and_clock_rules() -> None:
         "share one lease",
         "expires_at",
     ):
-        assert phrase in doc, f"missing {phrase!r} in PachinkoClient.pull docstring"
+        assert phrase in doc, f"missing {phrase!r} in PachinkoClient.acquire_lease docstring"
 
 
 @pytest.mark.parametrize(
@@ -214,10 +224,11 @@ async def test_pull_decodes_batch_with_records_and_exact_request_body(
     )
 
     async with PachinkoClient(BASE_URL) as client:
-        result = await client.pull("consumer-1", 3)
+        result = await client.acquire_lease("consumer-1", 3)
 
     assert result == Batch(
         lease_id=LeaseId(lease_id_raw),
+        consumer_id="consumer-1",
         pocket_key=pocket_key,
         expires_at=EXPIRES_AT,
         records=(
@@ -232,6 +243,7 @@ async def test_pull_decodes_batch_with_records_and_exact_request_body(
         {
             "01960c90-7c4e-7b2a-9a1b-1234567890ab": Batch(
                 lease_id=LeaseId(value="01960c90-7c4e-7b2a-9a1b-1234567890ab"),
+                consumer_id="consumer-1",
                 pocket_key="orders",
                 expires_at=1700000000000,
                 records=(
@@ -244,6 +256,7 @@ async def test_pull_decodes_batch_with_records_and_exact_request_body(
             ),
             "550e8400-e29b-41d4-a716-446655440000": Batch(
                 lease_id=LeaseId(value="550e8400-e29b-41d4-a716-446655440000"),
+                consumer_id="consumer-1",
                 pocket_key="",
                 expires_at=1700000000000,
                 records=(
@@ -271,7 +284,7 @@ async def test_pull_returns_no_pocket_data(respx2_router: respx2.MockRouter) -> 
     )
 
     async with PachinkoClient(BASE_URL) as client:
-        result = await client.pull("consumer-1", 1)
+        result = await client.acquire_lease("consumer-1", 1)
 
     assert result == NoPocket()
     assert route.call_count == 1
@@ -310,10 +323,11 @@ async def test_pull_sends_zero_and_large_limits_unclamped(
     )
 
     async with PachinkoClient(BASE_URL) as client:
-        result = await client.pull("consumer-1", limit)
+        result = await client.acquire_lease("consumer-1", limit)
 
     assert result == Batch(
         lease_id=LeaseId(VALID_UUIDV7),
+        consumer_id="consumer-1",
         pocket_key="orders",
         expires_at=EXPIRES_AT,
         records=(),
@@ -350,25 +364,25 @@ async def test_pull_lifecycle_check_precedes_argument_validation(
     errors: list[ClientClosedError] = []
     unentered = PachinkoClient(BASE_URL)
     with pytest.raises(ClientClosedError) as exc_info:
-        await unentered.pull("", -1)
+        await unentered.acquire_lease("", -1)
     errors.append(exc_info.value)
     bool_limit: object = True
     with pytest.raises(ClientClosedError) as exc_info:
-        await unentered.pull("\ud800", cast("int", bool_limit))
+        await unentered.acquire_lease("\ud800", cast("int", bool_limit))
     errors.append(exc_info.value)
 
     closed_owned = PachinkoClient(BASE_URL)
     async with closed_owned:
         pass
     with pytest.raises(ClientClosedError) as exc_info:
-        await closed_owned.pull("", -1)
+        await closed_owned.acquire_lease("", -1)
     errors.append(exc_info.value)
 
     supplied = httpx2.AsyncClient(trust_env=False)
     async with PachinkoClient(BASE_URL, http_client=supplied) as client:
         await supplied.aclose()
         with pytest.raises(ClientClosedError) as exc_info:
-            await client.pull("", -1)
+            await client.acquire_lease("", -1)
         errors.append(exc_info.value)
 
     assert respx2_router.calls.call_count == 0
@@ -415,7 +429,7 @@ async def test_pull_rejects_invalid_arguments_before_sending(
     """Invalid `consumer_id` or `limit` raises `InvalidArgumentError` with zero requests sent."""
     async with PachinkoClient(BASE_URL) as client:
         with pytest.raises(InvalidArgumentError) as exc_info:
-            await client.pull(cast("str", consumer_id), cast("int", limit))
+            await client.acquire_lease(cast("str", consumer_id), cast("int", limit))
 
     assert respx2_router.calls.call_count == 0
     expected = snapshot(
@@ -484,7 +498,7 @@ async def test_pull_rejects_unserializable_huge_limit_chained_from_value_error(
     """Limits over Python's JSON int-to-str limit fail before sending, chained from ValueError."""
     async with PachinkoClient(BASE_URL) as client:
         with pytest.raises(InvalidArgumentError) as exc_info:
-            await client.pull("consumer-1", huge_limit)
+            await client.acquire_lease("consumer-1", huge_limit)
 
     assert isinstance(exc_info.value.__cause__, ValueError)
     assert respx2_router.calls.call_count == 0
@@ -530,13 +544,13 @@ async def test_pull_encodes_consumer_id_path_segment_verbatim(
 
     if owns_client:
         async with PachinkoClient(raw_base) as client:
-            assert await client.pull(consumer_id, 1) == NoPocket()
+            assert await client.acquire_lease(consumer_id, 1) == NoPocket()
     else:
         async with (
             httpx2.AsyncClient(trust_env=False) as supplied,
             PachinkoClient(raw_base, http_client=supplied) as client,
         ):
-            assert await client.pull(consumer_id, 1) == NoPocket()
+            assert await client.acquire_lease(consumer_id, 1) == NoPocket()
 
     assert route.call_count == 1
     assert route.calls[0].request.url.raw_path == expected_raw_path
@@ -625,14 +639,14 @@ async def test_pull_overlong_consumer_id_raises_invalid_argument_with_zero_calls
     if owns_client:
         async with PachinkoClient(BASE_URL) as client:
             with pytest.raises(InvalidArgumentError) as exc_info:
-                await client.pull(overlong_id, 1)
+                await client.acquire_lease(overlong_id, 1)
     else:
         async with (
             httpx2.AsyncClient(trust_env=False) as supplied,
             PachinkoClient(BASE_URL, http_client=supplied) as client,
         ):
             with pytest.raises(InvalidArgumentError) as exc_info:
-                await client.pull(overlong_id, 1)
+                await client.acquire_lease(overlong_id, 1)
 
     assert isinstance(exc_info.value.__cause__, httpx2.InvalidURL)
     assert respx2_router.calls.call_count == 0
@@ -647,7 +661,7 @@ async def test_pull_http_414_raises_protocol_error(respx2_router: respx2.MockRou
 
     async with PachinkoClient(BASE_URL) as client:
         with pytest.raises(ProtocolError) as exc_info:
-            await client.pull("short-id", 1)
+            await client.acquire_lease("short-id", 1)
 
     assert exc_info.value.status_code == HTTP_URI_TOO_LONG
     assert error_view(exc_info.value) == snapshot("""\
@@ -664,7 +678,7 @@ async def test_pull_http_204_raises_protocol_error(respx2_router: respx2.MockRou
 
     async with PachinkoClient(BASE_URL) as client:
         with pytest.raises(ProtocolError) as exc_info:
-            await client.pull("consumer-1", 1)
+            await client.acquire_lease("consumer-1", 1)
 
     assert exc_info.value.status_code == HTTP_NO_CONTENT
     assert error_view(exc_info.value) == snapshot("""\
@@ -711,10 +725,11 @@ async def test_pull_200_with_hostile_charset_decodes_strictly_as_utf8(
     )
 
     async with PachinkoClient(BASE_URL) as client:
-        result = await client.pull("consumer-1", 1)
+        result = await client.acquire_lease("consumer-1", 1)
 
     assert result == Batch(
         lease_id=LeaseId(VALID_UUIDV7),
+        consumer_id="consumer-1",
         pocket_key="café",
         expires_at=EXPIRES_AT,
         records=(PulledRecord(record_key="日本語", rank=1, payload=b"ok"),),
@@ -722,6 +737,7 @@ async def test_pull_200_with_hostile_charset_decodes_strictly_as_utf8(
     assert result == snapshot(
         Batch(
             lease_id=LeaseId(value="01960c90-7c4e-7b2a-9a1b-1234567890ab"),
+            consumer_id="consumer-1",
             pocket_key="café",
             expires_at=1700000000000,
             records=(PulledRecord(record_key="日本語", rank=1, payload=b"ok"),),
@@ -1005,7 +1021,7 @@ async def test_pull_fails_closed_with_protocol_error_on_malformed_200(
 
     async with PachinkoClient(BASE_URL) as client:
         with pytest.raises(ProtocolError) as exc_info:
-            await client.pull("consumer-1", 1)
+            await client.acquire_lease("consumer-1", 1)
 
     assert exc_info.value.status_code == HTTP_OK
     expected = snapshot(
@@ -1250,7 +1266,7 @@ async def test_pull_408_raises_pull_timeout_with_raw_consumer_id_and_no_retry(
 
     async with PachinkoClient(BASE_URL) as client:
         with pytest.raises(PullTimeoutError) as exc_info:
-            await client.pull(raw_id, 2)
+            await client.acquire_lease(raw_id, 2)
 
     assert route.call_count == 1
     assert exc_info.value.status_code == HTTPStatus.REQUEST_TIMEOUT
@@ -1303,7 +1319,7 @@ async def test_pull_maps_refusals_without_retrying(
 
     async with PachinkoClient(BASE_URL) as client:
         with pytest.raises(expected_cls) as exc_info:
-            await client.pull("consumer-1", 1)
+            await client.acquire_lease("consumer-1", 1)
 
     assert route.call_count == 1
     assert exc_info.value.status_code == status_code
@@ -1365,7 +1381,7 @@ async def test_pull_maps_transport_errors_without_retrying(
 
     async with PachinkoClient(BASE_URL) as client:
         with pytest.raises(expected_cls) as exc_info:
-            await client.pull("consumer-1", 1)
+            await client.acquire_lease("consumer-1", 1)
 
     assert route.call_count == 1
     assert exc_info.value.__cause__ is wire_exc
@@ -1440,7 +1456,7 @@ async def test_lost_batch_recovery_via_get_lease_after_ambiguous_pull_failure(
 
     async with PachinkoClient(BASE_URL) as client:
         with pytest.raises(expected_error) as exc_info:
-            await client.pull("consumer-1", 2)
+            await client.acquire_lease("consumer-1", 2)
         recovered = await client.get_lease("consumer-1")
 
     assert pull_route.call_count == 1
@@ -1501,6 +1517,7 @@ sent| GET http://pachinko.invalid/consumers/consumer-1/lease
     assert recovered == snapshot(
         Lease(
             lease_id=LeaseId(value="01960c90-7c4e-7b2a-9a1b-1234567890ab"),
+            consumer_id="consumer-1",
             pocket_key="orders",
             expires_at=1700000000000,
             records=(
@@ -1547,7 +1564,7 @@ async def test_lost_batch_recovery_via_get_lease_after_inflight_client_close(
             tg.start_soon(_close_owned)
             async with owned_client:
                 with pytest.raises(ClientClosedError) as exc_info:
-                    await owned_client.pull("consumer-1", 2)
+                    await owned_client.acquire_lease("consumer-1", 2)
         else:
             supplied = httpx2.AsyncClient(trust_env=False)
 
@@ -1559,7 +1576,7 @@ async def test_lost_batch_recovery_via_get_lease_after_inflight_client_close(
             tg.start_soon(_close_supplied)
             async with PachinkoClient(BASE_URL, http_client=supplied) as client:
                 with pytest.raises(ClientClosedError) as exc_info:
-                    await client.pull("consumer-1", 2)
+                    await client.acquire_lease("consumer-1", 2)
 
     assert exc_info.value.__cause__ is wire_exc
     assert pull_route.call_count == 1
@@ -1593,6 +1610,7 @@ sent| GET http://pachinko.invalid/consumers/consumer-1/lease
     assert recovered == snapshot(
         Lease(
             lease_id=LeaseId(value="01960c90-7c4e-7b2a-9a1b-1234567890ab"),
+            consumer_id="consumer-1",
             pocket_key="orders",
             expires_at=1700000000000,
             records=(
@@ -1605,7 +1623,7 @@ sent| GET http://pachinko.invalid/consumers/consumer-1/lease
 async def test_lost_batch_secondary_recovery_via_limit_zero_returns_empty_batch_with_lease_id(
     respx2_router: respx2.MockRouter,
 ) -> None:
-    """`pull(consumer_id, 0)` returns an empty `Batch` carrying `lease_id`."""
+    """`acquire_lease(consumer_id, 0)` returns an empty `Batch` carrying `lease_id`."""
     route = respx2_router.post(f"{BASE_URL}/consumers/consumer-1/pull").respond(
         HTTP_OK,
         json={
@@ -1618,12 +1636,13 @@ async def test_lost_batch_secondary_recovery_via_limit_zero_returns_empty_batch_
     )
 
     async with PachinkoClient(BASE_URL) as client:
-        result = await client.pull("consumer-1", 0)
+        result = await client.acquire_lease("consumer-1", 0)
 
     assert route.call_count == 1
     _assert_pull_body(route.calls[0].request, 0)
     assert result == Batch(
         lease_id=LeaseId(VALID_UUIDV7),
+        consumer_id="consumer-1",
         pocket_key="orders",
         expires_at=EXPIRES_AT,
         records=(),
@@ -1635,8 +1654,61 @@ sent| {"limit":0}
     assert result == snapshot(
         Batch(
             lease_id=LeaseId(value="01960c90-7c4e-7b2a-9a1b-1234567890ab"),
+            consumer_id="consumer-1",
             pocket_key="orders",
             expires_at=1700000000000,
             records=(),
+        )
+    )
+
+
+async def test_acquire_lease_sets_consumer_id_and_preserves_wire_contract(
+    respx2_router: respx2.MockRouter,
+) -> None:
+    """`acquire_lease` hits `POST /consumers/{id}/pull` and populates `consumer_id`."""
+    route = respx2_router.post(f"{BASE_URL}/consumers/worker%2Falpha/pull").respond(
+        HTTP_OK,
+        json={
+            "outcome": "batch",
+            "lease_id": VALID_UUIDV7,
+            "pocket_key": "orders",
+            "expires_at": EXPIRES_AT,
+            "records": [
+                {
+                    "record_key": "rec-1",
+                    "rank": 7,
+                    "payload": encode_payload(b"ok"),
+                },
+            ],
+        },
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        result = await client.acquire_lease("worker/alpha", limit=5)
+
+    assert isinstance(result, Batch)
+    assert result.lease_id == LeaseId(VALID_UUIDV7)
+    assert result.consumer_id == "worker/alpha"
+    assert result.pocket_key == "orders"
+    assert result.expires_at == EXPIRES_AT
+    assert result.records == (PulledRecord(record_key="rec-1", rank=7, payload=b"ok"),)
+    assert result.release_result is None
+    assert route.call_count == 1
+    _assert_pull_body(route.calls[0].request, 5)
+    assert route.calls[0].request.url.raw_path == b"/consumers/worker%2Falpha/pull"
+    assert result == Batch(
+        lease_id=LeaseId(VALID_UUIDV7),
+        consumer_id="worker/alpha",
+        pocket_key="orders",
+        expires_at=EXPIRES_AT,
+        records=(PulledRecord(record_key="rec-1", rank=7, payload=b"ok"),),
+    )
+    assert result == snapshot(
+        Batch(
+            lease_id=LeaseId(value="01960c90-7c4e-7b2a-9a1b-1234567890ab"),
+            consumer_id="worker/alpha",
+            pocket_key="orders",
+            expires_at=1700000000000,
+            records=(PulledRecord(record_key="rec-1", rank=7, payload=b"ok"),),
         )
     )
