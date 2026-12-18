@@ -313,9 +313,11 @@ surface LiveBatchSurface {
         ObserveBatchActionConfirmedEnded(caller, batch, action, refusal)
             when batch.session != null and batch.session.state = open
                 and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
+                and (action in {pull, release} implies (batch.release_result = null and not batch.ended_on_service))
         ReleaseBatch(caller, batch, pocket)
             when batch.session != null and batch.session.state = open
                 and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
+                and batch.release_result = null and not batch.ended_on_service
         PullMoreOnBatchSameLease(caller, batch, limit, returned_pocket_key, new_expires_at, new_records)
             when batch.session != null and batch.session.state = open
                 and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
@@ -371,19 +373,23 @@ surface LiveBatchSurface {
         -- per-object lock for its request, delegates to
         -- `client.renew(self.lease_id, self.consumer_id)`, and updates
         -- `self.expires_at` monotonically on success. `release() ->
-        -- ReleaseResult` holds the per-object lock for its request, delegates
-        -- to `client.release(...)`, stores `self.release_result` on success
-        -- (stopping any active `hold()` renewal cleanly), and leaves
-        -- `self.release_result` as `None` on transient failure (so renewal
-        -- continues and exit release still runs). If ANY explicit live action
-        -- (`ack`, `nack`, `renew`, `release`, or `pull`) is answered `409
-        -- lease_not_active` or `403 lease_not_yours`, it marks
-        -- `ended_on_service = True`, stops any active `hold()` background
-        -- renewal cleanly, causes exit cleanup to skip exit release, and
-        -- raises that refusal directly to the body (causing no
-        -- `LeaseLostError` on its own). Every `ack`, `nack`, `pull`, or
-        -- `renew` reply that strictly advances `self.expires_at` restarts any
-        -- active `hold()` renewal countdown.
+        -- ReleaseResult` rejects an object that is already released
+        -- (`release_result is not None`) or proven ended (`ended_on_service`)
+        -- with `InvalidArgumentError` before sending (and re-checks after
+        -- acquiring the per-object lock), holds the per-object lock for its
+        -- request, delegates to `client.release(...)`, stores
+        -- `self.release_result` on success (stopping any active `hold()`
+        -- renewal cleanly), and leaves `self.release_result` unchanged (`None`
+        -- on transient failure so renewal continues and exit release still
+        -- runs; a failed `release()` never changes an existing
+        -- `release_result`). If ANY explicit live action (`ack`, `nack`,
+        -- `renew`, `release`, or `pull`) is answered `409 lease_not_active` or
+        -- `403 lease_not_yours`, it marks `ended_on_service = True`, stops any
+        -- active `hold()` background renewal cleanly, causes exit cleanup to
+        -- skip exit release, and raises that refusal directly to the body
+        -- (causing no `LeaseLostError` on its own). Every `ack`, `nack`,
+        -- `pull`, or `renew` reply that strictly advances `self.expires_at`
+        -- restarts any active `hold()` renewal countdown.
 
     @guarantee LiveLeasePullContinuationAndUnfencedWorkaround
         -- `pull(limit)` checks unbound (`InvalidArgumentError`), then closed
@@ -452,9 +458,11 @@ surface LiveLeaseSurface {
         ObserveLeaseActionConfirmedEnded(caller, active_lease, action, refusal)
             when active_lease.session != null and active_lease.session.state = open
                 and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
+                and (action in {pull, release} implies (active_lease.release_result = null and not active_lease.ended_on_service))
         ReleaseLease(caller, active_lease, pocket)
             when active_lease.session != null and active_lease.session.state = open
                 and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
+                and active_lease.release_result = null and not active_lease.ended_on_service
         PullMoreOnLeaseSameLease(caller, active_lease, limit, returned_pocket_key, new_expires_at, new_records)
             when active_lease.session != null and active_lease.session.state = open
                 and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
@@ -753,6 +761,7 @@ rule ObserveBatchActionConfirmedEnded {
     requires: batch.session != null and batch.session.state = open
     requires: batch.session.owns_http_client or not batch.session.supplied_client_closed
     requires: action in {ack, nack, renew, release, pull}
+    requires: action in {pull, release} implies (batch.release_result = null and not batch.ended_on_service)
     requires: refusal.code in {lease_not_active, lease_not_yours}
     ensures: batch.ended_on_service = true
 }
@@ -761,6 +770,7 @@ rule ReleaseBatch {
     when: ReleaseBatch(caller, batch, pocket)
     requires: batch.session != null and batch.session.state = open
     requires: batch.session.owns_http_client or not batch.session.supplied_client_closed
+    requires: batch.release_result = null and not batch.ended_on_service
     ensures:
         let rel = renew_release/ReleaseResult.created(pocket: pocket, lease_id: batch.lease_id)
         batch.release_result = rel
@@ -883,6 +893,7 @@ rule ObserveLeaseActionConfirmedEnded {
     requires: active_lease.session != null and active_lease.session.state = open
     requires: active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed
     requires: action in {ack, nack, renew, release, pull}
+    requires: action in {pull, release} implies (active_lease.release_result = null and not active_lease.ended_on_service)
     requires: refusal.code in {lease_not_active, lease_not_yours}
     ensures: active_lease.ended_on_service = true
 }
@@ -891,6 +902,7 @@ rule ReleaseLease {
     when: ReleaseLease(caller, active_lease, pocket)
     requires: active_lease.session != null and active_lease.session.state = open
     requires: active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed
+    requires: active_lease.release_result = null and not active_lease.ended_on_service
     ensures:
         let rel = renew_release/ReleaseResult.created(pocket: pocket, lease_id: active_lease.lease_id)
         active_lease.release_result = rel

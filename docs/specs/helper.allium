@@ -179,26 +179,31 @@ surface LeaseHoldLibrarySurface {
         -- task group. No helper task outlives the `async with` on any path on
         -- either `asyncio` or `trio`. On exit, `await tg.__aexit__(...)` runs
         -- UNSHIELDED (outside shielded block 1, preserving LIFO cancel-scope
-        -- nesting on both `asyncio` and `trio`). When `body_exc` is present:
+        -- nesting on both `asyncio` and `trio`). When `body_exc` is `None`
+        -- (including normal return, `body_scope`-cancelled, outer
+        -- cancellation, and cancellation-only groups), call
+        -- `await tg.__aexit__(None, None, None)` so the original exception or
+        -- live outer cancellation propagates unchanged. When `body_exc` is
+        -- present, call `await tg.__aexit__(type(body_exc), body_exc, tb)`:
         -- (a) if `tg.__aexit__` raises a bare cancellation, keep `body_exc`;
-        -- (b) if `tg.__aexit__` raises a `BaseExceptionGroup`, FIRST drop all
-        -- cancellation-class children (`_, rest = tg_exc.split(cancelled_cls)`
-        -- — handling `trio`'s `group[ValueError, Cancelled]` under a pending
-        -- outer cancellation), then unwrap and keep `body_exc` ONLY when
-        -- `rest` has exactly one top-level child and it is `body_exc` itself
-        -- or (on `trio`) a group rebuilt from `body_exc` with identical leaves
-        -- by identity; otherwise re-raise `tg_exc`. Dropping cancellation here
-        -- is safe because the outer scope remains cancelled and delivers at
-        -- its next checkpoint (or `body_exc` wins per 0018 Section 8 rows
-        -- 5-7). Therefore: a body raising `ValueError` (with or without a
-        -- pending outer cancellation) yields that exact object with
-        -- `__context__ is None`; a body raising its own `ExceptionGroup`
-        -- yields that exact object; `anyio.fail_after` outside or inside
-        -- delivers `TimeoutError`; outer `move_on_after` delivers cleanly; a
-        -- mixed `Cancelled + ValueError` from an inner task group during lease
-        -- loss strips `body_scope`'s `Cancelled` on both backends and attaches
-        -- the lease-lost note, whereas a body's own mixed group under outer
-        -- cancellation passes through unchanged.
+        -- (b) if `tg.__aexit__` raises a `BaseExceptionGroup`, drop ONLY
+        -- top-level children that are instances of `cancelled_cls`
+        -- (`[c for c in tg_exc.exceptions if not isinstance(c, cancelled_cls)]`,
+        -- NEVER `split`, which recurses into and rebuilds the body's own
+        -- group), then unwrap and keep `body_exc` ONLY when one child remains
+        -- and it is `body_exc` itself or (on `trio`) a group rebuilt from
+        -- `body_exc` with identical leaves by identity; otherwise re-raise
+        -- `tg_exc`. Dropping top-level cancellation here is safe because the
+        -- outer scope remains cancelled and delivers at its next checkpoint
+        -- (or `body_exc` wins per 0018 Section 8 rows 5-7). Therefore: a body
+        -- raising `ValueError` (with or without a pending outer cancellation)
+        -- yields that exact object with `__context__ is None`; a body raising
+        -- its own `ExceptionGroup` yields that exact object; `anyio.fail_after`
+        -- outside or inside delivers `TimeoutError`; outer `move_on_after`
+        -- delivers cleanly; a mixed `Cancelled + ValueError` from an inner
+        -- task group during lease loss strips `body_scope`'s `Cancelled` on
+        -- both backends and attaches the lease-lost note, whereas a body's own
+        -- mixed group under outer cancellation passes through unchanged.
 
     @guarantee StartupCancellationLeaksNothingAndSendsNoRelease
         -- If the caller's scope is already cancelled on entry, or if either
@@ -221,23 +226,24 @@ surface LeaseHoldLibrarySurface {
         -- `body_scope`. On every exit path (outer `try / finally` with
         -- `sys.exception()` around `body_scope.__exit__`, with NO `return`
         -- inside any `finally` so a stripped remainder raised by
-        -- `body_scope.__exit__` is never discarded), cleanup runs in the
-        -- probed order: (1) shielded block 1 cancels `renew_scope` and awaits
-        -- `renew_done.wait()`, and nothing more; (2) unshielded
-        -- `await tg.__aexit__(...)` closes the owned task group using the
-        -- probed unwrap rule; (3) inside a `finally` around `tg.__aexit__` (so
-        -- it still runs if `tg.__aexit__` raises bare outer `Cancelled` or an
-        -- unexpected group), reads `renew_error` strictly after
-        -- `renew_done.wait()`, runs shielded block 2 bounded exit `release`
-        -- outside `tg` unless skipped, and attaches secondary notes to
-        -- `body_exc`; (4) inside a wrapping `finally`, unconditionally clears
-        -- `is_held` and `_held_lease_ids` whatever `tg.__aexit__` or release
-        -- raises (including bare cancellation or `BaseException`); (5) ONLY
-        -- AFTER the outer `try / finally` completes, runs precedence
-        -- resolution. Any fatal renew failure in the shutdown window before
-        -- `_renew_loop` finishes is still recorded as `renew_error` (and
-        -- `409 lease_not_active` / `403 lease_not_yours` persists
-        -- `ended_on_service = True` in both the body and shutdown windows).
+        -- `body_scope.__exit__` is never discarded), ONE tracking-rollback
+        -- `try / finally` wraps all three cleanup stages so `is_held` and
+        -- `_held_lease_ids` are unconditionally cleared whatever any stage
+        -- raises (including bare cancellation or `BaseException`): (1) shielded
+        -- block 1 cancels `renew_scope` and awaits `renew_done.wait()`, and
+        -- nothing more; (2) unshielded `await tg.__aexit__(...)` closes the
+        -- owned task group (`(None, None, None)` when `body_exc` is `None`,
+        -- otherwise with the probed top-level unwrap rule); (3) inside a
+        -- `finally` around `tg.__aexit__` (so it still runs if `tg.__aexit__`
+        -- raises bare outer `Cancelled` or an unexpected group), reads
+        -- `renew_error` strictly after `renew_done.wait()`, runs shielded
+        -- block 2 bounded exit `release` outside `tg` unless skipped, and
+        -- attaches secondary notes to `body_exc`; (4) ONLY AFTER the outer
+        -- `try / finally` completes, runs precedence resolution. Any fatal
+        -- renew failure in the shutdown window before `_renew_loop` finishes
+        -- is still recorded as `renew_error` (and `409 lease_not_active` /
+        -- `403 lease_not_yours` persists `ended_on_service = True` in both the
+        -- body and shutdown windows).
 
     @guarantee LiveHandleMutationAndInBodyRelease
         -- `hold()` operates directly on the live `Batch` or `Lease` (yielding
@@ -248,22 +254,29 @@ surface LeaseHoldLibrarySurface {
         -- `lease.pull()`; `lease.ack()` and `lease.nack()` do not take the
         -- lock. Immediately after acquiring the lock, `_renew_loop`: (a) stops
         -- cleanly without sending or recording `LeaseLostError` if the lease
-        -- is already released or ended; (b) recomputes from the current
-        -- `lease.expires_at` and clocks, releasing the lock and returning to
-        -- waiting without sending if an initial attempt is no longer due
-        -- (because `pull`, `ack`, `nack`, or explicit `renew` extended the
-        -- lease while it waited), or stopping retries without sending if
-        -- expiry has passed on a retry. Calling `lease.release()` inside the
-        -- body is allowed: on success, it stores `lease.release_result`, stops
-        -- background renewal cleanly so later body code is never cancelled
-        -- with `LeaseLostError`, and causes `__aexit__` to skip sending a
-        -- second `release`; on transient failure (other than `409`/`403`),
-        -- `lease.release_result` remains `None`, renewal continues, and exit
-        -- release still runs. Any explicit live action (`ack`, `nack`,
-        -- `renew`, `release`, `pull`) answered `409 lease_not_active` or
-        -- `403 lease_not_yours` marks `ended_on_service = True`, stops
-        -- background renewal cleanly, skips exit release, and raises the
-        -- refusal directly to the body (causing no `LeaseLostError` alone).
+        -- is already released or ended; (b) NEVER reschedules a due renew from
+        -- current clocks while `lease.expires_at` is unchanged — it returns to
+        -- waiting (resetting retries and re-anchoring) ONLY if
+        -- `lease.expires_at` strictly advanced since the wait began, otherwise
+        -- sends an initial attempt at once or checks `remaining = expiry_mono
+        -- - monotonic()` on a retry and stops cleanly if `remaining <= 0`.
+        -- After EVERY background attempt finishes (success or failure),
+        -- `_renew_loop` re-checks `ended_on_service` and `release_result !=
+        -- None` before recording any loss or cancelling `body_scope`; if
+        -- either is set (e.g. an unlocked `ack()`/`nack()` got `409`/`403`
+        -- while renew was in flight), it stops cleanly with no
+        -- `LeaseLostError` and does not cancel the body. Calling
+        -- `lease.release()` inside the body is allowed (rejected before wire
+        -- with `InvalidArgumentError` if already released or ended): on
+        -- success, it stores `lease.release_result`, stops background renewal
+        -- cleanly, and causes `__aexit__` to skip sending a second `release`;
+        -- on transient failure (other than `409`/`403`), `lease.release_result`
+        -- stays unchanged (`None`), renewal continues, and exit release still
+        -- runs. Any explicit live action (`ack`, `nack`, `renew`, `release`,
+        -- `pull`) answered `409 lease_not_active` or `403 lease_not_yours`
+        -- marks `ended_on_service = True`, stops background renewal cleanly,
+        -- skips exit release, and raises the refusal directly to the body
+        -- (causing no `LeaseLostError` alone).
 
     @guarantee ExpiresAtDrivenCadenceAndClockSkewLimits
         -- Entering `hold()` sends NO immediate `renew` request when estimated
@@ -271,17 +284,18 @@ surface LeaseHoldLibrarySurface {
         -- `config.min_renew_gap_seconds` (`1.0` s); when estimated remaining
         -- time is `<= 1.0` s (near or past expiry), `hold()` renews at once.
         -- Stored `lease.expires_at` is rising-only (a strictly smaller reply
-        -- never moves it back or shortens a wait). After every successful
-        -- background renew, the schedule `(expiry_mono, desired_mono)` is
-        -- recomputed from the current `lease.expires_at` and current clocks
-        -- EVEN WHEN the reply equals `lease.expires_at`, preventing 1 s
-        -- hammering on equal-expiry replies. Any `ack`, `nack`, `pull`, or
-        -- explicit `renew` reply that strictly advances `lease.expires_at`
-        -- recomputes the schedule and cancels the per-wait cancel scope to
-        -- restart the countdown immediately. Consecutive background renews
-        -- obey a `config.min_renew_gap_seconds` (`1.0` s) minimum gap.
-        -- Upstream decision 0026 caveats apply (anchored monotonic service
-        -- clock carrying startup wall-clock error and falling behind wall time
+        -- never moves it back or shortens a wait). The schedule `(expiry_mono,
+        -- desired_mono)` is anchored on entry, re-anchored ONLY when
+        -- `lease.expires_at` strictly advances (from `ack`, `nack`, `pull`, or
+        -- explicit `renew`, cancelling the per-wait cancel scope to restart
+        -- the countdown immediately) or after every successful background
+        -- renew (EVEN WHEN the reply equals `lease.expires_at`, preventing 1 s
+        -- hammering on equal-expiry replies), and NEVER re-anchored merely
+        -- because lock acquisition crossed a due time while `lease.expires_at`
+        -- stayed unchanged. Consecutive background renews obey a
+        -- `config.min_renew_gap_seconds` (`1.0` s) minimum gap. Upstream
+        -- decision 0026 caveats apply (anchored monotonic service clock
+        -- carrying startup wall-clock error and falling behind wall time
         -- across a host suspend), with two known limits (decision 0021):
         -- (1) a service clock more than one TTL ahead of the client loses the
         -- lease; (2) a service clock more than one TTL behind renews once per
@@ -293,23 +307,22 @@ surface LeaseHoldLibrarySurface {
     @guarantee RetryUntilEstimatedExpiryAndFatalRule
         -- At every retry decision point (after failure, checking backoff
         -- cutoff, immediately after waking from backoff, and immediately AFTER
-        -- acquiring the per-object lock before entering `move_on_after`), the
-        -- helper derives `expiry_mono` from the current anchored
-        -- `lease.expires_at`, so an extension from `ack`, `nack`, `pull`, or
-        -- explicit `renew` arriving while an attempt was in flight, during
-        -- backoff, or while waiting for the lock counts immediately (resetting
-        -- retries and resuming normal half-remaining pacing if
-        -- `lease.expires_at` advanced). The per-object lock is ALWAYS acquired
-        -- OUTSIDE `anyio.move_on_after` so lock wait time never triggers a
-        -- spurious attempt timeout. `anyio.move_on_after` is NEVER called with
-        -- a bound `<= 0`: the initial attempt (once still due after acquiring
-        -- the lock) always uses full private
+        -- acquiring the per-object lock before entering `move_on_after`), if
+        -- `lease.expires_at` strictly advanced (from `ack`, `nack`, `pull`, or
+        -- explicit `renew`), the helper resets retries, re-anchors from the
+        -- new `lease.expires_at`, and resumes normal half-remaining pacing;
+        -- otherwise it uses the current anchored `expiry_mono` without
+        -- re-anchoring. The per-object lock is ALWAYS acquired OUTSIDE
+        -- `anyio.move_on_after` so lock wait time never triggers a spurious
+        -- attempt timeout. `anyio.move_on_after` is NEVER called with a bound
+        -- `<= 0`: an initial due attempt (when `lease.expires_at` has not
+        -- advanced) always uses full private
         -- `config.renew_attempt_timeout_seconds` (`10.0` s, so a late renew on
         -- an already-past lease can succeed before sweep); retry attempts
-        -- recompute `remaining = expiry_mono - monotonic()` after acquiring
-        -- the lock, stop immediately if `remaining <= 0`, and otherwise bound
-        -- the attempt with `min(10.0, remaining) > 0`. Exceeding an attempt
-        -- bound turns it into a retryable `TransportTimeoutError`
+        -- compute `remaining = expiry_mono - monotonic()` after acquiring the
+        -- lock, stop immediately if `remaining <= 0`, and otherwise bound the
+        -- attempt with `min(10.0, remaining) > 0`. Exceeding an attempt bound
+        -- turns it into a retryable `TransportTimeoutError`
         -- (`__cause__ = None`). Background renewal retries ONLY
         -- `TransportError` (including `TransportTimeoutError`) and
         -- `RequestTimeoutError` (`408`) with private exponential backoff
@@ -321,10 +334,12 @@ surface LeaseHoldLibrarySurface {
         -- including `LeaseNotActiveError`, `LeaseNotYoursError`,
         -- `BadRequestError`, `BodyTooLargeError`, `NotReadyError`,
         -- `ProtocolError`, `ClientClosedError` (ruling 2026-12-12), and any
-        -- foreign `Exception` — is fatal immediately. On fatal failure or
-        -- retry stop, records `LeaseLostError` whose `cause` is always the
-        -- last real attempt exception, cancels only `body_scope`, and stops
-        -- renewal.
+        -- foreign `Exception` — is fatal immediately. After every attempt, if
+        -- `ended_on_service` or `release_result != None` is already set, stop
+        -- cleanly with no `LeaseLostError` and without cancelling `body_scope`;
+        -- otherwise on fatal failure or retry stop, record `LeaseLostError`
+        -- whose `cause` is always the last real attempt exception, cancel only
+        -- `body_scope`, and stop renewal.
 
     @guarantee GuardedCauseClassNameAndChaining
         -- Round 5 ruling (2026-12-17, decision 0021): `LeaseLostError` formats
