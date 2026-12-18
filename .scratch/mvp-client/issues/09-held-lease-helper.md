@@ -33,7 +33,7 @@ One fact about the server's clock comes from upstream decision 0026 ("Open point
 
 **Blocked by:** 07 (Renew and release). If decision 0018 has the helper offer ack or nack on what it yields, ticket 06 blocks this ticket too. Ticket 01's hand-back flags that, and the maintainer adds the edge here and in the README.
 
-**Status:** rework implemented and verified offline; ready for rework hand-back review and manager gates (`just check`, `just snapshots`, `just spec-gate`, and four fail-then-pass mutations). The sections after "Rework" record the first design, which PR #25 implemented and which the rework replaces. Keep them as history; the rework criteria below are what count now.
+**Status:** done (rework). It was implemented test-first, design-reviewed three times and hand-back-reviewed five times. At `c697732`, the manager's gates pass and all eight fail-then-pass mutations are killed. PR #25 waits for the maintainer's merge, which is the sign-off. The sections after "Rework" record the first design, which PR #25 first implemented and which the rework replaces. Keep them as history; the rework criteria below are what count now.
 
 ## Rework (maintainer ruling 2026-12-17)
 
@@ -192,10 +192,10 @@ Each criterion is a test on both backends.
   - the frozen-dataclass rows for `Batch` and `Lease`;
   - the `pull` method name;
   - the statement that `expires_at` is not comparable with the local wall clock. 0021 keeps the 0026 caveats about wall-clock error at start and suspends, and adds the skew limits above. Do not edit 0018 or 0019. Update the decisions index, the `AGENTS.md` concurrency rule and implemented list, and `README.md`.
-- [x] Spec first: rewrite `docs/specs/helper.allium` for `hold()`, and add `consumer_id` and the lease methods to the client spec. `just spec-gate` stays green (`scripts/spec_gate.py` passed locally; `just spec-gate`: `MANAGER TO RUN`).
+- [x] Spec first: rewrite `docs/specs/helper.allium` for `hold()`, and add `consumer_id` and the lease methods to the client spec. `just spec-gate` stays green (inside `just check` at `c697732`: `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`).
 - [x] `__all__`, `tests/test_api.py`, `scripts/wheel_smoke.py`, the `tests/test_refusals.py` allow-list and `tach.toml` all match the new surface, and ticket 08's names stay.
 - [x] `tests/test_structured_concurrency.py`: narrow the `create_task_group` rule to allow exactly the `hold()` site, with positive and negative controls. Leave `tests/conftest.py`'s both-backends audit alone.
-- [ ] Update snapshots only with `just snapshots`. `just check` passes. (`MANAGER TO RUN` — builder ran the recipe's two snapshot commands and all offline checks; manager runs `just snapshots` and `just check`.)
+- [x] Update snapshots only with `just snapshots`. `just check` passes. At `c697732`, the manager's `just snapshots` left no diff, and `just check` passed with all steps green, 2942 tests and 98.04% coverage.
 - [x] In the hand-back, propose a follow-up ticket: client-side tracking of consumers and outstanding leases. It would warn about or refuse a second `acquire_lease` for a consumer that already holds a live lease in this process, because another task pulling for the same consumer can lose or delay work. The maintainer asked for this, as a follow-up.
 - [x] Commit the spec, the decision and a rework test plan (`### Rework test plan` below this section) first, then stop for the manager's `design` review.
 
@@ -210,7 +210,7 @@ Each criterion is a test on both backends.
   - [`docs/specs/lease.allium`](../../../docs/specs/lease.allium): renamed `PachinkoClient.pull` -> `PachinkoClient.acquire_lease` (CLI command stays `pull`); added `consumer_id` and `release_result` to live `Batch` and `Lease`; added `LiveBatchSurface` and `LiveLeaseSurface` with guarded check-order rules (`RejectUnbound*Action` when `session = null`, `RejectInvalid*Action` only when bound to an open client), N8 `isinstance`-before-membership and unmutated `HeldRecord` snapshots, per-object lock on `renew()`/`release()`/`pull()`, `Release*` and `Observe*ActionConfirmedEnded` guarded on `release_result = null and not ended_on_service` for `pull` and `release` (N5, N6), pre-wire guard on released/ended `pull()` and `release()`, and the 2026-12-18 `lease.pull()` workaround (`LeaseLostError` + best-effort shielded bounded unwanted-lease release).
   - [`docs/specs/client.allium`](../../../docs/specs/client.allium): added `PachinkoClient.held_lease_ids` and `@guarantee ClientHeldLeaseTracking`, updated `ExactPublicLibrarySurface` (45 exports, no new error classes), `StructuredConcurrencyOnAnyio`, `SuppliedHttpClientRules`, `NoAutomaticRouteRetries`, `UniformRefusalDecoder`, and `FailClosedProtocolAndTransportMapping`.
   - [`docs/specs/settle.allium`](../../../docs/specs/settle.allium) and [`docs/specs/renew_release.allium`](../../../docs/specs/renew_release.allium): aligned clock semantics and `hold()` comments with decision 0021.
-  - Local `uv run --frozen python scripts/spec_gate.py`: `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`. `just spec-gate`: `MANAGER TO RUN`.
+  - Local `uv run --frozen python scripts/spec_gate.py`: `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`. `just spec-gate`: passed inside the manager's `just check` at `c697732` (see the rework hand-back).
 
 #### Design review resolutions (`0f883dd4ba44b8c80a26ee7fef1cb26918deaf8f`, `c3b4f28e84fdf4dd3559305b65692fedb38451e7`, `ae426be18941ac58b873701d596387e52f603f7b` -> `196f751ae0d27e7d75f449aad2555d1391eca1f9`)
 
@@ -263,7 +263,7 @@ Every async test runs on both `asyncio` and `trio` through the shared `anyio_bac
 #### Inline snapshots (decision 0020) and fail-then-pass plan (Phase 2)
 
 - Representative error tests (`LeaseLostError`, `LeaseReleaseError`, `InvalidArgumentError`, `ClientClosedError`) include `snapshot(error_view(err))` beside assertions, populated only via `just snapshots` (or its exact two commands when `just` is unavailable, then verified by manager's `just snapshots`). Root `--help` snapshots in `tests/test_cli.py` stay untouched.
-- **Fail-then-pass mutations (`MANAGER TO RUN` in Phase 2):**
+- **Fail-then-pass mutations (run by the manager; results in the rework hand-back under "Rework fail-then-pass mutations"):**
   1. Unshield only Shielded block 2 (`with anyio.CancelScope(shield=False):` around exit release outside `tg`) -> fails `test_outer_cancellation_runs_shielded_release_and_propagates` on both backends.
   2. Swallow fatal renew error in `_record_renew_loss` -> fails `test_renew_fatal_lease_not_active_cancels_body_skips_release_and_raises_lease_lost` on both backends (bounded by 2 s watchdog, no hang).
   3. Remove delayed shield (`self._renew_scope.shield = True` -> `pass`) -> fails `test_delayed_shield_keeps_renewing_while_body_drains_under_outer_cancellation` on both backends (bounded by 2 s watchdog, no hang).
@@ -425,6 +425,8 @@ Rework of PR #25 per the 2026-12-17 and 2026-12-18 maintainer rulings, [decision
 | Rework hand-back 3 | `N2` | Neon | Minor | Spec and Decision 0021 drift on integer-ms arithmetic, 100-year expiry cap, and 1-day per-sleep bound | Fixed in this fix commit: recorded `max_sleep_seconds` (`86400.0`) and `max_estimated_remaining_ms` (`3153600000000`) in `docs/specs/helper.allium` `config` and updated `ExpiresAtDrivenCadenceAndClockSkewLimits` plus `docs/decisions/0021-live-leases-and-hold.md` Section 4 |
 | Rework hand-back 4 (`12c5fe6c73246b2e87166236c5310825dd8ef0be`) | — | Astra, Neon | — | Scoped re-review of A1/N1/N2 fix commit | Clean (no findings) |
 | Rework mutation run (`12c5fe6c73246b2e87166236c5310825dd8ef0be`) | `M-wait` | Manager | Minor (test) | With `_update_expires_at` no longer calling `self._cancel_active_wait()`, `test_ack_nack_pull_and_renew_push_out_next_background_renew` hung on `clock.wait_started(2)` instead of failing | Fixed in this test-only commit (no `src/` change): wrapped `test_ack_nack_pull_and_renew_push_out_next_background_renew` and all 11 other previously unbounded `clock.wait_started`/`clock.step`/event-wait tests in `tests/test_hold_lease.py` with `anyio.fail_after(WATCHDOG_BOUND_S)` (`2.0` s); verified the `_cancel_active_wait()` mutation fails cleanly on both `asyncio` and `trio` within seconds without hanging (`359 passed` on `tests/test_hold_lease.py`) |
+| Rework hand-back 5 (`c69773257347b678cf48aa3ac6eac8ddd0c5b5a3`) | `A1` | Astra | Minor | The manager's prompt said nothing outside tests changed, but the commit also edits this ticket | Rebutted: the ticket edit is the hand-back row and evidence the triage asked for; no `src/`, spec or decision file changed |
+| Rework hand-back 5 | — | Neon | — | Scoped review of the test-only watchdog commit | Clean (no findings) |
 
 #### Rework hand-back review triage (Astra and Neon at `a46d488`)
 
@@ -478,37 +480,55 @@ At `aba7e65`, `just snapshots` made no change and `just check` passed with 2936 
   - `uv run --frozen pytest tests/test_hold_lease.py` (with `inline-snapshot` enabled): `359 passed` (0 snapshot diffs)
   - `uv run --frozen pytest --inline-snapshot=disable` across all 33 non-`just` test files (including `tests/test_hold_lease.py`, `tests/test_api.py`, `tests/test_refusals.py`, `tests/test_structured_concurrency.py`, all route/CLI/Pact/wheel-smoke suites): `2823 passed, 4 skipped` (and `10 passed` non-`just` cases in `tests/test_specs.py`; 72/72 planned rework test names present verbatim plus hand-back regression tests; `git diff origin/main -- tests/test_cli.py` empty)
   - Offline combined line + branch coverage over `src/pachinko_client` (`coverage run` + `coverage report --rcfile=.coveragerc`, 95% floor, across the 33 non-`just` test files): `TOTAL 1629 stmts, 21 miss, 410 branches, 17 brpart -> 98.04%` (`_types.py` 98.98%, `_client.py` 98.28%, `_hold_lease.py` 95.21%, `_codecs.py`/`_errors.py`/`_refusals.py`/`__init__.py` 100.00%, `cli.py` 99.70%)
-- **Manager gates (`MANAGER TO RUN`):**
-  - `just snapshots`: `MANAGER TO RUN`
-  - `just spec-gate`: `MANAGER TO RUN`
-  - `just check`: `MANAGER TO RUN`
+- **Manager gates at `c69773257347b678cf48aa3ac6eac8ddd0c5b5a3`** (`main` at `27a3ee3` is already merged in, so no further merge was needed):
+  - `just snapshots`: exit 0, and `git status --short` was empty afterwards (no snapshot diff).
+  - `just spec-gate` (a step of `just check`): `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`.
+  - `just check`: exit 0, every step passed (secret-scan, lock-check, py-lint, py-typecheck, boundaries, lint, spec-gate, coverage, wheel-smoke); `2942 passed`; coverage `TOTAL 1629 21 410 17 98.04%`; worktree unchanged.
+  - Earlier rework heads, each with `just snapshots` leaving no diff:
+    - `0f883dd`, `c3b4f28`, `ae426be` and `2a60ca7`: `just check` passed.
+    - `5490cf1` (milestone 1): `just check` failed only on the 95% coverage floor (90.50%), as expected before `hold()` and its tests landed.
+    - `52ede797d596704efd1ed3540d0352370c51fb40` and `a46d488`: 2898 passed, 97.92%.
+    - `0f6b1b4`: 2928 passed, 98.03%.
+    - `aba7e65`: 2936 passed, 98.03%.
+    - `12c5fe6`: 2942 passed, 98.04%.
 
-##### Rework fail-then-pass mutations (`MANAGER TO RUN`)
+##### Rework fail-then-pass mutations (manager, at `c69773257347b678cf48aa3ac6eac8ddd0c5b5a3`)
+
+Each mutation was applied by a script to the exact line given, its target tests were run, the file was restored, and the tests were run again. Every focused `-k` run exits 1, the passing ones included, because the both-backends audit in `tests/conftest.py` reports each deselected test as "did not execute". So the outcome lines are the evidence, not the exit codes. Two-test runs are one test on each backend, and eight-test runs are parametrised cases on each backend. At `12c5fe6`, the mutation now listed as 8 hung on an unbounded wait instead of failing. `c697732` bounded the waits, and the re-run below kills all eight.
 
 1. **Rework Mutation 1 — unshield only Shielded block 2 (`src/pachinko_client/_hold_lease.py:854`):**
    - Change `with anyio.CancelScope(shield=True):` on line 854 to `with anyio.CancelScope(shield=False):` (leaving Shielded block 1 on line 827 shielded).
    - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_outer_cancellation_runs_shielded_release_and_propagates` (fails on both `asyncio` and `trio` because `_checkpointing_release` awaits `anyio.lowlevel.checkpoint()`; passes on revert).
-   - Output: `MANAGER TO RUN`
+   - Output: `2 failed, 357 deselected in 0.75s` mutated; `2 passed, 357 deselected in 0.65s` reverted (KILLED on asyncio and trio).
 2. **Rework Mutation 2 — swallow fatal renew error (`src/pachinko_client/_hold_lease.py:471-482`):**
    - Replace the body of `_LeaseHoldContextManager._record_renew_loss` (lines 473–482) with `del cause` / `return`.
    - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_renew_fatal_lease_not_active_cancels_body_skips_release_and_raises_lease_lost` (fails on both `asyncio` and `trio` via the 2 s watchdog without hanging; passes on revert).
-   - Output: `MANAGER TO RUN`
+   - Output: `2 failed, 357 deselected in 4.70s` mutated (the 2 s watchdog ends each run); `2 passed, 357 deselected in 0.68s` reverted (KILLED on asyncio and trio).
 3. **Rework Mutation 3 — remove delayed shield (`src/pachinko_client/_hold_lease.py:781`):**
    - Replace `self._renew_scope.shield = True` on line 781 with `pass`.
    - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_delayed_shield_keeps_renewing_while_body_drains_under_outer_cancellation` (fails on both `asyncio` and `trio` via the 2 s watchdog without hanging; passes on revert).
-   - Output: `MANAGER TO RUN`
+   - Output: `2 failed, 357 deselected in 4.78s` mutated (watchdog); `2 passed, 357 deselected in 0.64s` reverted (KILLED on asyncio and trio).
 4. **Rework Mutation 4 — simplify `_safe_cause_class_name` to `str(...)` (`src/pachinko_client/_hold_lease.py:46`):**
    - Replace `name = str.__str__(_TYPE_NAME_DESCRIPTOR.__get__(type(cause)))` on line 46 with `name = str(_TYPE_NAME_DESCRIPTOR.__get__(type(cause)))`.
    - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_safe_cause_class_name_rejects_hostile_str_subclass_and_fails_if_simplified_to_str` (fails with `RuntimeError: simplified str(name) must fail here`; passes on revert).
-   - Output: `MANAGER TO RUN`
+   - Output: `1 failed, 358 deselected in 0.72s` mutated; `1 passed, 358 deselected in 0.64s` reverted (KILLED; a synchronous test, so it runs once).
 5. **Rework Mutation 5 (A3=N2) — unshield unwanted-lease release (`src/pachinko_client/_hold_lease.py:394`):**
    - Change `with anyio.CancelScope(shield=True):` on line 394 to `with anyio.CancelScope(shield=False):`.
    - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_live_pull_different_lease_id_unwanted_release_runs_shielded_under_outer_cancel` (fails all 8 cases across `asyncio`/`trio` x `batch`/`lease` x `completes`/`times-out`; passes on revert).
-   - Output: `MANAGER TO RUN`
+   - Output: `8 failed, 351 deselected in 0.98s` mutated; `8 passed, 351 deselected in 0.85s` reverted (KILLED on asyncio and trio).
 6. **Rework Mutation 6 (N3) — remove late-cancellation `checkpoint_if_cancelled()` (`src/pachinko_client/_hold_lease.py:705`):**
    - Replace `await anyio.lowlevel.checkpoint_if_cancelled()` on line 705 with `pass`.
    - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_late_outer_cancel_during_shielded_release_delivers_cancel_across_rows_1_to_4` (fails all 8 cases across `asyncio`/`trio` x rows 1–4; passes on revert).
-   - Output: `MANAGER TO RUN`
+   - Output: `8 failed, 351 deselected in 0.93s` mutated; `8 passed, 351 deselected in 0.75s` reverted (KILLED on asyncio and trio).
+
+7. **Rework Mutation 7 (manager) — disable the task-group unwrap (`src/pachinko_client/_hold_lease.py:331`):**
+   - Replace `return len(remaining) == 1 and _is_rebuilt_body_group(remaining[0], body_exc)` with `return False`, so the helper's task-group group would reach the caller.
+   - Target tests: `-k "test_body_exception_returns_exact_object_with_no_context_and_runs_release or test_body_exception_group_returns_exact_same_object or test_body_own_mixed_group_under_outer_cancellation_returns_unchanged or test_outer_cancel_pending_when_body_raises_delivers_body_exc_then_outer_cancel"`.
+   - Output: `8 failed, 351 deselected in 0.81s` mutated; `8 passed, 351 deselected in 0.65s` reverted (KILLED on asyncio and trio).
+8. **Rework Mutation 8 (manager) — a fresher `expires_at` no longer restarts the countdown (`src/pachinko_client/_types.py:406`):**
+   - Remove `self._cancel_active_wait()` from `_update_expires_at`.
+   - Target test: `-k test_ack_nack_pull_and_renew_push_out_next_background_renew`.
+   - Output at `12c5fe6`: the test hung, killed at 180 s; fixed by `c697732`. At `c69773257347b678cf48aa3ac6eac8ddd0c5b5a3`: `2 failed, 357 deselected in 4.84s` mutated; `2 passed, 357 deselected in 0.65s` reverted (KILLED on asyncio and trio).
 
 #### Rework wire facts, spec amendments, and known limits
 
@@ -972,3 +992,21 @@ Authoritative upstream pin: `BiscuitBin/pachinko`, branch `quint-spec`, commit `
 - **Builder:** remote Antigravity `agy --remote-agent --model gemini-4-neon-xhigh` (maintainer ruling 2026-12-11 for this design-heavy ticket); no other model was used. Its first launch stopped at "Do you trust the contents of this project?" with Yes preselected, and the manager accepted it with Enter, as the manager brief allows. The builder cloned the repository and pushed only `ticket/09-held-lease-helper` (checked with `git ls-remote origin` at its first push).
 - **Probes the manager ran before handing designs over:** the inner-task-group versus explicit mixed `BaseExceptionGroup` behaviour of `body_scope.__exit__` on both backends (design re-review A2-1/N2-1); `sys.exception()` inside `finally` returning the propagating exception, including inside an outer handler, on Python 3.11, 3.12, 3.13, 3.14 and 3.15 (the `__aexit__` restructure in HN2); the guarded f-string for HB2-A1; and every hostile cause from HB3 against both constructors at the final commit.
 - **Ending the hostile-cause rounds:** three review rounds (HA1, HB2-A1, HB3) each found a more contrived exception that could break formatting of the cause into the error message. The manager ended it structurally (HB3): the messages no longer render the cause, which stays on `.cause` and `__cause__`. Decision 0018 requires only that `cause` is the original instance, never a string; it says nothing about message text. A hostile `str` subclass passed as the caller's own `consumer_id` is left as caller misuse (see Risks).
+- **Rework (maintainer rulings 2026-12-17 and 2026-12-18).** The notes above describe the first design. Since then:
+  - **Rulings.** The maintainer reworked PR #25 before merge:
+    - live `Batch` and `Lease` objects with `hold()`, `lease.pull(limit)`, and `client.pull` renamed `acquire_lease`;
+    - no `LeaseEndedError`. A pull answered under a different lease releases that lease and raises `LeaseLostError`.
+
+    At the maintainer's request, the manager opened [BiscuitBin/pachinko#115](https://github.com/BiscuitBin/pachinko/issues/115) asking for a pull fenced by lease id. The maintainer also asked for a follow-up ticket on client-side tracking of consumers and outstanding leases (see the proposal above).
+  - **The cause in messages is restored.** Round 5, ruled 2026-12-17, reverses the "Ending the hostile-cause rounds" note above. The messages again name the cause, but only its class, through `_safe_cause_class_name`. The manager probed that helper on Python 3.11–3.15 against every earlier hostile cause, plus newline, ANSI-escape and very long names, before handing it over.
+  - **Probes before hand-over.** The manager ran these on Python 3.11–3.15 with anyio 4.16.0 and trio 0.35.0, on both backends:
+    - the library-owned task group and its unwrap rule, in 14 scenarios;
+    - exiting a task group inside a later shield (it raises `RuntimeError` on both backends: M1);
+    - a pending outer cancellation when the body raises (trio gives `group[ValueError, Cancelled]`: M2);
+    - `split` against top-level filtering (`split` leaks the helper's group: M3);
+    - the renew schedule under clock skew and short TTLs, simulated over 30 minutes;
+    - a live frozen dataclass bound through a Protocol, checked under mypy.
+  - **Design reviews stopped at three.** Each design round found narrower faults that tests could pin down. After the third, the manager sent the builder straight to implementation, and the hand-back reviews of the code took over: five rounds, the last two clean apart from one rebutted wording note.
+  - **Review runs.** Every Neon run used the no-shell form. One Neon run (hand-back 2) exited 3 with an empty review after a service-side `NOT_FOUND (code 404)`, not a denied command. The manager moved its log aside and re-ran it once, as the README says, and the re-run wrote a review. Child runs renamed the Rex session several times, and the manager restored `pclient-mvp-09-held-lease-helper` after each.
+  - **Mutation exit codes.** Focused `pytest -k` runs exit 1 even when every selected test passes, because the `tests/conftest.py` both-backends audit reports deselected tests as not executed. The mutation evidence reads the outcome lines instead, and the audit was left alone.
+  - **Untracked file.** A maintainer sketch file, `foo.py`, untracked and not valid Python, would have failed `ruff check .`. The manager deleted it at the maintainer's request.
