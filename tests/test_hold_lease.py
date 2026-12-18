@@ -697,8 +697,34 @@ cause| None
 """)
 
 
+class _UnformattableMessage(str):
+    """`str` subclass whose `__format__` raises (HB2-A1 repro)."""
+
+    __slots__ = ()
+
+    def __format__(self, format_spec: str) -> str:
+        """Always fail when formatted."""
+        del format_spec
+        msg = "format failed"
+        raise ValueError(msg)
+
+
+class _HookError(Exception):
+    """Exception whose `__str__` returns a `str` subclass with a raising `__format__`."""
+
+    def __str__(self) -> str:
+        return _UnformattableMessage("hook failed")
+
+
+def _make_hostile_cause(case: str) -> tuple[Exception, str]:
+    """Return `(cause, expected_substring)` for an HA1 / HB2-A1 hostile-cause test case."""
+    if case == "huge-int":
+        return ValueError(10**5000), "ValueError: <unprintable>"
+    return _HookError(), "_HookError: hook failed"
+
+
 def test_lease_lost_and_release_error_format_unprintable_causes_defensively() -> None:
-    """HA1c: unprintable causes never raise in `LeaseLostError` or `LeaseReleaseError`."""
+    """HA1c & HB2-A1: unprintable/unformattable causes never raise in error constructors."""
 
     class _BrokenStrError(Exception):
         def __str__(self) -> str:
@@ -709,31 +735,51 @@ def test_lease_lost_and_release_error_format_unprintable_causes_defensively() ->
             msg = "broken __repr__"
             raise RuntimeError(msg)
 
+    class _BrokenFormatError(Exception):
+        def __format__(self, format_spec: str) -> str:
+            del format_spec
+            msg = "broken __format__"
+            raise ValueError(msg)
+
     lease_id = LeaseId(VALID_UUIDV7)
-    for unprintable in (ValueError(10**5000), _BrokenStrError()):
-        lost = LeaseLostError(lease_id, "consumer-1", unprintable)
-        assert lost.cause is unprintable
-        assert type(unprintable).__name__ in str(lost)
-        assert "<unprintable>" in str(lost)
+    cases: tuple[tuple[Exception, str], ...] = (
+        (ValueError(10**5000), "ValueError: <unprintable>"),
+        (_BrokenStrError(), "_BrokenStrError: <unprintable>"),
+        (_BrokenFormatError(), "_BrokenFormatError: <unprintable>"),
+        (_HookError(), "_HookError: hook failed"),
+    )
+    for cause, expected in cases:
+        lost = LeaseLostError(lease_id, "consumer-1", cause)
+        assert lost.cause is cause
+        assert type(lost.detail) is str
+        assert expected in str(lost)
 
-        rel = LeaseReleaseError(lease_id, "consumer-1", unprintable, timed_out=False)
-        assert rel.cause is unprintable
+        rel = LeaseReleaseError(lease_id, "consumer-1", cause, timed_out=False)
+        assert rel.cause is cause
         assert rel.timed_out is False
-        assert type(unprintable).__name__ in str(rel)
-        assert "<unprintable>" in str(rel)
+        assert type(rel.detail) is str
+        assert expected in str(rel)
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("huge-int", id="huge-int-value-error"),
+        pytest.param("hook-error", id="hook-str-subclass-format-error"),
+    ],
+)
 async def test_unprintable_cause_in_renew_sleep_never_escapes_into_task_group(
     respx2_router: respx2.MockRouter,
+    case: str,
 ) -> None:
-    """HA1a: `policy.sleep` raising `ValueError(10**5000)` stays in helper; siblings keep going."""
+    """HA1a & HB2-A1: hostile `policy.sleep` errors stay in helper; siblings keep running."""
     respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
         HTTPStatus.OK,
         json={"pocket": "queued", "lease_id": VALID_UUIDV7},
     )
-    huge_sleep_exc = ValueError(10**5000)
+    sleep_exc, expected_text = _make_hostile_cause(case)
     fake_sleep = _FakeSleep()
-    fake_sleep.fail_on(0, huge_sleep_exc, sync=False)
+    fake_sleep.fail_on(0, sleep_exc, sync=False)
     body_gate = anyio.Event()
     sibling_stop = anyio.Event()
     sibling_ticks = 0
@@ -776,25 +822,33 @@ async def test_unprintable_cause_in_renew_sleep_never_escapes_into_task_group(
         sibling_stop.set()
 
     assert not wd.fired
-    assert lost_info.value.cause is huge_sleep_exc
-    assert lost_info.value.__cause__ is huge_sleep_exc
-    assert "ValueError" in str(lost_info.value)
-    assert "<unprintable>" in str(lost_info.value)
+    assert lost_info.value.cause is sleep_exc
+    assert lost_info.value.__cause__ is sleep_exc
+    assert type(lost_info.value.detail) is str
+    assert expected_text in str(lost_info.value)
     assert tasks_after == tasks_before
     assert ticks_after_exit > ticks_at_exit
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("huge-int", id="huge-int-value-error"),
+        pytest.param("hook-error", id="hook-str-subclass-format-error"),
+    ],
+)
 async def test_unprintable_cause_in_exit_release_never_replaces_body_exc(
     respx2_router: respx2.MockRouter,
+    case: str,
 ) -> None:
-    """HA1b: exit release raising `ValueError(10**5000)` leaves `body_exc` intact with a note."""
-    huge_release_exc = ValueError(10**5000)
+    """HA1b & HB2-A1: hostile exit-release errors leave `body_exc` intact with a release note."""
+    release_exc, expected_text = _make_hostile_cause(case)
 
-    def _release_raises_unprintable(_request: httpx2.Request) -> httpx2.Response:
-        raise huge_release_exc
+    def _release_raises_hostile(_request: httpx2.Request) -> httpx2.Response:
+        raise release_exc
 
     respx2_router.post(f"{BASE_URL}/leases/{OTHER_UUIDV7}/release").mock(
-        side_effect=_release_raises_unprintable,
+        side_effect=_release_raises_hostile,
     )
     fake_sleep = _FakeSleep()
     body_sentinel = RuntimeError("body error must survive")
@@ -823,8 +877,7 @@ async def test_unprintable_cause_in_exit_release_never_replaces_body_exc(
     notes = getattr(body_sentinel, "__notes__", [])
     assert len(notes) == 1
     assert "LeaseReleaseError" in notes[0]
-    assert "ValueError" in notes[0]
-    assert "<unprintable>" in notes[0]
+    assert expected_text in notes[0]
 
 
 async def test_hold_lease_call_is_plain_def_and_raises_nothing_until_aenter() -> None:

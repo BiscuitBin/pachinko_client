@@ -27,13 +27,12 @@ from pachinko_client._types import ReleaseResult, RenewResult
 
 
 def _format_exception_cause(cause: Exception) -> str:
-    """Format `cause` for error detail strings without raising from `str(cause)`."""
+    """Format `cause` for error detail strings without raising from `str` or `__format__`."""
     type_name = type(cause).__name__
     try:
-        rendered = str(cause)
-    except Exception:  # noqa: BLE001 -- arbitrary Exception.__str__() may raise any Exception (HA1).
+        return f"{type_name}: {cause}"
+    except Exception:  # noqa: BLE001 -- arbitrary cause __str__/__format__ may raise any Exception (HA1, HB2-A1).
         return f"{type_name}: <unprintable>"
-    return f"{type_name}: {rendered}"
 
 
 def _reconstruct_lease_lost_error(
