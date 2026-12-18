@@ -436,11 +436,12 @@ async def test_hold_entry_far_expiry_sends_no_immediate_renew(
             kind=kind,
             expires_at=_ms(BASE_WALL_S + TTL_300_S),
         )
-        async with obj.hold() as held:
-            assert held is obj
-            await clock.wait_started(1)
-            assert clock.delays == [pytest.approx(150.0)]
-            assert renew_route.call_count == 0
+        with anyio.fail_after(WATCHDOG_BOUND_S):
+            async with obj.hold() as held:
+                assert held is obj
+                await clock.wait_started(1)
+                assert clock.delays == [pytest.approx(150.0)]
+                assert renew_route.call_count == 0
 
     assert renew_route.call_count == 0
     assert release_route.call_count == 1
@@ -479,13 +480,14 @@ async def test_hold_entry_near_or_past_expiry_renews_at_once(
             kind=kind,
             expires_at=_ms(BASE_WALL_S + remaining_s),
         )
-        async with obj.hold():
-            await renewed_event.wait()
-            await clock.wait_started(1)
-            assert renew_route.call_count == 1
-            assert obj.expires_at == renewed_at
-            # First sleep happened AFTER the immediate renew, paced to half of 300 s.
-            assert clock.delays == [pytest.approx(150.0)]
+        with anyio.fail_after(WATCHDOG_BOUND_S):
+            async with obj.hold():
+                await renewed_event.wait()
+                await clock.wait_started(1)
+                assert renew_route.call_count == 1
+                assert obj.expires_at == renewed_at
+                # First sleep happened AFTER the immediate renew, paced to half of 300 s.
+                assert clock.delays == [pytest.approx(150.0)]
 
     assert release_route.call_count == 1
     assert obj.release_result == ReleaseResult(
@@ -529,9 +531,10 @@ async def test_recovered_lease_from_get_lease_holds_directly_without_renew_first
         recovered = await client.get_lease(CONSUMER_ID)
         assert isinstance(recovered, Lease)
         # No manual client.renew() needed before lease.hold().
-        async with recovered.hold():
-            await renew_done.wait()
-            assert recovered.expires_at == renewed_at
+        with anyio.fail_after(WATCHDOG_BOUND_S):
+            async with recovered.hold():
+                await renew_done.wait()
+                assert recovered.expires_at == renewed_at
 
     assert renew_route.call_count == 1
     assert release_route.call_count == 1
@@ -592,10 +595,11 @@ async def test_hold_renews_at_half_remaining_across_ttls_and_clock_skew(
             kind="batch",
             expires_at=_service_expiry(),
         )
-        async with batch.hold():
-            await clock.step(1)
-            await clock.step(2)
-            await clock.wait_started(3)
+        with anyio.fail_after(WATCHDOG_BOUND_S):
+            async with batch.hold():
+                await clock.step(1)
+                await clock.step(2)
+                await clock.wait_started(3)
 
     assert clock.delays[:2] == [
         pytest.approx(expected_first_delay),
@@ -683,11 +687,12 @@ async def test_equal_expires_at_reply_recomputes_schedule_without_hammering(
             kind="batch",
             expires_at=fixed_expiry,
         )
-        async with batch.hold():
-            # Sleep 1: 150 s -> renew replies equal expiry -> remaining is 150 s -> Sleep 2: 75 s
-            await clock.step(1)
-            await clock.step(2)
-            await clock.wait_started(3)
+        with anyio.fail_after(WATCHDOG_BOUND_S):
+            async with batch.hold():
+                # Sleep 1 (150 s) -> equal-expiry renew -> 150 s left -> Sleep 2 (75 s).
+                await clock.step(1)
+                await clock.step(2)
+                await clock.wait_started(3)
 
     assert clock.delays == [
         pytest.approx(150.0),
@@ -756,35 +761,36 @@ async def test_ack_nack_pull_and_renew_push_out_next_background_renew(
         batch = await client.acquire_lease(CONSUMER_ID, 2)
         assert isinstance(batch, Batch)
 
-        async with batch.hold():
-            # Initial sleep #1 scheduled for 150 s.
-            await clock.wait_started(1)
-            assert clock.delays[0] == pytest.approx(150.0)
+        with anyio.fail_after(WATCHDOG_BOUND_S):
+            async with batch.hold():
+                # Initial sleep #1 scheduled for 150 s.
+                await clock.wait_started(1)
+                assert clock.delays[0] == pytest.approx(150.0)
 
-            # Ack every 20 s restarts wait_scope without any background renew.
-            clock.advance(20.0)
-            await batch.ack(batch.records[0])
-            await clock.wait_started(2)
-            assert clock.delays[1] == pytest.approx(150.0)
+                # Ack every 20 s restarts wait_scope without any background renew.
+                clock.advance(20.0)
+                await batch.ack(batch.records[0])
+                await clock.wait_started(2)
+                assert clock.delays[1] == pytest.approx(150.0)
 
-            # Nack 20 s later restarts wait_scope again.
-            clock.advance(20.0)
-            await batch.nack(batch.records[1])
-            await clock.wait_started(3)
-            assert clock.delays[2] == pytest.approx(150.0)
+                # Nack 20 s later restarts wait_scope again.
+                clock.advance(20.0)
+                await batch.nack(batch.records[1])
+                await clock.wait_started(3)
+                assert clock.delays[2] == pytest.approx(150.0)
 
-            # Continuation pull returning +360 s restarts wait_scope to 180 s.
-            clock.advance(20.0)
-            more = await batch.pull(1)
-            assert len(more) == 1
-            await clock.wait_started(4)
-            assert clock.delays[3] == pytest.approx(180.0)
+                # Continuation pull returning +360 s restarts wait_scope to 180 s.
+                clock.advance(20.0)
+                more = await batch.pull(1)
+                assert len(more) == 1
+                await clock.wait_started(4)
+                assert clock.delays[3] == pytest.approx(180.0)
 
-            # Explicit renew() advancing further restarts wait_scope too.
-            clock.advance(100.0)
-            await batch.renew()
-            await clock.wait_started(5)
-            assert clock.delays[4] == pytest.approx(150.0)
+                # Explicit renew() advancing further restarts wait_scope too.
+                clock.advance(100.0)
+                await batch.renew()
+                await clock.wait_started(5)
+                assert clock.delays[4] == pytest.approx(150.0)
 
     # Only the 1 explicit renew() ran; zero background renews occurred!
     assert renew_route.call_count == 1
@@ -814,11 +820,12 @@ async def test_hold_enforces_one_second_minimum_renew_gap(
             kind="batch",
             expires_at=_ms(BASE_WALL_S + 0.4),
         )
-        async with batch.hold():
-            # Entry renews immediately, then subsequent sleeps are clamped to 1.0 s.
-            await clock.step(1)
-            await clock.step(2)
-            await clock.wait_started(3)
+        with anyio.fail_after(WATCHDOG_BOUND_S):
+            async with batch.hold():
+                # Entry renews immediately, then subsequent sleeps are clamped to 1.0 s.
+                await clock.step(1)
+                await clock.step(2)
+                await clock.wait_started(3)
 
     assert renew_route.call_count == THREE_RENEWS
     assert clock.delays == [
@@ -923,15 +930,16 @@ async def test_stale_expires_at_reply_never_moves_expiry_backward_or_shortens_wa
             hold_router,
             expires_at=initial_expiry,
         )
-        async with batch.hold():
-            await clock.wait_started(1)
-            mark = await batch.ack(batch.records[0])
-            assert mark == MarkResult(expires_at=stale_expiry)
-            assert batch.expires_at == initial_expiry
-            await anyio.lowlevel.checkpoint()
-            # Original 150 s sleep was NOT cancelled or shortened.
-            assert len(clock.delays) == 1
-            assert clock.delays == [pytest.approx(150.0)]
+        with anyio.fail_after(WATCHDOG_BOUND_S):
+            async with batch.hold():
+                await clock.wait_started(1)
+                mark = await batch.ack(batch.records[0])
+                assert mark == MarkResult(expires_at=stale_expiry)
+                assert batch.expires_at == initial_expiry
+                await anyio.lowlevel.checkpoint()
+                # Original 150 s sleep was NOT cancelled or shortened.
+                assert len(clock.delays) == 1
+                assert clock.delays == [pytest.approx(150.0)]
 
 
 @pytest.mark.parametrize("kind", ["batch", "lease"])
@@ -1214,12 +1222,13 @@ async def test_normal_return_renews_and_releases_exactly_once_for_batch_and_leas
             expires_at=_ms(BASE_WALL_S + TTL_300_S),
             base_url=prefixed_url,
         )
-        async with obj.hold() as held:
-            assert held is obj
-            assert held.release_result is None
-            await clock.step(1)
-            await clock.wait_started(2)
-            assert held.expires_at == renewed_at
+        with anyio.fail_after(WATCHDOG_BOUND_S):
+            async with obj.hold() as held:
+                assert held is obj
+                assert held.release_result is None
+                await clock.step(1)
+                await clock.wait_started(2)
+                assert held.expires_at == renewed_at
         return obj
 
     if use_supplied:
@@ -1263,14 +1272,15 @@ async def test_body_calling_lease_release_skips_exit_release_and_stops_renewal(
             kind="batch",
             expires_at=_ms(BASE_WALL_S + TTL_300_S),
         )
-        async with batch.hold():
-            await clock.wait_started(1)
-            rel = await batch.release()
-            assert rel == ReleaseResult(pocket=PocketFate.QUEUED, lease_id=LeaseId(LEASE_V7))
-            assert batch.release_result == rel
-            # Post-release body work runs cleanly without LeaseLostError.
-            clock.advance(500.0)
-            await anyio.lowlevel.checkpoint()
+        with anyio.fail_after(WATCHDOG_BOUND_S):
+            async with batch.hold():
+                await clock.wait_started(1)
+                rel = await batch.release()
+                assert rel == ReleaseResult(pocket=PocketFate.QUEUED, lease_id=LeaseId(LEASE_V7))
+                assert batch.release_result == rel
+                # Post-release body work runs cleanly without LeaseLostError.
+                clock.advance(500.0)
+                await anyio.lowlevel.checkpoint()
 
     assert renew_route.call_count == 0
     assert release_route.call_count == 1
@@ -1308,15 +1318,16 @@ async def test_failed_in_body_release_leaves_release_result_none_and_keeps_renew
             kind="batch",
             expires_at=_ms(BASE_WALL_S + TTL_300_S),
         )
-        async with batch.hold():
-            await clock.wait_started(1)
-            with pytest.raises(NotReadyError):
-                await batch.release()
-            assert batch.release_result is None
-            # Background renewal keeps running after transient release failure.
-            await clock.step(1)
-            await clock.wait_started(2)
-            assert batch.expires_at == renewed_at
+        with anyio.fail_after(WATCHDOG_BOUND_S):
+            async with batch.hold():
+                await clock.wait_started(1)
+                with pytest.raises(NotReadyError):
+                    await batch.release()
+                assert batch.release_result is None
+                # Background renewal keeps running after transient release failure.
+                await clock.step(1)
+                await clock.wait_started(2)
+                assert batch.expires_at == renewed_at
 
     assert renew_route.call_count == 1
     assert release_route.call_count == TWO_CALLS
@@ -5042,13 +5053,14 @@ async def test_explicit_live_actions_409_403_inside_hold_mark_ended_skip_exit_re
         assert isinstance(raw, Batch)
 
         # Body catches the refusal and returns normally -> hold() exits normally, release skipped!
-        async with raw.hold():
-            await clock.wait_started(1)
-            with pytest.raises(expected_cls):
-                await _call_explicit_action(raw, action)
-            # Advance virtual clock: background renewal stopped cleanly and never cancels body.
-            clock.advance(500.0)
-            await anyio.lowlevel.checkpoint()
+        with anyio.fail_after(WATCHDOG_BOUND_S):
+            async with raw.hold():
+                await clock.wait_started(1)
+                with pytest.raises(expected_cls):
+                    await _call_explicit_action(raw, action)
+                # Advance virtual clock: background renewal stopped cleanly and never cancels body.
+                clock.advance(500.0)
+                await anyio.lowlevel.checkpoint()
 
         assert raw.release_result is None
         expected_rel_calls = 1 if action == "release" else 0
