@@ -320,6 +320,33 @@ The reviews ran on 2026-12-17 and 2026-12-18. Both reviewers exited 0 and wrote 
   - a second `create_task_group` call, including an aliased one, inside `_hold_lease.py` as a negative control.
 - **Flagged points 2, 3 and 5:** accepted. **Flagged point 4** (yielding `self`) is accepted with the A2 lock fix.
 
+### Rework design review triage, fix round (Astra and Neon at `c3b4f28`)
+
+Both reviewers exited 0 and wrote a review, and the worktree was unchanged; Neon used the no-shell form. M is the manager's finding, A is Astra's and N is Neon's. Every finding is accepted. Fix the decision, the specs and the rework test plan, then stop for a third design review.
+
+- **M2 = N1 (blocker): a pending outer cancellation leaks a group or replaces the body's error.** The manager probed it on Python 3.11 and 3.15: when the body raises while an outer cancellation is pending, `tg.__aexit__(ValueError)` raises `group[ValueError]` on asyncio but `group[ValueError, Cancelled]` on trio.
+  - Before the unwrap check, drop the cancellation-class children.
+  - Accept the group when exactly one child remains and it is the body exception, or trio's rebuilt group of it (same leaves by identity). Keep the body exception.
+  - If `tg.__aexit__` raises a bare cancellation while there is a body exception, keep the body exception too.
+  - Dropping the cancellation is safe. The outer scope is still cancelled and delivers again at its next checkpoint; if none comes, the body exception wins, as 0018 §8 rows 5–7 say.
+  - The manager ran this rule in all 14 scenarios on Python 3.11–3.15, on both backends, and every one gave the expected result.
+  - Add two tests:
+    - The body cancels an outer scope and then raises `ValueError`. The caller gets that same `ValueError`, the release ran, and the outer scope delivers afterwards.
+    - The same, but the body returns. The outer scope catches the cancellation, and nothing after the block runs.
+- **N2 (blocker): step 4 runs inside the `finally`.** A `return` inside `finally` discards the exception in flight, so the stripped remainder from `body_scope.__exit__` would be lost. Run step 4, the precedence resolution, after the outer `try`/`finally` completes, as the current `_hold_lease.py` does.
+- **N3 (major): tracking rollback is not in a `finally`.** In `__aenter__` and in `__aexit__`, clear `is_held` and `_held_lease_ids` in a `finally` that runs whatever `tg.__aexit__` or the release raises, including a bare cancellation or a `BaseException`.
+- **A1 = N4 (major): the lock protocol.**
+  - The renew loop takes the lock outside `move_on_after(attempt_bound)`, so waiting for the lock is never counted as an attempt timeout.
+  - After acquiring the lock, it recomputes from the current `expires_at`. If the attempt is no longer due (a `pull`, `ack` or `nack` extended the lease while it waited), it releases the lock and goes back to waiting without sending.
+  - On a retry, it recomputes the time left to expiry after acquiring the lock, and stops if the expiry has passed.
+  - Add tests for a `release()` or `pull()` that holds the lock longer than the attempt bound, and for a `pull()` that extends `expires_at` while the renew loop waits for the lock (no renew is sent at once).
+- **A2 = N5 (major): the formal check order.** Guard `RejectInvalidBatchAction` and `RejectInvalidLeaseAction` in `lease.allium` the same way `helper.allium` now does. Split the unbound rejection from the argument and state rejection, and fire the latter only on a bound object with an open client. They must not overlap `UseUnenteredOrClosedClient` or `UseClientWithClosedSuppliedTransport`.
+- **N6 (major): explicit lease actions.**
+  - Explicit `lease.renew()` takes the lock, as `release()` and `pull()` do.
+  - Any explicit lease action (`ack`, `nack`, `renew`, `release`, `pull`) answered `409 lease_not_active` or `403 lease_not_yours` marks the object ended, stops background renewal cleanly and skips the exit release, then raises the refusal to the body. The body observed the end itself, so this alone causes no `LeaseLostError`.
+  - `PrecedenceNormalBodyExit` and `ExitHoldNormalSuccess` cover a normal exit with `release_result = None` after any such observed end.
+- **N7 (minor): test-plan gaps.** Fill all three: outer cancellation during the exit after a body exception (M2 above), the lock tests above, and explicit `renew()`/`release()` answered 409 or 403 inside `hold()`.
+
 ## Behaviour
 
 Each criterion is a test on both backends.
