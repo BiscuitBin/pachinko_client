@@ -27,10 +27,12 @@ enum PocketFate {
 -- Entities
 ------------------------------------------------------------
 
--- Return type of `PachinkoClient.renew` (`RenewResult`, ticket 07; kept
--- distinct from `MarkResult`). `expires_at` is milliseconds since the Unix
--- epoch on the service's anchored monotonic clock (upstream decision 0026; not
--- comparable with local wall time).
+-- Return type of `PachinkoClient.renew` and live `Batch`/`Lease` `.renew()`
+-- (`RenewResult`, ticket 07; kept distinct from `MarkResult`). `expires_at` is
+-- milliseconds since the Unix epoch on the service's anchored monotonic clock
+-- (upstream decision 0026: carries startup wall-clock error and falls behind
+-- wall time across a host suspend; see decision 0021 for `hold()`'s
+-- clock-skew bounds).
 entity RenewResult {
     expires_at: Integer
 
@@ -39,9 +41,10 @@ entity RenewResult {
     }
 }
 
--- Return type of `PachinkoClient.release` (`ReleaseResult`, ticket 07; also
--- exposed on `helper/HeldLease.release_result` in ticket 09). Post-T51 wire
--- replies carry both `pocket` and the ended `lease_id`.
+-- Return type of `PachinkoClient.release` and live `Batch`/`Lease` `.release()`
+-- (`ReleaseResult`, ticket 07; also exposed on `lease/Batch.release_result`
+-- and `lease/Lease.release_result` per decision 0021). Post-T51 wire replies
+-- carry both `pocket` and the ended `lease_id`.
 entity ReleaseResult {
     pocket: PocketFate
     lease_id: wire/LeaseId
@@ -123,8 +126,8 @@ surface RenewReleaseLibrarySurface {
         -- JSON fails closed with `ProtocolError`. Retrying after `408` or
         -- transport failure is safe because `renew` is fenced to `lease_id`
         -- (never retried automatically by `renew` itself; bounded retry lives
-        -- only in `hold_lease`). A late renew applied before the service
-        -- sweeps the lapse succeeds.
+        -- only in `Batch.hold()` / `Lease.hold()` per decision 0021). A late
+        -- renew applied before the service sweeps the lapse succeeds.
 
     @guarantee ReleaseWireContract
         -- `PachinkoClient.release(lease_id, consumer_id) -> ReleaseResult`

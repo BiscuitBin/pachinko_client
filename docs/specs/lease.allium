@@ -1,15 +1,19 @@
 -- allium: 3
 
--- Pull and lease-read specification (`POST /consumers/{consumer_id}/pull` and
--- `GET /consumers/{consumer_id}/lease`) for the `pachinko_client` library and
--- `pachinko-client` CLI (decision 0018).
+-- Acquire-lease (`POST /consumers/{consumer_id}/pull`), lease-read
+-- (`GET /consumers/{consumer_id}/lease`), and live `Batch`/`Lease` method
+-- specification for the `pachinko_client` library and `pachinko-client` CLI
+-- (decisions 0018 and 0021).
 --
--- AHEAD-OF-IMPLEMENTATION NOTE: `LeaseLibrarySurface`, `PullWireSurface`,
--- `LeaseReadWireSurface`, and `LeaseCliSurface` are specified ahead of
--- implementation and are implemented in ticket 05. Ticket 10 removes this note.
+-- AHEAD-OF-IMPLEMENTATION NOTE: Live `Batch`/`Lease` attributes (`consumer_id`,
+-- `release_result`), `PachinkoClient.acquire_lease`, live lease methods, and
+-- `LeaseEndedError` (decision 0021) are specified ahead of rework
+-- implementation in ticket 09. Ticket 10 removes this note.
 
 use "./wire.allium" as wire
 use "./client.allium" as client
+use "./settle.allium" as settle
+use "./renew_release.allium" as renew_release
 
 ------------------------------------------------------------
 -- Enumerations
@@ -25,16 +29,17 @@ enum Mark {
 -- Value Types
 ------------------------------------------------------------
 
--- One record handed out by `PachinkoClient.pull` (`PulledRecord`, ticket 05).
--- Carries no mark.
+-- One record handed out by `PachinkoClient.acquire_lease` or `Batch.pull`
+-- (`PulledRecord`, ticket 05). Carries no mark.
 value PulledRecord {
     record_key: String
     rank: Integer
     payload: wire/PayloadBytes
 }
 
--- One record in a lease's held set returned by `PachinkoClient.get_lease`
--- (`HeldRecord`, ticket 05), at the rank and payload it was handed out with.
+-- One record in a lease's held set returned by `PachinkoClient.get_lease` or
+-- appended by `Lease.pull` (`HeldRecord`, ticket 05), at the rank and payload
+-- it was handed out with.
 value HeldRecord {
     record_key: String
     rank: Integer
@@ -42,23 +47,41 @@ value HeldRecord {
     mark: Mark
 }
 
--- Data reply of `PachinkoClient.pull` when no queued pocket is available
--- (`NoPocket()`, ticket 05; carries no fields).
+-- Data reply of `PachinkoClient.acquire_lease` when no queued pocket is
+-- available (`NoPocket()`, ticket 05; carries no fields).
 value NoPocket {}
 
 ------------------------------------------------------------
 -- Entities
 ------------------------------------------------------------
 
--- Non-error batch reply of `PachinkoClient.pull` (`Batch`, ticket 05).
--- `expires_at` is milliseconds since the Unix epoch on the service's anchored
--- monotonic clock (upstream decision 0026; not comparable with local wall
--- time).
+-- Live non-error batch reply of `PachinkoClient.acquire_lease` (`Batch`,
+-- decisions 0018 Section 5 and 0021). Bound to the `PachinkoClient` that
+-- created it (or unbound when constructed directly as a value). `expires_at`
+-- is milliseconds since the Unix epoch on the service's anchored monotonic
+-- clock (upstream decision 0026: carries startup wall-clock error and falls
+-- behind wall time across a host suspend; see decision 0021 for `hold()`'s
+-- clock-skew bounds) and rises monotonically on `ack`, `nack`, `pull`, and
+-- `renew` replies. Only `lease_id`, `consumer_id`, `pocket_key`, `expires_at`,
+-- `records`, and `release_result` are public data attributes (and participate
+-- in `==` and `repr`); `session` and `ended_on_service` are internal
+-- modelling-only fields.
 entity Batch {
+    -- Public read-only data attributes:
     lease_id: wire/LeaseId
+    consumer_id: String
     pocket_key: String
     expires_at: Integer
     records: List<PulledRecord>
+    release_result: renew_release/ReleaseResult?
+
+    -- Internal modelling-only state fields:
+    session: client/PachinkoClient?
+    ended_on_service: Boolean
+
+    invariant NonEmptyBatchConsumerId {
+        consumer_id != ""
+    }
 
     invariant NonNegativeBatchExpiry {
         expires_at >= 0
@@ -67,11 +90,15 @@ entity Batch {
     invariant ValidBatchRecordRanks {
         records.all(r => r.rank >= wire/config.min_rank and r.rank <= wire/config.max_rank)
     }
+
+    invariant BatchReleaseResultMatchesLeaseId {
+        release_result != null implies release_result.lease_id = lease_id
+    }
 }
 
--- Discriminated return type of `PachinkoClient.pull` (`PullResult = Batch | NoPocket`,
--- ticket 05), leaving room to add `NothingClaimed` additively when upstream
--- T46 lands.
+-- Discriminated return type of `PachinkoClient.acquire_lease`
+-- (`PullResult = Batch | NoPocket`, ticket 05), leaving room to add
+-- `NothingClaimed` additively when upstream T46 lands.
 entity PullResult {
     result_kind: has_batch | has_no_pocket
     batch: Batch?
@@ -86,13 +113,27 @@ entity PullResult {
     }
 }
 
--- Active lease snapshot returned by `PachinkoClient.get_lease` (`Lease`,
--- ticket 05; `get_lease` returns `Lease | None`).
+-- Live active lease returned by `PachinkoClient.get_lease` (`Lease`,
+-- decisions 0018 Section 5 and 0021; `get_lease` returns `Lease | None`).
+-- Shares one private base with `Batch`, with the same read-only public
+-- attributes, equality/`repr` rules, monotonic `expires_at` updates, and
+-- delegated live methods.
 entity Lease {
+    -- Public read-only data attributes:
     lease_id: wire/LeaseId
+    consumer_id: String
     pocket_key: String
     expires_at: Integer
     records: List<HeldRecord>
+    release_result: renew_release/ReleaseResult?
+
+    -- Internal modelling-only state fields:
+    session: client/PachinkoClient?
+    ended_on_service: Boolean
+
+    invariant NonEmptyLeaseConsumerId {
+        consumer_id != ""
+    }
 
     invariant NonNegativeLeaseExpiry {
         expires_at >= 0
@@ -101,9 +142,34 @@ entity Lease {
     invariant ValidLeaseRecordRanks {
         records.all(r => r.rank >= wire/config.min_rank and r.rank <= wire/config.max_rank)
     }
+
+    invariant LeaseReleaseResultMatchesLeaseId {
+        release_result != null implies release_result.lease_id = lease_id
+    }
 }
 
--- In-flight `POST /consumers/{consumer_id}/pull` call.
+-- Raised by `Batch.pull(limit)` or `Lease.pull(limit)` when the service
+-- answers with a different `lease_id` or `no_pocket`, proving the held lease
+-- has already ended (`LeaseEndedError`, direct subclass of `wire/PachinkoError`,
+-- decision 0021; flagged for Phase 1 design review). When the reply carried a
+-- different `lease_id`, `new_batch` holds that newly claimed live `Batch` bound
+-- to the same `PachinkoClient` so it is never dropped silently; when the reply
+-- was `no_pocket`, `new_batch` is `null`.
+entity LeaseEndedError {
+    lease_id: wire/LeaseId
+    consumer_id: String
+    new_batch: Batch?
+
+    invariant NonEmptyEndedConsumerId {
+        consumer_id != ""
+    }
+
+    invariant NewBatchHasDifferentLeaseId {
+        new_batch != null implies new_batch.lease_id != lease_id
+    }
+}
+
+-- In-flight `POST /consumers/{consumer_id}/pull` call from `acquire_lease`.
 entity PullCall {
     session: client/PachinkoClient
     consumer_id: String
@@ -162,17 +228,18 @@ surface LeaseLibrarySurface {
         session.base_url
 
     provides:
-        CallPull(caller, session, consumer_id, limit)
+        CallAcquireLease(caller, session, consumer_id, limit)
             when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
-        RejectInvalidPullInput(caller, session, detail)
+        RejectInvalidAcquireLeaseInput(caller, session, detail)
             when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         CallGetLease(caller, session, consumer_id)
             when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         RejectInvalidGetLeaseInput(caller, session, detail)
             when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
 
-    @guarantee PullWireContract
-        -- `PachinkoClient.pull(consumer_id, limit) -> PullResult` sends
+    @guarantee AcquireLeaseWireContract
+        -- `PachinkoClient.acquire_lease(consumer_id, limit) -> PullResult`
+        -- (renamed from `PachinkoClient.pull` per decision 0021) sends
         -- `POST /consumers/{consumer_id}/pull` with exact JSON body
         -- `{"limit": <int>}` and no extra fields. `consumer_id` is a non-empty
         -- strict-UTF-8 string percent-encoded as a path segment; `limit` is an
@@ -183,35 +250,39 @@ surface LeaseLibrarySurface {
         -- always sent; no numeric upper cap is applied, so values such as
         -- `2**100` are still sent). HTTP `200` with
         -- `{"outcome": "batch", "lease_id", "pocket_key", "expires_at", "records": [{"record_key", "rank", "payload"}]}`
-        -- returns `Batch` (oldest first, payloads decoded from canonical base64
-        -- to bytes, signed 64-bit ranks, shape-checked `LeaseId`, non-negative
+        -- returns a live `Batch` bound to `session` with `consumer_id` set
+        -- (oldest first, payloads decoded from canonical base64 to bytes,
+        -- signed 64-bit ranks, shape-checked `LeaseId`, non-negative
         -- `expires_at`, empty `pocket_key` and `record_key` accepted on
-        -- decode). HTTP `200` with `{"outcome": "no_pocket"}` returns
-        -- `NoPocket()` as data. An unknown `"outcome"` (including unlanded T46
-        -- `"nothing_claimed"` at pin `2df967e4149c31a71b515d55093835d84905494e`),
-        -- bad `lease_id`, bad rank, bad base64 payload, or malformed JSON fails
-        -- closed with `ProtocolError`. Documented refusals are
-        -- `400 bad_request`, `413 body_too_large`, `408 request_timeout`
-        -- (raises `PullTimeoutError` carrying `consumer_id`), and
-        -- `503 not_ready`; any refusal from the 11-row map maps to its typed
-        -- `RefusalError` through `client/WireRefusalMappingSurface` (with
-        -- `408 request_timeout` always mapping to `PullTimeoutError`). Never
-        -- retried automatically. At pin `2df967e`, `limit == 0` with no active
-        -- lease claims a queued pocket and answers an empty `Batch` (or
-        -- `NoPocket` when none is queued); under an active lease it answers an
-        -- empty `Batch` and extends the lease.
+        -- decode, `release_result = None`). HTTP `200` with
+        -- `{"outcome": "no_pocket"}` returns `NoPocket()` as data. An unknown
+        -- `"outcome"` (including unlanded T46 `"nothing_claimed"` at pin
+        -- `2df967e4149c31a71b515d55093835d84905494e`), bad `lease_id`, bad
+        -- rank, bad base64 payload, or malformed JSON fails closed with
+        -- `ProtocolError`. Documented refusals are `400 bad_request`,
+        -- `413 body_too_large`, `408 request_timeout` (raises
+        -- `PullTimeoutError` carrying `consumer_id`), and `503 not_ready`; any
+        -- refusal from the 11-row map maps to its typed `RefusalError` through
+        -- `client/WireRefusalMappingSurface` (with `408 request_timeout`
+        -- always mapping to `PullTimeoutError`). Never retried automatically.
+        -- At pin `2df967e`, `limit == 0` with no active lease claims a queued
+        -- pocket and answers an empty `Batch` (or `NoPocket` when none is
+        -- queued); under an active lease it answers an empty `Batch` and
+        -- extends the lease.
 
-    @guarantee PullRecoverFirstRule
-        -- `pull` is not safe to retry blindly: `PullTimeoutError` (`408`), any
-        -- `TransportError` or `TransportTimeoutError`, `ProtocolError` (such as
-        -- a proxy `502`/`504` after the service applied the pull, or a
-        -- malformed `200` batch body), and `ClientClosedError` (when an owned
-        -- or caller-supplied HTTP client is closed while `pull` is in flight,
-        -- per maintainer ruling R1 of 2026-12-12) may each hide an
-        -- already-granted lease and held records that are not handed out again
-        -- under that lease. Callers must call `get_lease(consumer_id)` with a
-        -- working client before pulling again. Two callers sending the same
-        -- `consumer_id` share one lease.
+    @guarantee AcquireLeaseRecoverFirstRule
+        -- `acquire_lease` (and `lease.pull`) are not safe to retry blindly:
+        -- `PullTimeoutError` (`408`), any `TransportError` or
+        -- `TransportTimeoutError`, `ProtocolError` (such as a proxy `502`/`504`
+        -- after the service applied the pull, or a malformed `200` batch
+        -- body), and `ClientClosedError` (when an owned or caller-supplied
+        -- HTTP client is closed while the request is in flight, per maintainer
+        -- ruling R1 of 2026-12-12) may each hide an already-granted lease and
+        -- held records that are not handed out again under that lease. Callers
+        -- must call `get_lease(consumer_id)` with a working client before
+        -- pulling again, and can then pass the recovered `Lease` directly into
+        -- `async with lease.hold():` without calling `renew` first (decision
+        -- 0021). Two callers sending the same `consumer_id` share one lease.
 
     @guarantee GetLeaseWireContract
         -- `PachinkoClient.get_lease(consumer_id) -> Lease | None` sends
@@ -219,12 +290,13 @@ surface LeaseLibrarySurface {
         -- (`consumer_id` non-empty strict-UTF-8, percent-encoded in the path).
         -- HTTP `200` with
         -- `{"lease_id", "pocket_key", "expires_at", "records": [{"record_key", "rank", "payload", "mark"}]}`
-        -- returns `Lease` (smallest position first, required shape-checked
-        -- `lease_id`, `mark` in `unsettled | acked | nacked`, empty
-        -- `pocket_key` and `record_key` accepted on decode). HTTP `204` with
-        -- empty body returns `None` as data for any `consumer_id`. Reading the
-        -- lease does not extend `expires_at` and mutates no state (safe to
-        -- retry after `408` or transport failure, though never automatic). HTTP
+        -- returns a live `Lease` bound to `session` with `consumer_id` set
+        -- (smallest position first, required shape-checked `lease_id`, `mark`
+        -- in `unsettled | acked | nacked`, empty `pocket_key` and `record_key`
+        -- accepted on decode, `release_result = None`). HTTP `204` with empty
+        -- body returns `None` as data for any `consumer_id`. Reading the lease
+        -- does not extend `expires_at` and mutates no state (safe to retry
+        -- after `408` or transport failure, though never automatic). HTTP
         -- `200` with empty body or missing `lease_id`, HTTP `204` with a
         -- non-empty body, unknown `mark`, invalid rank/payload/`lease_id`, or
         -- malformed JSON fails closed with `ProtocolError`. Documented
@@ -234,7 +306,136 @@ surface LeaseLibrarySurface {
         -- `client/WireRefusalMappingSurface`.
 }
 
--- Service replies observed on the wire for an in-flight pull call.
+-- Live method surface on `Batch` returned by `PachinkoClient.acquire_lease`
+-- (decision 0021). `Batch.hold()` is specified in `helper.allium`.
+surface LiveBatchSurface {
+    facing caller: client/LibraryCaller
+    context batch: Batch
+
+    exposes:
+        batch.lease_id
+        batch.consumer_id
+        batch.pocket_key
+        batch.expires_at
+        batch.records
+        batch.release_result
+
+    provides:
+        AckBatchRecord(caller, batch, record, new_expires_at)
+            when batch.session != null and batch.session.state = open
+                and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
+        NackBatchRecord(caller, batch, record, new_expires_at)
+            when batch.session != null and batch.session.state = open
+                and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
+        RenewBatch(caller, batch, new_expires_at)
+            when batch.session != null and batch.session.state = open
+                and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
+        ReleaseBatch(caller, batch, pocket)
+            when batch.session != null and batch.session.state = open
+                and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
+        PullMoreOnBatchSameLease(caller, batch, limit, returned_pocket_key, new_expires_at, new_records)
+            when batch.session != null and batch.session.state = open
+                and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
+        PullMoreOnBatchDifferentLease(caller, batch, limit, new_lease_id, new_pocket_key, new_expires_at, new_records)
+            when batch.session != null and batch.session.state = open
+                and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
+        PullMoreOnBatchNoPocket(caller, batch, limit)
+            when batch.session != null and batch.session.state = open
+                and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
+        RejectInvalidBatchAction(caller, batch, detail)
+
+    @guarantee LiveLeaseObjectsAndEquality
+        -- `Batch` and `Lease` share one private base reaching the bound
+        -- `PachinkoClient` through a private operations `Protocol` so
+        -- `_types.py` never imports `_client.py`. Both are frozen slotted
+        -- dataclasses with `repr=False, compare=False` private operations and
+        -- live-state fields, unhashable (`__hash__ = None`), and read-only to
+        -- external callers (attribute assignment raises `FrozenInstanceError`).
+        -- Equality (`==`) and `repr` cover strictly the six data attributes
+        -- (`lease_id`, `consumer_id`, `pocket_key`, `expires_at`, `records`,
+        -- `release_result`) and never the bound client or private live state.
+        -- Calling any live method on an unbound `Batch` or `Lease` raises
+        -- `InvalidArgumentError`; calling on a closed client raises
+        -- `ClientClosedError`.
+
+    @guarantee LiveLeaseDelegatedMethods
+        -- `ack(record) -> MarkResult` and `nack(record) -> MarkResult` require
+        -- `record` to be a member of `self.records` (raising
+        -- `InvalidArgumentError` before sending otherwise), delegate to
+        -- `client.ack(self.lease_id, self.consumer_id, record.record_key)` and
+        -- `client.nack(self.lease_id, self.consumer_id, record.record_key)`
+        -- (sending `{"consumer_id": ..., "record_key": ...}` with no
+        -- `pocket_key` on the wire per `http-api.md` at `2df967e`), and update
+        -- `self.expires_at` monotonically (rising only: a stale reply never
+        -- moves `expires_at` backward). `renew() -> RenewResult` delegates to
+        -- `client.renew(self.lease_id, self.consumer_id)` and updates
+        -- `self.expires_at` monotonically. `release() -> ReleaseResult`
+        -- delegates to `client.release(self.lease_id, self.consumer_id)` and
+        -- stores `self.release_result`. Every `ack`, `nack`, `pull`, or
+        -- `renew` reply that advances `self.expires_at` restarts any active
+        -- `hold()` renewal countdown.
+
+    @guarantee LiveLeasePullContinuationAndLeaseEnded
+        -- `pull(limit)` validates `limit` identically to `acquire_lease`,
+        -- sends `POST /consumers/{consumer_id}/pull` with `{"limit": limit}`,
+        -- and maps `408 request_timeout` to `PullTimeoutError(consumer_id=...)`
+        -- and other refusals/transport/protocol errors uniformly. When HTTP
+        -- `200` returns a batch with the same `lease_id`: a mismatched
+        -- `pocket_key` fails closed with `ProtocolError`; otherwise the new
+        -- records are appended to `self.records` (mapped to
+        -- `HeldRecord(..., mark=Mark.UNSETTLED)` on `Lease`), `self.expires_at`
+        -- advances monotonically (restarting any active `hold()` countdown),
+        -- and only the newly pulled records are returned. When HTTP `200`
+        -- returns a batch with a different `lease_id` or returns `no_pocket`
+        -- (flagged for Phase 1 design review per decision 0021): `self.records`
+        -- and `self.expires_at` are unchanged, `self` is marked ended on the
+        -- service (stopping any active `hold()` renewal cleanly and skipping
+        -- redundant exit `release`), and `LeaseEndedError(lease_id,
+        -- consumer_id, new_batch)` is raised with `new_batch` set to the newly
+        -- claimed live `Batch` (bound to the same client, never dropped
+        -- silently) or `None` on `no_pocket`.
+}
+
+-- Live method surface on `Lease` returned by `PachinkoClient.get_lease`
+-- (decision 0021). `Lease.hold()` is specified in `helper.allium`.
+surface LiveLeaseSurface {
+    facing caller: client/LibraryCaller
+    context active_lease: Lease
+
+    exposes:
+        active_lease.lease_id
+        active_lease.consumer_id
+        active_lease.pocket_key
+        active_lease.expires_at
+        active_lease.records
+        active_lease.release_result
+
+    provides:
+        AckLeaseRecord(caller, active_lease, record, new_expires_at)
+            when active_lease.session != null and active_lease.session.state = open
+                and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
+        NackLeaseRecord(caller, active_lease, record, new_expires_at)
+            when active_lease.session != null and active_lease.session.state = open
+                and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
+        RenewLease(caller, active_lease, new_expires_at)
+            when active_lease.session != null and active_lease.session.state = open
+                and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
+        ReleaseLease(caller, active_lease, pocket)
+            when active_lease.session != null and active_lease.session.state = open
+                and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
+        PullMoreOnLeaseSameLease(caller, active_lease, limit, returned_pocket_key, new_expires_at, new_records)
+            when active_lease.session != null and active_lease.session.state = open
+                and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
+        PullMoreOnLeaseDifferentLease(caller, active_lease, limit, new_lease_id, new_pocket_key, new_expires_at, new_records)
+            when active_lease.session != null and active_lease.session.state = open
+                and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
+        PullMoreOnLeaseNoPocket(caller, active_lease, limit)
+            when active_lease.session != null and active_lease.session.state = open
+                and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
+        RejectInvalidLeaseAction(caller, active_lease, detail)
+}
+
+-- Service replies observed on the wire for an in-flight acquire_lease call.
 surface PullWireSurface {
     facing service: wire/Service
     context call: PullCall
@@ -295,7 +496,8 @@ surface LeaseCliSurface {
 
     @guarantee PullCliCommand
         -- `pachinko-client [OPTIONS] pull CONSUMER_ID [--limit INT]` (default
-        -- `--limit 1`) prints
+        -- `--limit 1`, CLI command name stays `pull` while calling
+        -- `client.acquire_lease`) prints
         -- `{"outcome": "batch", "lease_id": "<uuid>", "pocket_key": "...", "expires_at": <int>, "records": [{"record_key": "...", "rank": <int>, "payload": "<base64>"}]}`
         -- (payloads encoded with `encode_payload`) on stdout (empty stderr) and
         -- exits `0`, or prints `{"outcome": "no_pocket"}` on stdout (empty
@@ -318,8 +520,8 @@ surface LeaseCliSurface {
 -- Rules
 ------------------------------------------------------------
 
-rule CallPull {
-    when: CallPull(caller, session, consumer_id, limit)
+rule CallAcquireLease {
+    when: CallAcquireLease(caller, session, consumer_id, limit)
     requires: session.state = open
     requires: session.owns_http_client or not session.supplied_client_closed
     requires: consumer_id != ""
@@ -333,8 +535,8 @@ rule CallPull {
     )
 }
 
-rule RejectInvalidPullInput {
-    when: RejectInvalidPullInput(caller, session, detail)
+rule RejectInvalidAcquireLeaseInput {
+    when: RejectInvalidAcquireLeaseInput(caller, session, detail)
     requires: session.state = open
     requires: session.owns_http_client or not session.supplied_client_closed
     ensures: wire/InvalidArgumentError.created(detail: detail)
@@ -348,9 +550,13 @@ rule DeliverPullBatch {
     ensures:
         let pulled_batch = Batch.created(
             lease_id: lease_id,
+            consumer_id: call.consumer_id,
             pocket_key: pocket_key,
             expires_at: expires_at,
-            records: records
+            records: records,
+            release_result: null,
+            session: call.session,
+            ended_on_service: false
         )
         let pull_result = PullResult.created(
             result_kind: has_batch,
@@ -425,9 +631,13 @@ rule DeliverLeasePresent {
     ensures:
         let active_lease = Lease.created(
             lease_id: lease_id,
+            consumer_id: call.consumer_id,
             pocket_key: pocket_key,
             expires_at: expires_at,
-            records: records
+            records: records,
+            release_result: null,
+            session: call.session,
+            ended_on_service: false
         )
         call.lease = active_lease
     ensures: call.lease_read_state = lease_returned
@@ -461,6 +671,214 @@ rule FailLeaseReadCall {
             })
         or failure.cause_kind = from_foreign_exception
     ensures: call.lease_read_state = failed
+}
+
+-- Live Batch delegated method rules (monotonic rising-only `expires_at`).
+rule AckBatchRecord {
+    when: AckBatchRecord(caller, batch, record, new_expires_at)
+    requires: batch.session != null and batch.session.state = open
+    requires: batch.session.owns_http_client or not batch.session.supplied_client_closed
+    requires: record in batch.records
+    requires: new_expires_at >= 0
+    ensures: settle/MarkResult.created(expires_at: new_expires_at)
+    ensures:
+        if new_expires_at > batch.expires_at:
+            batch.expires_at = new_expires_at
+}
+
+rule NackBatchRecord {
+    when: NackBatchRecord(caller, batch, record, new_expires_at)
+    requires: batch.session != null and batch.session.state = open
+    requires: batch.session.owns_http_client or not batch.session.supplied_client_closed
+    requires: record in batch.records
+    requires: new_expires_at >= 0
+    ensures: settle/MarkResult.created(expires_at: new_expires_at)
+    ensures:
+        if new_expires_at > batch.expires_at:
+            batch.expires_at = new_expires_at
+}
+
+rule RenewBatch {
+    when: RenewBatch(caller, batch, new_expires_at)
+    requires: batch.session != null and batch.session.state = open
+    requires: batch.session.owns_http_client or not batch.session.supplied_client_closed
+    requires: new_expires_at >= 0
+    ensures: renew_release/RenewResult.created(expires_at: new_expires_at)
+    ensures:
+        if new_expires_at > batch.expires_at:
+            batch.expires_at = new_expires_at
+}
+
+rule ReleaseBatch {
+    when: ReleaseBatch(caller, batch, pocket)
+    requires: batch.session != null and batch.session.state = open
+    requires: batch.session.owns_http_client or not batch.session.supplied_client_closed
+    ensures:
+        let rel = renew_release/ReleaseResult.created(pocket: pocket, lease_id: batch.lease_id)
+        batch.release_result = rel
+}
+
+rule PullMoreOnBatchSameLease {
+    when: PullMoreOnBatchSameLease(caller, batch, limit, returned_pocket_key, new_expires_at, new_records)
+    requires: batch.session != null and batch.session.state = open
+    requires: batch.session.owns_http_client or not batch.session.supplied_client_closed
+    requires: limit >= 0
+    requires: returned_pocket_key = batch.pocket_key
+    requires: new_expires_at >= 0
+    requires: new_records.all(r => r.rank >= wire/config.min_rank and r.rank <= wire/config.max_rank)
+    ensures: batch.records = batch.records + new_records
+    ensures:
+        if new_expires_at > batch.expires_at:
+            batch.expires_at = new_expires_at
+}
+
+rule PullMoreOnBatchDifferentLease {
+    when: PullMoreOnBatchDifferentLease(caller, batch, limit, new_lease_id, new_pocket_key, new_expires_at, new_records)
+    requires: batch.session != null and batch.session.state = open
+    requires: batch.session.owns_http_client or not batch.session.supplied_client_closed
+    requires: limit >= 0
+    requires: new_lease_id != batch.lease_id
+    requires: new_expires_at >= 0
+    requires: new_records.all(r => r.rank >= wire/config.min_rank and r.rank <= wire/config.max_rank)
+    ensures: batch.ended_on_service = true
+    ensures:
+        let replacement = Batch.created(
+            lease_id: new_lease_id,
+            consumer_id: batch.consumer_id,
+            pocket_key: new_pocket_key,
+            expires_at: new_expires_at,
+            records: new_records,
+            release_result: null,
+            session: batch.session,
+            ended_on_service: false
+        )
+        LeaseEndedError.created(
+            lease_id: batch.lease_id,
+            consumer_id: batch.consumer_id,
+            new_batch: replacement
+        )
+}
+
+rule PullMoreOnBatchNoPocket {
+    when: PullMoreOnBatchNoPocket(caller, batch, limit)
+    requires: batch.session != null and batch.session.state = open
+    requires: batch.session.owns_http_client or not batch.session.supplied_client_closed
+    requires: limit >= 0
+    ensures: batch.ended_on_service = true
+    ensures: LeaseEndedError.created(
+        lease_id: batch.lease_id,
+        consumer_id: batch.consumer_id,
+        new_batch: null
+    )
+}
+
+rule RejectInvalidBatchAction {
+    when: RejectInvalidBatchAction(caller, batch, detail)
+    ensures: wire/InvalidArgumentError.created(detail: detail)
+}
+
+-- Live Lease delegated method rules (monotonic rising-only `expires_at`).
+rule AckLeaseRecord {
+    when: AckLeaseRecord(caller, active_lease, record, new_expires_at)
+    requires: active_lease.session != null and active_lease.session.state = open
+    requires: active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed
+    requires: record in active_lease.records
+    requires: new_expires_at >= 0
+    ensures: settle/MarkResult.created(expires_at: new_expires_at)
+    ensures:
+        if new_expires_at > active_lease.expires_at:
+            active_lease.expires_at = new_expires_at
+}
+
+rule NackLeaseRecord {
+    when: NackLeaseRecord(caller, active_lease, record, new_expires_at)
+    requires: active_lease.session != null and active_lease.session.state = open
+    requires: active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed
+    requires: record in active_lease.records
+    requires: new_expires_at >= 0
+    ensures: settle/MarkResult.created(expires_at: new_expires_at)
+    ensures:
+        if new_expires_at > active_lease.expires_at:
+            active_lease.expires_at = new_expires_at
+}
+
+rule RenewLease {
+    when: RenewLease(caller, active_lease, new_expires_at)
+    requires: active_lease.session != null and active_lease.session.state = open
+    requires: active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed
+    requires: new_expires_at >= 0
+    ensures: renew_release/RenewResult.created(expires_at: new_expires_at)
+    ensures:
+        if new_expires_at > active_lease.expires_at:
+            active_lease.expires_at = new_expires_at
+}
+
+rule ReleaseLease {
+    when: ReleaseLease(caller, active_lease, pocket)
+    requires: active_lease.session != null and active_lease.session.state = open
+    requires: active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed
+    ensures:
+        let rel = renew_release/ReleaseResult.created(pocket: pocket, lease_id: active_lease.lease_id)
+        active_lease.release_result = rel
+}
+
+rule PullMoreOnLeaseSameLease {
+    when: PullMoreOnLeaseSameLease(caller, active_lease, limit, returned_pocket_key, new_expires_at, new_records)
+    requires: active_lease.session != null and active_lease.session.state = open
+    requires: active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed
+    requires: limit >= 0
+    requires: returned_pocket_key = active_lease.pocket_key
+    requires: new_expires_at >= 0
+    requires: new_records.all(r => r.rank >= wire/config.min_rank and r.rank <= wire/config.max_rank and r.mark = unsettled)
+    ensures: active_lease.records = active_lease.records + new_records
+    ensures:
+        if new_expires_at > active_lease.expires_at:
+            active_lease.expires_at = new_expires_at
+}
+
+rule PullMoreOnLeaseDifferentLease {
+    when: PullMoreOnLeaseDifferentLease(caller, active_lease, limit, new_lease_id, new_pocket_key, new_expires_at, new_records)
+    requires: active_lease.session != null and active_lease.session.state = open
+    requires: active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed
+    requires: limit >= 0
+    requires: new_lease_id != active_lease.lease_id
+    requires: new_expires_at >= 0
+    requires: new_records.all(r => r.rank >= wire/config.min_rank and r.rank <= wire/config.max_rank)
+    ensures: active_lease.ended_on_service = true
+    ensures:
+        let replacement = Batch.created(
+            lease_id: new_lease_id,
+            consumer_id: active_lease.consumer_id,
+            pocket_key: new_pocket_key,
+            expires_at: new_expires_at,
+            records: new_records,
+            release_result: null,
+            session: active_lease.session,
+            ended_on_service: false
+        )
+        LeaseEndedError.created(
+            lease_id: active_lease.lease_id,
+            consumer_id: active_lease.consumer_id,
+            new_batch: replacement
+        )
+}
+
+rule PullMoreOnLeaseNoPocket {
+    when: PullMoreOnLeaseNoPocket(caller, active_lease, limit)
+    requires: active_lease.session != null and active_lease.session.state = open
+    requires: active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed
+    requires: limit >= 0
+    ensures: active_lease.ended_on_service = true
+    ensures: LeaseEndedError.created(
+        lease_id: active_lease.lease_id,
+        consumer_id: active_lease.consumer_id,
+        new_batch: null
+    )
+}
+
+rule RejectInvalidLeaseAction {
+    when: RejectInvalidLeaseAction(caller, active_lease, detail)
+    ensures: wire/InvalidArgumentError.created(detail: detail)
 }
 
 rule RunCliPullBatch {

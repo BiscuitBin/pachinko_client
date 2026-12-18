@@ -161,16 +161,16 @@ enum WireRefusalCode {
 ------------------------------------------------------------
 
 -- Modelling-only representation of an arbitrary non-`httpx2` Python `Exception`
--- raised by a caller-supplied transport, response hook, or custom
--- `policy.sleep` (not a `pachinko_client` public export).
+-- raised by a caller-supplied transport or response hook (not a
+-- `pachinko_client` public export).
 entity ForeignException {
     type_name: String
     detail: String
 }
 
 -- Root exception hierarchy (`PachinkoError`, single inheritance, Python 3.11+,
--- decision 0018 Section 3). Because Allium has no nested sum types and no
--- `invariant` blocks inside a `variant`, the Python inheritance tree is:
+-- decisions 0018 Section 3 and 0021). Because Allium has no nested sum types
+-- and no `invariant` blocks inside a `variant`, the Python inheritance tree is:
 --   - `PachinkoError`
 --     - `ClientClosedError`
 --     - `InvalidArgumentError`
@@ -183,6 +183,7 @@ entity ForeignException {
 --         `TooManyRowsError`, `PayloadTooLargeError`, `BodyTooLargeError`,
 --         `NotReadyError`, `RequestTimeoutError`
 --         - `PullTimeoutError` (subclass of `RequestTimeoutError`, adds `consumer_id`)
+--     - `LeaseEndedError` (declared in `lease.allium`, ticket 09 rework / decision 0021, flagged for design review)
 --     - `LeaseLostError` (declared in `helper.allium`, ticket 09)
 --     - `LeaseReleaseError` (declared in `helper.allium`, ticket 09)
 entity PachinkoError {
@@ -198,7 +199,7 @@ variant InvalidArgumentError : PachinkoError {}
 variant TransportError : PachinkoError {}
 
 -- Subclass of `TransportError` in Python (client transport timeout, or
--- `renew_attempt_timeout` expiry in `hold_lease`).
+-- per-attempt renew timeout expiry in `Batch.hold()` / `Lease.hold()`).
 variant TransportTimeoutError : PachinkoError {}
 
 -- Fail-closed protocol error (`ProtocolError`, direct subclass of
@@ -215,9 +216,9 @@ variant ProtocolError : PachinkoError {
         | invalid_2xx_json | missing_required_field | wrong_json_field_type
         | unknown_enum_literal | non_empty_204_body | invalid_healthz_body
         | empty_200_lease_body | invalid_response_lease_id
-        | mismatched_release_lease_id | invalid_response_payload
-        | invalid_response_rank | negative_expires_at
-        | batch_publish_outcome_count_mismatch
+        | mismatched_release_lease_id | mismatched_pull_pocket_key
+        | invalid_response_payload | invalid_response_rank
+        | negative_expires_at | batch_publish_outcome_count_mismatch
 }
 
 -- Structured service refusal (`RefusalError`, subclass of `PachinkoError`).
@@ -349,7 +350,8 @@ variant NotReadyError : RefusalError {}
 variant RequestTimeoutError : RefusalError {}
 
 -- Subclass of `RequestTimeoutError` in Python; raised on `408 request_timeout`
--- from `pull` and carries `consumer_id` to signal recover-first semantics.
+-- from `acquire_lease` or `lease.pull` (`POST /consumers/{consumer_id}/pull`)
+-- and carries `consumer_id` to signal recover-first semantics.
 variant PullTimeoutError : RefusalError {
     consumer_id: String
 }
