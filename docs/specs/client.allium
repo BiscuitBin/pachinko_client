@@ -317,10 +317,10 @@ surface LibrarySurface {
         -- decision 0018 Section 7 as amended by decision 0021 (`hold_lease`,
         -- `HeldLease`, `LeaseHoldPolicy`, and `DEFAULT_LEASE_HOLD_POLICY`
         -- removed; `PachinkoClient.pull` renamed to `acquire_lease`;
-        -- `LeaseLostError` and `LeaseReleaseError` kept; `LeaseEndedError`
-        -- proposed and flagged for design review), and no unlisted library
-        -- operation. `tach.toml` `expose` lists strictly the public names
-        -- `pachinko_client.cli` imports at runtime.
+        -- `LeaseLostError` and `LeaseReleaseError` kept with no new exported
+        -- error types), and no unlisted library operation. `tach.toml`
+        -- `expose` lists strictly the public names `pachinko_client.cli`
+        -- imports at runtime.
 
     @guarantee StructuredConcurrencyOnAnyio
         -- All async library code uses `anyio` under structured concurrency

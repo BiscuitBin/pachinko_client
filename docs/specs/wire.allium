@@ -183,9 +183,8 @@ entity ForeignException {
 --         `TooManyRowsError`, `PayloadTooLargeError`, `BodyTooLargeError`,
 --         `NotReadyError`, `RequestTimeoutError`
 --         - `PullTimeoutError` (subclass of `RequestTimeoutError`, adds `consumer_id`)
---     - `LeaseEndedError` (declared in `lease.allium`, ticket 09 rework / decision 0021, flagged for design review)
---     - `LeaseLostError` (declared in `helper.allium`, ticket 09)
---     - `LeaseReleaseError` (declared in `helper.allium`, ticket 09)
+--     - `LeaseLostError` (declared below; raised by `lease.hold()` and `lease.pull()`, ticket 09 / decision 0021)
+--     - `LeaseReleaseError` (declared below; raised by `lease.hold()` exit release and attached on `lease.pull()` unwanted-lease cleanup, ticket 09 / decision 0021)
 entity PachinkoError {
     detail: String
     kind: ClientClosedError | InvalidArgumentError | TransportError
@@ -354,6 +353,58 @@ variant RequestTimeoutError : RefusalError {}
 -- and carries `consumer_id` to signal recover-first semantics.
 variant PullTimeoutError : RefusalError {
     consumer_id: String
+}
+
+-- Raised when background renewal inside `Batch.hold()` / `Lease.hold()` fails
+-- fatally or stops retrying at estimated expiry, or when `Batch.pull()` /
+-- `Lease.pull()` receives a different `lease_id` or `no_pocket` (direct
+-- subclass of `PachinkoError`, ticket 09 / decision 0021). `cause` carries the
+-- original `Exception` instance (never a string), chained via
+-- `raise ... from cause`. Message names the cause class safely via the guarded
+-- descriptor helper (`Lease {id} for consumer {consumer!r} was lost ({name});
+-- see the cause attribute.`).
+entity LeaseLostError {
+    lease_id: LeaseId
+    consumer_id: String
+    cause: ExceptionCause
+
+    invariant NonEmptyLostLeaseId {
+        lease_id.value != ""
+    }
+
+    invariant NonEmptyLostConsumerId {
+        consumer_id != ""
+    }
+}
+
+-- Raised when `Batch.hold()` / `Lease.hold()` exit release fails or exceeds
+-- the private release bound, or constructed as a note when `lease.pull()`'s
+-- best-effort release of an unwanted lease fails or times out (direct subclass
+-- of `PachinkoError`, ticket 09 / decision 0021). When `timed_out` is false,
+-- `cause` carries the original `Exception` instance (never a string) and its
+-- message names the cause class safely (`Exit release for lease {id} (consumer
+-- {consumer!r}) failed ({name}); see the cause attribute.`).
+entity LeaseReleaseError {
+    lease_id: LeaseId
+    consumer_id: String
+    cause: ExceptionCause?
+    timed_out: Boolean
+
+    invariant NonEmptyReleaseLeaseId {
+        lease_id.value != ""
+    }
+
+    invariant NonEmptyReleaseConsumerId {
+        consumer_id != ""
+    }
+
+    invariant TimedOutHasNoCause {
+        timed_out implies cause = null
+    }
+
+    invariant NonTimeoutHasCause {
+        not timed_out implies cause != null
+    }
 }
 
 ------------------------------------------------------------

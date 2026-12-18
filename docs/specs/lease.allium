@@ -6,9 +6,9 @@
 -- (decisions 0018 and 0021).
 --
 -- AHEAD-OF-IMPLEMENTATION NOTE: Live `Batch`/`Lease` attributes (`consumer_id`,
--- `release_result`), `PachinkoClient.acquire_lease`, live lease methods, and
--- `LeaseEndedError` (decision 0021) are specified ahead of rework
--- implementation in ticket 09. Ticket 10 removes this note.
+-- `release_result`), `PachinkoClient.acquire_lease`, and live lease methods
+-- (decision 0021) are specified ahead of rework implementation in ticket 09.
+-- Ticket 10 removes this note.
 
 use "./wire.allium" as wire
 use "./client.allium" as client
@@ -39,7 +39,8 @@ value PulledRecord {
 
 -- One record in a lease's held set returned by `PachinkoClient.get_lease` or
 -- appended by `Lease.pull` (`HeldRecord`, ticket 05), at the rank and payload
--- it was handed out with.
+-- it was handed out with. Existing `HeldRecord` snapshots in `Lease.records`
+-- are never mutated in place by `ack` or `nack`.
 value HeldRecord {
     record_key: String
     rank: Integer
@@ -145,27 +146,6 @@ entity Lease {
 
     invariant LeaseReleaseResultMatchesLeaseId {
         release_result != null implies release_result.lease_id = lease_id
-    }
-}
-
--- Raised by `Batch.pull(limit)` or `Lease.pull(limit)` when the service
--- answers with a different `lease_id` or `no_pocket`, proving the held lease
--- has already ended (`LeaseEndedError`, direct subclass of `wire/PachinkoError`,
--- decision 0021; flagged for Phase 1 design review). When the reply carried a
--- different `lease_id`, `new_batch` holds that newly claimed live `Batch` bound
--- to the same `PachinkoClient` so it is never dropped silently; when the reply
--- was `no_pocket`, `new_batch` is `null`.
-entity LeaseEndedError {
-    lease_id: wire/LeaseId
-    consumer_id: String
-    new_batch: Batch?
-
-    invariant NonEmptyEndedConsumerId {
-        consumer_id != ""
-    }
-
-    invariant NewBatchHasDifferentLeaseId {
-        new_batch != null implies new_batch.lease_id != lease_id
     }
 }
 
@@ -330,70 +310,103 @@ surface LiveBatchSurface {
         RenewBatch(caller, batch, new_expires_at)
             when batch.session != null and batch.session.state = open
                 and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
+        RenewBatchConfirmedEnded(caller, batch, refusal)
+            when batch.session != null and batch.session.state = open
+                and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
         ReleaseBatch(caller, batch, pocket)
             when batch.session != null and batch.session.state = open
                 and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
         PullMoreOnBatchSameLease(caller, batch, limit, returned_pocket_key, new_expires_at, new_records)
             when batch.session != null and batch.session.state = open
                 and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
-        PullMoreOnBatchDifferentLease(caller, batch, limit, new_lease_id, new_pocket_key, new_expires_at, new_records)
+                and batch.release_result = null and not batch.ended_on_service
+        PullMoreOnBatchDifferentLease(caller, batch, limit, new_lease_id, lost_cause, unwanted_release_failed, unwanted_release_timed_out, unwanted_release_cause?)
             when batch.session != null and batch.session.state = open
                 and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
-        PullMoreOnBatchNoPocket(caller, batch, limit)
+                and batch.release_result = null and not batch.ended_on_service
+        PullMoreOnBatchNoPocket(caller, batch, limit, lost_cause)
             when batch.session != null and batch.session.state = open
                 and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
+                and batch.release_result = null and not batch.ended_on_service
         RejectInvalidBatchAction(caller, batch, detail)
 
     @guarantee LiveLeaseObjectsAndEquality
         -- `Batch` and `Lease` share one private base reaching the bound
         -- `PachinkoClient` through a private operations `Protocol` so
-        -- `_types.py` never imports `_client.py`. Both are frozen slotted
-        -- dataclasses with `repr=False, compare=False` private operations and
-        -- live-state fields, unhashable (`__hash__ = None`), and read-only to
-        -- external callers (attribute assignment raises `FrozenInstanceError`).
+        -- `_types.py` never imports `_client.py` or `_hold_lease.py`. Both are
+        -- frozen slotted dataclasses with `repr=False, compare=False` private
+        -- operations and live-state fields (including one per-object
+        -- `anyio.Lock` serialising `release()`, `pull()`, and background renew
+        -- attempts), unhashable (`__hash__ = None`), and read-only to external
+        -- callers (attribute assignment raises `FrozenInstanceError`).
         -- Equality (`==`) and `repr` cover strictly the six data attributes
         -- (`lease_id`, `consumer_id`, `pocket_key`, `expires_at`, `records`,
         -- `release_result`) and never the bound client or private live state.
-        -- Calling any live method on an unbound `Batch` or `Lease` raises
-        -- `InvalidArgumentError`; calling on a closed client raises
-        -- `ClientClosedError`.
+        -- Every live method follows one uniform check order (matching route
+        -- methods): (1) unbound object -> `InvalidArgumentError`; (2) closed
+        -- or unentered client -> `ClientClosedError`; (3) argument and object-
+        -- state checks -> `InvalidArgumentError`.
 
     @guarantee LiveLeaseDelegatedMethods
-        -- `ack(record) -> MarkResult` and `nack(record) -> MarkResult` require
-        -- `record` to be a member of `self.records` (raising
-        -- `InvalidArgumentError` before sending otherwise), delegate to
-        -- `client.ack(self.lease_id, self.consumer_id, record.record_key)` and
-        -- `client.nack(self.lease_id, self.consumer_id, record.record_key)`
+        -- `ack(record) -> MarkResult` and `nack(record) -> MarkResult` do NOT
+        -- take the per-object lock. After the unbound and closed-client
+        -- checks, they check `isinstance(record, PulledRecord)` (on `Batch`) /
+        -- `isinstance(record, HeldRecord)` (on `Lease`) BEFORE checking
+        -- `record in self.records` (raising `InvalidArgumentError` before
+        -- sending on failure); delegate to `client.ack(self.lease_id,
+        -- self.consumer_id, record.record_key)` and `client.nack(...)`
         -- (sending `{"consumer_id": ..., "record_key": ...}` with no
-        -- `pocket_key` on the wire per `http-api.md` at `2df967e`), and update
+        -- `pocket_key` on the wire per `http-api.md` at `2df967e`); update
         -- `self.expires_at` monotonically (rising only: a stale reply never
-        -- moves `expires_at` backward). `renew() -> RenewResult` delegates to
-        -- `client.renew(self.lease_id, self.consumer_id)` and updates
-        -- `self.expires_at` monotonically. `release() -> ReleaseResult`
-        -- delegates to `client.release(self.lease_id, self.consumer_id)` and
-        -- stores `self.release_result`. Every `ack`, `nack`, `pull`, or
-        -- `renew` reply that advances `self.expires_at` restarts any active
-        -- `hold()` renewal countdown.
+        -- moves `expires_at` backward); and never mutate existing `HeldRecord`
+        -- snapshots in `Lease.records`. `renew() -> RenewResult` delegates to
+        -- `client.renew(self.lease_id, self.consumer_id)`, updates
+        -- `self.expires_at` monotonically on success, and persists
+        -- `ended_on_service = True` if answered `409 lease_not_active` or
+        -- `403 lease_not_yours`. `release() -> ReleaseResult` holds the
+        -- per-object lock for its request, delegates to `client.release(...)`,
+        -- stores `self.release_result` on success (stopping any active
+        -- `hold()` renewal cleanly), and leaves `self.release_result` as
+        -- `None` on transient failure (so renewal continues and exit release
+        -- still runs). Every `ack`, `nack`, `pull`, or `renew` reply that
+        -- strictly advances `self.expires_at` restarts any active `hold()`
+        -- renewal countdown.
 
-    @guarantee LiveLeasePullContinuationAndLeaseEnded
-        -- `pull(limit)` validates `limit` identically to `acquire_lease`,
-        -- sends `POST /consumers/{consumer_id}/pull` with `{"limit": limit}`,
-        -- and maps `408 request_timeout` to `PullTimeoutError(consumer_id=...)`
-        -- and other refusals/transport/protocol errors uniformly. When HTTP
-        -- `200` returns a batch with the same `lease_id`: a mismatched
-        -- `pocket_key` fails closed with `ProtocolError`; otherwise the new
-        -- records are appended to `self.records` (mapped to
-        -- `HeldRecord(..., mark=Mark.UNSETTLED)` on `Lease`), `self.expires_at`
-        -- advances monotonically (restarting any active `hold()` countdown),
-        -- and only the newly pulled records are returned. When HTTP `200`
-        -- returns a batch with a different `lease_id` or returns `no_pocket`
-        -- (flagged for Phase 1 design review per decision 0021): `self.records`
-        -- and `self.expires_at` are unchanged, `self` is marked ended on the
-        -- service (stopping any active `hold()` renewal cleanly and skipping
-        -- redundant exit `release`), and `LeaseEndedError(lease_id,
-        -- consumer_id, new_batch)` is raised with `new_batch` set to the newly
-        -- claimed live `Batch` (bound to the same client, never dropped
-        -- silently) or `None` on `no_pocket`.
+    @guarantee LiveLeasePullContinuationAndUnfencedWorkaround
+        -- `pull(limit)` checks unbound (`InvalidArgumentError`), then closed
+        -- client (`ClientClosedError`), then validates `limit` identically to
+        -- `acquire_lease` AND rejects an already-released (`release_result is
+        -- not None`) or already-ended (`ended_on_service`) object with
+        -- `InvalidArgumentError` before sending (because
+        -- `POST /consumers/{consumer_id}/pull` carries no `lease_id` and is
+        -- unfenced on the service — upstream `BiscuitBin/pachinko#115`). It
+        -- then acquires the per-object lock, re-checks released/ended
+        -- (`InvalidArgumentError`), and sends `POST /consumers/{consumer_id}/pull`
+        -- with `{"limit": limit}` (mapping `408` to `PullTimeoutError` and
+        -- other refusals/transport/protocol errors uniformly).
+        -- Same `lease_id`: fails closed with `ProtocolError` if `pocket_key`
+        -- mismatches; otherwise appends new records to `self.records` (mapped
+        -- to `HeldRecord(..., mark=Mark.UNSETTLED)` on `Lease`), advances
+        -- `self.expires_at` monotonically (restarting any active `hold()`
+        -- countdown), and returns only the newly pulled records.
+        -- Different `lease_id` (maintainer ruling 2026-12-18; no new error
+        -- class): leaves `self.records` and `self.expires_at` untouched, marks
+        -- `self` ended (`ended_on_service = True`, stopping any active
+        -- `hold()` renewal cleanly and skipping exit release for `self`),
+        -- immediately releases the unwanted new lease best effort inside a
+        -- shielded cancel scope bounded by the private exit-release timeout
+        -- (`5.0` s), and raises `LeaseLostError(self.lease_id,
+        -- self.consumer_id, cause)` chained `from cause` where `cause` is
+        -- `LeaseNotActiveError(status_code=409, code="lease_not_active",
+        -- message=...)` matching the refusal decoder's `409 lease_not_active`
+        -- shape; if releasing the unwanted lease fails or times out, attaches
+        -- the resulting `LeaseReleaseError` text to `LeaseLostError` via
+        -- `add_note(...)`.
+        -- `no_pocket`: leaves `self.records` and `self.expires_at` untouched,
+        -- marks `self` ended (`ended_on_service = True`, stopping any active
+        -- `hold()` renewal cleanly and skipping exit release), and raises the
+        -- same `LeaseLostError(self.lease_id, self.consumer_id, cause)`
+        -- chained `from cause` with nothing to release.
 }
 
 -- Live method surface on `Lease` returned by `PachinkoClient.get_lease`
@@ -420,18 +433,24 @@ surface LiveLeaseSurface {
         RenewLease(caller, active_lease, new_expires_at)
             when active_lease.session != null and active_lease.session.state = open
                 and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
+        RenewLeaseConfirmedEnded(caller, active_lease, refusal)
+            when active_lease.session != null and active_lease.session.state = open
+                and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
         ReleaseLease(caller, active_lease, pocket)
             when active_lease.session != null and active_lease.session.state = open
                 and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
         PullMoreOnLeaseSameLease(caller, active_lease, limit, returned_pocket_key, new_expires_at, new_records)
             when active_lease.session != null and active_lease.session.state = open
                 and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
-        PullMoreOnLeaseDifferentLease(caller, active_lease, limit, new_lease_id, new_pocket_key, new_expires_at, new_records)
+                and active_lease.release_result = null and not active_lease.ended_on_service
+        PullMoreOnLeaseDifferentLease(caller, active_lease, limit, new_lease_id, lost_cause, unwanted_release_failed, unwanted_release_timed_out, unwanted_release_cause?)
             when active_lease.session != null and active_lease.session.state = open
                 and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
-        PullMoreOnLeaseNoPocket(caller, active_lease, limit)
+                and active_lease.release_result = null and not active_lease.ended_on_service
+        PullMoreOnLeaseNoPocket(caller, active_lease, limit, lost_cause)
             when active_lease.session != null and active_lease.session.state = open
                 and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
+                and active_lease.release_result = null and not active_lease.ended_on_service
         RejectInvalidLeaseAction(caller, active_lease, detail)
 }
 
@@ -709,6 +728,14 @@ rule RenewBatch {
             batch.expires_at = new_expires_at
 }
 
+rule RenewBatchConfirmedEnded {
+    when: RenewBatchConfirmedEnded(caller, batch, refusal)
+    requires: batch.session != null and batch.session.state = open
+    requires: batch.session.owns_http_client or not batch.session.supplied_client_closed
+    requires: refusal.code in {lease_not_active, lease_not_yours}
+    ensures: batch.ended_on_service = true
+}
+
 rule ReleaseBatch {
     when: ReleaseBatch(caller, batch, pocket)
     requires: batch.session != null and batch.session.state = open
@@ -722,6 +749,7 @@ rule PullMoreOnBatchSameLease {
     when: PullMoreOnBatchSameLease(caller, batch, limit, returned_pocket_key, new_expires_at, new_records)
     requires: batch.session != null and batch.session.state = open
     requires: batch.session.owns_http_client or not batch.session.supplied_client_closed
+    requires: batch.release_result = null and not batch.ended_on_service
     requires: limit >= 0
     requires: returned_pocket_key = batch.pocket_key
     requires: new_expires_at >= 0
@@ -732,43 +760,51 @@ rule PullMoreOnBatchSameLease {
             batch.expires_at = new_expires_at
 }
 
+-- Unfenced pull workaround (`BiscuitBin/pachinko#115`): different `lease_id`
+-- releases the unwanted lease best effort (constructing a `LeaseReleaseError`
+-- note if that release fails or times out), marks `batch.ended_on_service =
+-- true`, and raises `LeaseLostError` with `LeaseNotActiveError` (`409
+-- lease_not_active`) cause.
 rule PullMoreOnBatchDifferentLease {
-    when: PullMoreOnBatchDifferentLease(caller, batch, limit, new_lease_id, new_pocket_key, new_expires_at, new_records)
+    when: PullMoreOnBatchDifferentLease(caller, batch, limit, new_lease_id, lost_cause, unwanted_release_failed, unwanted_release_timed_out, unwanted_release_cause?)
     requires: batch.session != null and batch.session.state = open
     requires: batch.session.owns_http_client or not batch.session.supplied_client_closed
+    requires: batch.release_result = null and not batch.ended_on_service
     requires: limit >= 0
     requires: new_lease_id != batch.lease_id
-    requires: new_expires_at >= 0
-    requires: new_records.all(r => r.rank >= wire/config.min_rank and r.rank <= wire/config.max_rank)
+    requires: lost_cause.cause_kind = from_refusal_error
+        and lost_cause.refusal_error.kind = LeaseNotActiveError
+    requires: unwanted_release_failed implies (unwanted_release_timed_out implies unwanted_release_cause = null)
+    requires: unwanted_release_failed implies (not unwanted_release_timed_out implies unwanted_release_cause != null)
     ensures: batch.ended_on_service = true
     ensures:
-        let replacement = Batch.created(
-            lease_id: new_lease_id,
-            consumer_id: batch.consumer_id,
-            pocket_key: new_pocket_key,
-            expires_at: new_expires_at,
-            records: new_records,
-            release_result: null,
-            session: batch.session,
-            ended_on_service: false
-        )
-        LeaseEndedError.created(
-            lease_id: batch.lease_id,
-            consumer_id: batch.consumer_id,
-            new_batch: replacement
-        )
+        if unwanted_release_failed:
+            wire/LeaseReleaseError.created(
+                lease_id: new_lease_id,
+                consumer_id: batch.consumer_id,
+                cause: unwanted_release_cause,
+                timed_out: unwanted_release_timed_out
+            )
+    ensures: wire/LeaseLostError.created(
+        lease_id: batch.lease_id,
+        consumer_id: batch.consumer_id,
+        cause: lost_cause
+    )
 }
 
 rule PullMoreOnBatchNoPocket {
-    when: PullMoreOnBatchNoPocket(caller, batch, limit)
+    when: PullMoreOnBatchNoPocket(caller, batch, limit, lost_cause)
     requires: batch.session != null and batch.session.state = open
     requires: batch.session.owns_http_client or not batch.session.supplied_client_closed
+    requires: batch.release_result = null and not batch.ended_on_service
     requires: limit >= 0
+    requires: lost_cause.cause_kind = from_refusal_error
+        and lost_cause.refusal_error.kind = LeaseNotActiveError
     ensures: batch.ended_on_service = true
-    ensures: LeaseEndedError.created(
+    ensures: wire/LeaseLostError.created(
         lease_id: batch.lease_id,
         consumer_id: batch.consumer_id,
-        new_batch: null
+        cause: lost_cause
     )
 }
 
@@ -813,6 +849,14 @@ rule RenewLease {
             active_lease.expires_at = new_expires_at
 }
 
+rule RenewLeaseConfirmedEnded {
+    when: RenewLeaseConfirmedEnded(caller, active_lease, refusal)
+    requires: active_lease.session != null and active_lease.session.state = open
+    requires: active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed
+    requires: refusal.code in {lease_not_active, lease_not_yours}
+    ensures: active_lease.ended_on_service = true
+}
+
 rule ReleaseLease {
     when: ReleaseLease(caller, active_lease, pocket)
     requires: active_lease.session != null and active_lease.session.state = open
@@ -826,6 +870,7 @@ rule PullMoreOnLeaseSameLease {
     when: PullMoreOnLeaseSameLease(caller, active_lease, limit, returned_pocket_key, new_expires_at, new_records)
     requires: active_lease.session != null and active_lease.session.state = open
     requires: active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed
+    requires: active_lease.release_result = null and not active_lease.ended_on_service
     requires: limit >= 0
     requires: returned_pocket_key = active_lease.pocket_key
     requires: new_expires_at >= 0
@@ -837,42 +882,45 @@ rule PullMoreOnLeaseSameLease {
 }
 
 rule PullMoreOnLeaseDifferentLease {
-    when: PullMoreOnLeaseDifferentLease(caller, active_lease, limit, new_lease_id, new_pocket_key, new_expires_at, new_records)
+    when: PullMoreOnLeaseDifferentLease(caller, active_lease, limit, new_lease_id, lost_cause, unwanted_release_failed, unwanted_release_timed_out, unwanted_release_cause?)
     requires: active_lease.session != null and active_lease.session.state = open
     requires: active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed
+    requires: active_lease.release_result = null and not active_lease.ended_on_service
     requires: limit >= 0
     requires: new_lease_id != active_lease.lease_id
-    requires: new_expires_at >= 0
-    requires: new_records.all(r => r.rank >= wire/config.min_rank and r.rank <= wire/config.max_rank)
+    requires: lost_cause.cause_kind = from_refusal_error
+        and lost_cause.refusal_error.kind = LeaseNotActiveError
+    requires: unwanted_release_failed implies (unwanted_release_timed_out implies unwanted_release_cause = null)
+    requires: unwanted_release_failed implies (not unwanted_release_timed_out implies unwanted_release_cause != null)
     ensures: active_lease.ended_on_service = true
     ensures:
-        let replacement = Batch.created(
-            lease_id: new_lease_id,
-            consumer_id: active_lease.consumer_id,
-            pocket_key: new_pocket_key,
-            expires_at: new_expires_at,
-            records: new_records,
-            release_result: null,
-            session: active_lease.session,
-            ended_on_service: false
-        )
-        LeaseEndedError.created(
-            lease_id: active_lease.lease_id,
-            consumer_id: active_lease.consumer_id,
-            new_batch: replacement
-        )
+        if unwanted_release_failed:
+            wire/LeaseReleaseError.created(
+                lease_id: new_lease_id,
+                consumer_id: active_lease.consumer_id,
+                cause: unwanted_release_cause,
+                timed_out: unwanted_release_timed_out
+            )
+    ensures: wire/LeaseLostError.created(
+        lease_id: active_lease.lease_id,
+        consumer_id: active_lease.consumer_id,
+        cause: lost_cause
+    )
 }
 
 rule PullMoreOnLeaseNoPocket {
-    when: PullMoreOnLeaseNoPocket(caller, active_lease, limit)
+    when: PullMoreOnLeaseNoPocket(caller, active_lease, limit, lost_cause)
     requires: active_lease.session != null and active_lease.session.state = open
     requires: active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed
+    requires: active_lease.release_result = null and not active_lease.ended_on_service
     requires: limit >= 0
+    requires: lost_cause.cause_kind = from_refusal_error
+        and lost_cause.refusal_error.kind = LeaseNotActiveError
     ensures: active_lease.ended_on_service = true
-    ensures: LeaseEndedError.created(
+    ensures: wire/LeaseLostError.created(
         lease_id: active_lease.lease_id,
         consumer_id: active_lease.consumer_id,
-        new_batch: null
+        cause: lost_cause
     )
 }
 
