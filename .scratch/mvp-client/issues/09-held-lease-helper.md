@@ -347,6 +347,29 @@ Both reviewers exited 0 and wrote a review, and the worktree was unchanged; Neon
   - `PrecedenceNormalBodyExit` and `ExitHoldNormalSuccess` cover a normal exit with `release_result = None` after any such observed end.
 - **N7 (minor): test-plan gaps.** Fill all three: outer cancellation during the exit after a body exception (M2 above), the lock tests above, and explicit `renew()`/`release()` answered 409 or 403 inside `hold()`.
 
+### Rework design review triage, second fix round (Astra and Neon at `ae426be`)
+
+Both reviewers exited 0 and wrote a review, and the worktree was unchanged; Neon used the no-shell form. M is the manager's finding, A is Astra's and N is Neon's. Every finding is accepted.
+
+Each design round has found narrower faults, and they can now be pinned by tests. So once these fixes are in the decision, the specs and the rework test plan, go straight on to Phase 2, implementing test-first. There is no fourth design review. The next review is the hand-back review of the code, and it covers these fixes too.
+
+- **M3 = A1 = N1 (blocker): do not use `split` to drop cancellations.** `split` also works inside the body's own group. The manager probed it on Python 3.11, 3.13 and 3.15:
+  - on trio, a body's own mixed group `[Cancelled, ValueError]` under an outer cancellation comes back as the helper's wrapper;
+  - on asyncio, Astra found that splitting a wrapper rebuilds even a body group that holds no cancellation.
+
+  Drop only top-level children that are instances of the cancellation class (`[c for c in tg_exc.exceptions if not isinstance(c, cancelled_cls)]`). Then accept when exactly one child remains and it is the body exception, by identity, or trio's rebuilt group of it with the same leaves by identity. The manager's top-level filter passes all 14 probe scenarios on Python 3.11–3.15, on both backends. Add a test: the body raises its own mixed group under an outer cancellation, and the caller sees the body's group unchanged.
+- **N4 (major): no exception to pass.** When there is no body exception, including the outer cancellation case and a cancellation-only group, call `tg.__aexit__(None, None, None)`, as the manager's probe does. Let the original exception or the live outer cancellation propagate unchanged.
+- **N2 (blocker): do not reschedule a renew that is due.** After acquiring the lock, never recompute the schedule from the current clocks while `expires_at` is unchanged. Go back to waiting only if `expires_at` advanced since the wait began. Otherwise send at once. Re-anchor only when `expires_at` advances or after a successful background renew. Add tests:
+  - a transiently failing `release()` or `pull()`, or a `pull()` that returns the same `expires_at`, holds the lock across the due time, and the renew is sent as soon as the lock is free;
+  - an uncontended renew is sent at the half-remaining time.
+- **N3 (major): a renew already in flight.** After every background attempt, check `ended_on_service` and `release_result` again before recording a loss. If either is set, stop cleanly with no `LeaseLostError` and do not cancel the body. Add a test: an unlocked `ack()` and an in-flight renew both get `409`, and the body that caught the ack's refusal exits normally.
+- **N5 (minor): pull on a released or ended object.** In `lease.allium`, `ObserveBatchActionConfirmedEnded` and `ObserveLeaseActionConfirmedEnded` require `action = pull implies (release_result = null and not ended_on_service)`.
+- **N6 (minor): cleanup coverage and a second release.**
+  - Use one tracking-rollback `finally` that covers shielded block 1, `tg.__aexit__` and shielded block 2.
+  - `lease.release()` on an object that is already released or proven ended raises `InvalidArgumentError` before sending.
+  - A failed `release()` never changes an existing `release_result`.
+- **N7 (minor): test-plan gaps.** Add the tests named above. Rename "both reply orders" to "both lock-acquisition orders".
+
 ## Behaviour
 
 Each criterion is a test on both backends.
