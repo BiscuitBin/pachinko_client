@@ -33,7 +33,7 @@ One fact about the server's clock comes from upstream decision 0026 ("Open point
 
 **Blocked by:** 07 (Renew and release). If decision 0018 has the helper offer ack or nack on what it yields, ticket 06 blocks this ticket too. Ticket 01's hand-back flags that, and the maintainer adds the edge here and in the README.
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Behaviour
 
@@ -54,13 +54,13 @@ Each criterion is a test on both backends.
 
 ## Done
 
-- [ ] `just check` passes
-- [ ] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
-- [ ] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Re-run `just check`, then run the `handback` review, and fix or rebut each finding.
-- [ ] Fail-then-pass evidence in the hand-back:
+- [x] `just check` passes
+- [x] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
+- [x] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Re-run `just check`, then run the `handback` review, and fix or rebut each finding.
+- [x] Fail-then-pass evidence in the hand-back:
   - the cancellation test failing when the release is not shielded, then passing;
   - the failed-renew test failing when the renew error is swallowed, then passing.
-- [ ] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections.
+- [x] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections.
 
 ## Test plan
 
@@ -85,7 +85,7 @@ Checked [`docs/specs/helper.allium`](../../../docs/specs/helper.allium) by eye a
   - Cross-file references (`client/LibraryCaller`, `client/PachinkoClient` fields `state`, `owns_http_client`, `supplied_client_closed`, `wire/LeaseId`, `wire/ExceptionCause`, `wire/PachinkoError`, `wire/RefusalError`, `wire/InvalidArgumentError`, `wire/Service`, `renew_release/ReleaseResult`) match their owning modules; no free-standing black-box functions appear in `helper.allium`.
   - Background-renew failure rules (both active and `stopping_renewal` shutdown-window variants) cleanly cover every `wire/ExceptionCause` variant (`PachinkoError`, `RefusalError`, and `ForeignException`) with zero overlap and zero gaps (`PullTimeoutError` is listed alongside `RequestTimeoutError` in Allium because both share `code = request_timeout`, matching Python `isinstance(exc, RequestTimeoutError)` even though `renew` never raises `PullTimeoutError`).
   - Exit precedence rules (`ExitHoldLeaseNormalSuccess`, `ExitHoldLeaseReleaseError`, `ExitHoldLeaseLost`, `ExitHoldLeaseBodyException`, `ExitHoldLeaseOuterCancellation`) cover all 8 rows of decision 0018's precedence table cleanly with zero overlap and zero gaps.
-- **`just spec-gate`:** MANAGER TO RUN.
+- **`just spec-gate`:** passed (manager, run with no path because the spec files import each other): `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`, after the amendment in `91277fd` and at every later gate.
 
 ### Design review updates (A1, A2, N1–N9)
 
@@ -311,14 +311,31 @@ Both mutations are guaranteed killable and terminate promptly (never hang, A2/N2
 | HB3-A1 | Astra | handback round 3 (`a4fe562f9f313b11111602cecc9ec4c9a6c35518`) | Further hostile-cause escape in `_format_exception_cause` (grouped with `HB3-A2` and `HB3-N1`: `str`-subclass or metaclass `__name__`, or a cause `__format__` raising a `BaseException` subclass); end structurally by stopping cause rendering in error messages. | fixed in `72551e794e676c4355bf54a3c7c2f34d1241a5f7` (deleted `_format_exception_cause` and its `# noqa: BLE001` in `src/pachinko_client/_hold_lease.py`; `LeaseLostError` and `LeaseReleaseError` build their detail solely from validated `lease_id` and `consumer_id` without calling `str`, `repr`, `format`, or `__name__` on `cause`, while keeping the original `cause` on `.cause` and `__cause__`; tested all five hostile causes — `ValueError(10**5000)`, `_HookError` returning `_UnformattableMessage(str)`, `_BadNameError` with `_UnformattableMessage` class `__name__`, `_MetaNameError` with raising metaclass `__name__`, and `_BaseExcFormatError` whose `__format__` raises a `BaseException` subclass — across sync `test_lease_lost_and_release_error_format_unprintable_causes_defensively` [both constructors] and both-backend `test_unprintable_cause_in_renew_sleep_never_escapes_into_task_group` and `test_unprintable_cause_in_exit_release_never_replaces_body_exc`; regenerated `error_view` inline snapshots via `--inline-snapshot=create,fix` and verified with `--inline-snapshot=disable`) |
 | HB3-A2 | Astra | handback round 3 (`a4fe562f9f313b11111602cecc9ec4c9a6c35518`) | Further hostile-cause escape in `_format_exception_cause` (grouped with `HB3-A1` and `HB3-N1`; end structurally by stopping cause rendering in error messages). | fixed in `72551e794e676c4355bf54a3c7c2f34d1241a5f7` (same structural fix, 5-cause test matrix across all three tests, and snapshot regeneration as `HB3-A1`) |
 | HB3-N1 | Neon | handback round 3 (`a4fe562f9f313b11111602cecc9ec4c9a6c35518`) | Further hostile-cause escape in `_format_exception_cause` (grouped with `HB3-A1` and `HB3-A2`; end structurally by stopping cause rendering in error messages). | fixed in `72551e794e676c4355bf54a3c7c2f34d1241a5f7` (same structural fix, 5-cause test matrix across all three tests, and snapshot regeneration as `HB3-A1`) |
-| HB3-N2 | Neon | handback round 3 (`a4fe562f9f313b11111602cecc9ec4c9a6c35518`) | Hand-back's `HB2-A1` row overstated test coverage (`_BrokenFormatError` was only in the sync constructor test, not on both async backends); rewrite `HA1` and `HB2-A1` rows to state exact per-test cause coverage and add `HB3-*` rows. | fixed in this hand-back update (rewrote `HA1` and `HB2-A1` rows above to list the exact causes covered by each sync and async test in each commit, and added `HB3-A1`, `HB3-A2`, `HB3-N1`, and `HB3-N2` rows) |
+| HB3-N2 | Neon | handback round 3 (`a4fe562f9f313b11111602cecc9ec4c9a6c35518`) | Hand-back's `HB2-A1` row overstated test coverage (`_BrokenFormatError` was only in the sync constructor test, not on both async backends); rewrite `HA1` and `HB2-A1` rows to state exact per-test cause coverage and add `HB3-*` rows. | fixed in `bc3512a594a6ae7ce986634fac36acc5564a1316` (rewrote `HA1` and `HB2-A1` rows above to list the exact causes covered by each sync and async test in each commit, and added `HB3-A1`, `HB3-A2`, `HB3-N1`, and `HB3-N2` rows) |
+| — | Astra | handback round 4 (`bc3512a594a6ae7ce986634fac36acc5564a1316`) | No findings. | — |
+| — | Neon | handback round 4 (`bc3512a594a6ae7ce986634fac36acc5564a1316`) | No findings. | — |
+
+#### Review runs
+
+Every run used the README's review protocol from the worktree root, Astra (`codex exec -m gpt-6-astra -s read-only`) and Neon (`agy --model gemini-4-neon-high --mode plan`) in parallel, with the upstream sources fetched at `2df967e4149c31a71b515d55093835d84905494e` into `ai_tmp/upstream/`. Neon ran in the maintainer-approved no-shell form for every run (scoped diff saved as a patch file, no shell commands, built-in file tools only). Each run exited 0 for both reviewers, wrote both reviews non-empty on the first attempt (no re-runs), and left the worktree unchanged by the README's `snap` comparison.
+
+| Run | Moment | Scope | Astra | Neon |
+| --- | --- | --- | --- | --- |
+| `mvp-09-design` | design | `4c49ddc..249418f` (spec confirmation and test plan) | A1, A2 | N1–N9 |
+| `mvp-09-design2` | design (fix round) | `6f9a797..0b4f047` | A2-1 | N2-1 to N2-4 |
+| `mvp-09-handback` | handback | `main...HEAD` at `7f73a13` | HA1, HA2 | HN1–HN6 |
+| `/implement` code-review (high) | handback | `main...HEAD` at `7f73a13` | no important findings | — |
+| `mvp-09-handback2` | handback (fix round) | `7f73a13..82fd772` | HB2-A1 | no findings |
+| `mvp-09-handback3` | handback (fix round) | `82fd772..a4fe562` | HB3-A1, HB3-A2 | HB3-N1, HB3-N2 |
+| `mvp-09-handback4` | handback (fix round) | `a4fe562..bc3512a594a6ae7ce986634fac36acc5564a1316` | no findings | no findings |
 
 ### Gate and fail-then-pass evidence
 
-- **`just check`:** `MANAGER TO RUN` (passed at `7f73a13` with `2806 passed` and at `82fd77234c5712058fdf7b531c909f221d766bbb` with `2817 passed`; manager to re-run after `72551e794e676c4355bf54a3c7c2f34d1241a5f7`; `just` and `prek` are not installed in the builder sandbox).
-- **`just lint` (`prek`, `lychee`):** `MANAGER TO RUN` (verified `lychee 0.24.2` is not installed in the builder sandbox).
-- **`just spec-gate`:** `MANAGER TO RUN` (run locally via `uv run --frozen python scripts/spec_gate.py` below).
-- **Rebase/merge onto current `main`:** `MANAGER TO RUN`.
+- **`just check` (manager, at `bc3512a594a6ae7ce986634fac36acc5564a1316`):** passed, worktree and index unchanged. `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`; `2837 passed in 224.66s`; last line `wheel_smoke cli: pachinko-client 0.0.0 verified via console script and python -m`. Earlier gates: baseline at `4c49ddc` (`2195 passed`), after the merge of `main` at `6f9a797` (`2576 passed`), `7f73a13` (`2806 passed`), `82fd772` (`2817 passed`), `a4fe562` (`2821 passed`). One gate failed and was fixed: at `0751695`, `typos` flagged the short SHA of the first handback fix commit (its letters read as a misspelling); `82fd772` cites that commit by its full SHA instead, with `_typos.toml` unchanged.
+- **`just snapshots` (manager):** run after every pull; it changed no file at `6f9a797`, `7f73a13`, `0751695`, `a4fe562` or the final commit. The root `--help` snapshot is unchanged.
+- **`just lint` (`prek`, `lychee`):** passed as part of `just check` above.
+- **`just spec-gate`:** passed as part of `just check` above.
+- **Merge, not rebase, onto current `main`:** `origin/main` moved to `27a3ee3f87a7ee29aadd13e93f4ad5746eb78ca6` (ticket 08, batch publish) while this ticket was in progress. With a live remote builder and no force-push, the manager brought it in by merge (`6f9a797faa8b02081a3e81a346c8bec1e9a02937`), not rebase. The merge had no conflicts; ticket 08's `PublishRecord`, `BatchPublishOutcome` and `decode_payload` stay in `__all__` and its exact assertions beside this ticket's five names, `just snapshots` changed nothing, and `just check` passed. `origin/main` has not moved since.
 - **Local builder checks run on `72551e794e676c4355bf54a3c7c2f34d1241a5f7` (Python 3.15.2 `.venv` synced from `uv.lock`, offline):**
   - `uv run --frozen ruff check .`, `uv run --frozen ruff format --check .`, `uv run --frozen python scripts/check_py_lint.py`: exited `0` (`All checks passed!`, `63 files already formatted`; only the 2 decision-0018-required `BLE001` comments remain in all of `src/` — `_renew_loop` and `_run_bounded_release` — and zero `S301` in `tests/test_hold_lease.py`).
   - `uv run --frozen mypy`, `uv run --frozen python scripts/check_py_typecheck.py`: exited `0` (`Success: no issues found in 63 source files`).
@@ -331,27 +348,93 @@ Both mutations are guaranteed killable and terminate promptly (never hang, A2/N2
     - `tests/test_hold_lease.py tests/test_refusals.py tests/test_pull.py tests/test_api.py`: `598 passed` (`tests/test_hold_lease.py`: `259 passed` on both `asyncio` and `trio`).
     - `tests/test_structured_concurrency.py tests/test_cli.py`: `63 passed`.
     - `uv run --frozen python scripts/wheel_smoke.py`: exited `0` (`sdist`, `api`, and `cli` smoke checks passed).
-    - Full `just check` at `72551e794e676c4355bf54a3c7c2f34d1241a5f7`: `MANAGER TO RUN`.
+    - Full `just check`: passed at `bc3512a594a6ae7ce986634fac36acc5564a1316` (manager, above).
   - Coverage verified at `72551e794e676c4355bf54a3c7c2f34d1241a5f7` (`src/pachinko_client/__init__.py` `100.00%`, `src/pachinko_client/_hold_lease.py` `99.17%`; new `src/pachinko_client/_client.py` lines `100.00%` verified at `540ba41c5538d502337ba322323e9e528b1457c4` and unchanged since).
 
-#### Fail-then-pass proof (`MANAGER TO RUN`)
+#### Fail-then-pass proof
 
-Exact mutations on `72551e794e676c4355bf54a3c7c2f34d1241a5f7` (each independently) and target commands:
+The manager ran each mutation alone on `bc3512a594a6ae7ce986634fac36acc5564a1316`, the final code commit, then restored the file byte for byte (`git status --short` empty after each). Each target test runs by node id on both backends: `uv run --frozen pytest -q -rf -p no:randomly -p no:tach "tests/test_hold_lease.py::<test>"`. Selecting by node id rather than `-k` keeps the both-backends audit in `tests/conftest.py` quiet about deselected tests. The `2 errors` beside a failure are respx2's teardown check that a mocked route was never called (`RESPX2: some routes were not called!`): the release route under mutation 1, the renew route under mutation 3. Mutations 1 and 2 are the two the ticket asks for; mutation 3 shows the HA2/HN1 watchdog now ends a hang that used to need an external 40 s `timeout` (manager repro at `7f73a13`). The same mutations gave the same results at `5c52a15` and `a4fe562` (mutations 1 and 2) and at `0751695` (all three).
 
-1. **Mutation 1 — Unshielded exit release (N2, N2-4):**
-   - **Change:** in [`src/pachinko_client/_hold_lease.py`](../../../src/pachinko_client/_hold_lease.py#L588-L601), keep Shielded block 1 (lines `588–590`, renew-loop shutdown) as `with anyio.CancelScope(shield=True):` and change **only** Shielded block 2 on **line `600`** (`with anyio.CancelScope(shield=True):` wrapping `release_error = await self._run_bounded_release()`) to `with anyio.CancelScope(shield=False):`.
-   - **Command:** `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_outer_cancellation_runs_shielded_release_and_propagates`
-   - **Why it is killable on both backends:** the release `respx2` `side_effect` awaits `anyio.lowlevel.checkpoint()`, so the shielded pass finishes instantaneously while unshielding only block 2 cancels exit `release` before it completes or populates `held.release_result`.
-   - **Result:** `MANAGER TO RUN`
-2. **Mutation 2 — Swallowed renew error (A2, N2-3):**
-   - **Change:** in [`src/pachinko_client/_hold_lease.py`](../../../src/pachinko_client/_hold_lease.py#L400-L407), replace the body of `_HoldLeaseContextManager._record_renew_loss` (lines `402–407`) with `return` (swallowing both `self._renew_error` and `self._body_scope.cancel()`), **or** on **line `512`** in `_HoldLeaseContextManager._resolve_exit_outcome` remove `raise renew_error from renew_error.cause`.
-   - **Command:** `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_renew_lease_not_active_cancels_body_skips_release_and_raises_lease_lost`
-   - **Why it terminates cleanly without hanging:** an in-test `2.0` s `_watchdog` unblocks the stub gates, the body gate, and `_FakeSleep.open_pass_through()` (including `wait_started`) before setting `watchdog.fired = True`, so swallowing `body_scope.cancel()` fails promptly on `assert not watchdog.fired`.
-   - **Result:** `MANAGER TO RUN`
-3. **Additional watchdog verification — No delayed shield (HA2 / HN1):**
-   - **Change:** in [`src/pachinko_client/_hold_lease.py`](../../../src/pachinko_client/_hold_lease.py#L556), replace `self._renew_scope.shield = True` with `pass`.
-   - **Command:** `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_delayed_shield_keeps_renewing_while_body_drains_under_cancelled_task_group`
-   - **Result:** `MANAGER TO RUN`
+- Mutation 1 targets `test_outer_cancellation_runs_shielded_release_and_propagates`: its release stub awaits `anyio.lowlevel.checkpoint()`, so the unshielded release is cancelled before it is sent.
+- Mutation 2 targets `test_renew_lease_not_active_cancels_body_skips_release_and_raises_lease_lost`: with the error swallowed the body is never cancelled and the in-test 2 s watchdog ends it (the run takes about 4 s on two backends, with no hang). No `LeaseLostError` reaches the caller and the exit release is no longer skipped, so the test fails; the captured output shows that release reaching an unmocked route as `LeaseReleaseError`.
+- Mutation 3 targets `test_delayed_shield_keeps_renewing_while_body_drains_under_cancelled_task_group`: cancelling the task group stops renewal, so the renew the shielded body waits for never comes and the watchdog ends the test.
+
+##### Mutation 1 (commit `bc3512a594a6ae7ce986634fac36acc5564a1316`): exit release left unshielded
+
+```diff
+@@ -599,3 +599,3 @@ class _HoldLeaseContextManager(AbstractAsyncContextManager[HeldLease]):
+             if not skip_release:
+-                with anyio.CancelScope(shield=True):
++                with anyio.CancelScope(shield=False):
+                     release_error = await self._run_bounded_release()
+```
+
+With the mutation:
+
+```text
+FAILED tests/test_hold_lease.py::test_outer_cancellation_runs_shielded_release_and_propagates[asyncio]
+FAILED tests/test_hold_lease.py::test_outer_cancellation_runs_shielded_release_and_propagates[trio]
+2 failed, 2 errors in 0.15s
+```
+
+Reverted:
+
+```text
+2 passed in 0.06s
+```
+
+##### Mutation 2 (commit `bc3512a594a6ae7ce986634fac36acc5564a1316`): fatal renew error swallowed
+
+```diff
+@@ -401,8 +401,3 @@ class _HoldLeaseContextManager(AbstractAsyncContextManager[HeldLease]):
+         """Record a fatal renewal failure and cancel only the body's cancel scope."""
+-        self._renew_error = LeaseLostError(
+-            self._state.lease_id,
+-            self._state.consumer_id,
+-            cause,
+-        )
+-        self._body_scope.cancel()
++        del cause  # mutation: swallow the fatal renew error
+ 
+```
+
+With the mutation:
+
+```text
+FAILED tests/test_hold_lease.py::test_renew_lease_not_active_cancels_body_skips_release_and_raises_lease_lost[asyncio]
+FAILED tests/test_hold_lease.py::test_renew_lease_not_active_cancels_body_skips_release_and_raises_lease_lost[trio]
+2 failed in 4.11s
+```
+
+Reverted:
+
+```text
+2 passed in 0.11s
+```
+
+##### Mutation 3 (commit `bc3512a594a6ae7ce986634fac36acc5564a1316`, watchdog check for HA2/HN1): delayed shield removed
+
+```diff
+@@ -555,3 +555,3 @@ class _HoldLeaseContextManager(AbstractAsyncContextManager[HeldLease]):
+         # Synchronously shield renewal and enter `body_scope` with zero intervening checkpoint.
+-        self._renew_scope.shield = True
++        pass  # mutation: no delayed shield
+         self._body_scope.__enter__()
+```
+
+With the mutation:
+
+```text
+FAILED tests/test_hold_lease.py::test_delayed_shield_keeps_renewing_while_body_drains_under_cancelled_task_group[asyncio]
+FAILED tests/test_hold_lease.py::test_delayed_shield_keeps_renewing_while_body_drains_under_cancelled_task_group[trio]
+2 failed, 2 errors in 4.16s
+```
+
+Reverted:
+
+```text
+2 passed in 0.07s
+```
 
 ### Wire facts and risks
 
@@ -391,3 +474,9 @@ Authoritative upstream pin: `BiscuitBin/pachinko`, branch `quint-spec`, commit `
 - **No Pact interactions added:** `hold_lease` delegates wire traffic exclusively to `PachinkoClient.renew` and `PachinkoClient.release`, reusing ticket 07's Pact contracts and wire decoders (`parse_json_object`, `JsonObjectReader`, `decode_refusal`, `LeaseId`).
 - **`respx2` cancelled-call behaviour:** Continuing ticket 07's hand-back note, `respx2` leaves `route.call_count == 0` when a `side_effect` is cancelled with `BaseException`; `tests/test_hold_lease.py` defines a local `respx2_cancel_router` fixture (`assert_all_called=False, assert_all_mocked=True`) for tests that intentionally cancel an in-flight stub and asserts explicit per-stub entry counters instead.
 - **Untouched shared files:** `src/pachinko_client/_errors.py` (N7), `tach.toml`, `docs/boundaries.md`, `tests/test_boundaries.py`, `src/pachinko_client/cli.py`, `tests/test_cli.py`, `tests/test_wheel_smoke.py`, `tests/conftest.py`, `tests/test_pact*.py`, `pyproject.toml`, `uv.lock`, and `docs/decisions/*`.
+
+### Manager notes
+
+- **Builder:** remote Antigravity `agy --remote-agent --model gemini-4-neon-xhigh` (maintainer ruling 2026-12-11 for this design-heavy ticket); no other model was used. Its first launch stopped at "Do you trust the contents of this project?" with Yes preselected, and the manager accepted it with Enter, as the manager brief allows. The builder cloned the repository and pushed only `ticket/09-held-lease-helper` (checked with `git ls-remote origin` at its first push).
+- **Probes the manager ran before handing designs over:** the inner-task-group versus explicit mixed `BaseExceptionGroup` behaviour of `body_scope.__exit__` on both backends (design re-review A2-1/N2-1); `sys.exception()` inside `finally` returning the propagating exception, including inside an outer handler, on Python 3.11, 3.12, 3.13, 3.14 and 3.15 (the `__aexit__` restructure in HN2); the guarded f-string for HB2-A1; and every hostile cause from HB3 against both constructors at the final commit.
+- **Ending the hostile-cause rounds:** three review rounds (HA1, HB2-A1, HB3) each found a more contrived exception that could break formatting of the cause into the error message. The manager ended it structurally (HB3): the messages no longer render the cause, which stays on `.cause` and `__cause__`. Decision 0018 requires only that `cause` is the original instance, never a string; it says nothing about message text. A hostile `str` subclass passed as the caller's own `consumer_id` is left as caller misuse (see Risks).
