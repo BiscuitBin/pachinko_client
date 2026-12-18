@@ -660,8 +660,8 @@ class PachinkoClient:
         no lease will answer `nothing_claimed` without claiming a pocket).
 
         Two callers sending the same `consumer_id` share one lease. `Batch.expires_at` is
-        milliseconds since the Unix epoch on the service's anchored monotonic clock and is
-        not comparable with local wall time.
+        milliseconds since the Unix epoch on the service's anchored monotonic clock; it is not
+        comparable with the local wall clock and falls behind wall time across a host suspend.
         """
         self._active_http_client()
         validated_consumer_id = validate_identifier(
@@ -875,8 +875,8 @@ class PachinkoClient:
 
         Call `client.ack(...)` and `client.nack(...)` directly inside the block; do not call
         `client.release(...)` on the held lease inside the body. `HeldLease.expires_at` is
-        milliseconds since the Unix epoch on the service's anchored monotonic clock and is
-        not comparable with local wall time.
+        milliseconds since the Unix epoch on the service's anchored monotonic clock; it is not
+        comparable with the local wall clock and falls behind wall time across a host suspend.
 
         Lost-batch recovery is the caller's responsibility: `hold_lease` only holds an
         existing lease and never calls `pull` or `get_lease`. After `PullTimeoutError`,

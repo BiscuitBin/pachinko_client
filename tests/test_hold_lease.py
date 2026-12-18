@@ -4,6 +4,7 @@
 
 import copy
 import inspect
+import io
 import json
 import pickle
 import time
@@ -68,6 +69,29 @@ THREE_CALLS = 3
 FOUR_CALLS = 4
 SIX_CALLS = 6
 TWO_NOTES = 2
+_ALLOWED_PICKLE_MODULES = frozenset(
+    {
+        "pachinko_client._codecs",
+        "pachinko_client._errors",
+        "pachinko_client._hold_lease",
+    },
+)
+
+
+class _HoldLeaseErrorUnpickler(pickle.Unpickler):
+    """Restricted unpickler allowing only pachinko_client codec/error/helper globals (HN4)."""
+
+    def find_class(self, module: str, name: str) -> object:
+        """Reject any pickle global outside pachinko_client's codec, error, and helper modules."""
+        if module not in _ALLOWED_PICKLE_MODULES:
+            msg = f"Unexpected pickle global: {module}.{name}"
+            raise pickle.UnpicklingError(msg)
+        return super().find_class(module, name)
+
+
+def _unpickle_error(payload: bytes) -> object:
+    """Unpickle an error using `_HoldLeaseErrorUnpickler` without `pickle.loads`."""
+    return _HoldLeaseErrorUnpickler(io.BytesIO(payload)).load()
 
 
 class _FakeSleep:
@@ -96,7 +120,10 @@ class _FakeSleep:
         self._failures[index] = (exc, sync)
 
     async def wait_started(self, index: int) -> None:
-        """Wait until the 0-based sleep call `index` has been entered."""
+        """Wait until sleep call `index` starts, or return immediately on pass-through."""
+        if self._pass_through:
+            await anyio.lowlevel.checkpoint()
+            return
         await self._started_event(index).wait()
 
     def release(self, index: int) -> None:
@@ -104,8 +131,10 @@ class _FakeSleep:
         self._gate_event(index).set()
 
     def open_pass_through(self) -> None:
-        """Unblock all current and future sleeps after one checkpoint (used by watchdogs)."""
+        """Unblock all current and future sleeps and `wait_started` waiters (used by watchdogs)."""
         self._pass_through = True
+        for started in self._started.values():
+            started.set()
         for gate in self._gates.values():
             gate.set()
 
@@ -512,6 +541,61 @@ async def test_held_lease_has_strictly_four_readonly_properties_and_no_methods(
     assert "ReleaseResult(" in repr(held)
 
 
+def _collect_error_invariant_views(
+    lease_id: LeaseId,
+    cause: LeaseNotActiveError,
+) -> dict[str, str]:
+    """Assert `LeaseLostError`/`LeaseReleaseError` constructor invariants and return views."""
+    bad_lost_cases: tuple[tuple[str, object, object, object], ...] = (
+        ("lost-bad-lease-id", VALID_UUIDV7, "consumer-1", cause),
+        ("lost-empty-consumer", lease_id, "", cause),
+        ("lost-surrogate-consumer", lease_id, "bad\ud800", cause),
+        ("lost-none-cause", lease_id, "consumer-1", None),
+        ("lost-str-cause", lease_id, "consumer-1", "not an exception"),
+        ("lost-base-exc-cause", lease_id, "consumer-1", KeyboardInterrupt("base")),
+    )
+    invariant_views: dict[str, str] = {}
+    for label, bad_lid, bad_cid, bad_cause in bad_lost_cases:
+        with pytest.raises(InvalidArgumentError) as inv_err:
+            LeaseLostError(
+                cast("LeaseId", bad_lid),
+                cast("str", bad_cid),
+                cast("Exception", bad_cause),
+            )
+        assert inv_err.value.detail
+        if label in {"lost-bad-lease-id", "lost-none-cause"}:
+            invariant_views[label] = error_view(inv_err.value)
+
+    bad_release_cases: tuple[tuple[str, object, object, object, object], ...] = (
+        ("rel-bad-lease-id", VALID_UUIDV7, "consumer-1", None, True),
+        ("rel-empty-consumer", lease_id, "", None, True),
+        ("rel-surrogate-consumer", lease_id, "bad\ud800", None, True),
+        ("rel-int-timed-out-1", lease_id, "consumer-1", None, 1),
+        ("rel-int-timed-out-0", lease_id, "consumer-1", cause, 0),
+        ("rel-none-timed-out", lease_id, "consumer-1", None, None),
+        ("rel-timeout-with-cause", lease_id, "consumer-1", cause, True),
+        ("rel-non-timeout-none-cause", lease_id, "consumer-1", None, False),
+        ("rel-non-timeout-str-cause", lease_id, "consumer-1", "not an exception", False),
+        ("rel-non-timeout-base-exc", lease_id, "consumer-1", KeyboardInterrupt("base"), False),
+    )
+    for label, bad_lid, bad_cid, bad_cause, bad_timed_out in bad_release_cases:
+        with pytest.raises(InvalidArgumentError) as inv_err:
+            LeaseReleaseError(
+                cast("LeaseId", bad_lid),
+                cast("str", bad_cid),
+                cast("Exception | None", bad_cause),
+                timed_out=cast("bool", bad_timed_out),
+            )
+        assert inv_err.value.detail
+        if label in {
+            "rel-int-timed-out-1",
+            "rel-timeout-with-cause",
+            "rel-non-timeout-none-cause",
+        }:
+            invariant_views[label] = error_view(inv_err.value)
+    return invariant_views
+
+
 def test_lease_lost_and_release_error_hierarchy_invariants_and_pickle() -> None:
     """`LeaseLostError` and `LeaseReleaseError` obey hierarchy, invariants, and pickle."""
     assert issubclass(LeaseLostError, PachinkoError)
@@ -521,7 +605,7 @@ def test_lease_lost_and_release_error_hierarchy_invariants_and_pickle() -> None:
 
     lease_id = LeaseId(VALID_UUIDV7)
     cause = LeaseNotActiveError(
-        status_code=HTTPStatus.CONFLICT,
+        status_code=int(HTTPStatus.CONFLICT),
         code="lease_not_active",
         message="lease expired",
     )
@@ -531,7 +615,7 @@ def test_lease_lost_and_release_error_hierarchy_invariants_and_pickle() -> None:
     assert lost.consumer_id == "consumer-1"
     assert lost.cause is cause
 
-    for round_tripped in (copy.copy(lost), pickle.loads(pickle.dumps(lost))):  # noqa: S301 -- local pickle round-trip test.
+    for round_tripped in (copy.copy(lost), _unpickle_error(pickle.dumps(lost))):
         assert isinstance(round_tripped, LeaseLostError)
         assert round_tripped.lease_id == lease_id
         assert round_tripped.consumer_id == "consumer-1"
@@ -552,7 +636,7 @@ def test_lease_lost_and_release_error_hierarchy_invariants_and_pickle() -> None:
     assert rel_timeout.timed_out is True
 
     for original in (rel_failed, rel_timeout):
-        for round_tripped in (copy.copy(original), pickle.loads(pickle.dumps(original))):  # noqa: S301 -- local pickle round-trip test.
+        for round_tripped in (copy.copy(original), _unpickle_error(pickle.dumps(original))):
             assert isinstance(round_tripped, LeaseReleaseError)
             assert round_tripped.lease_id == original.lease_id
             assert round_tripped.consumer_id == original.consumer_id
@@ -560,43 +644,30 @@ def test_lease_lost_and_release_error_hierarchy_invariants_and_pickle() -> None:
             assert type(round_tripped.cause) is type(original.cause)
             assert getattr(round_tripped, "__notes__", []) == getattr(original, "__notes__", [])
 
-    # Constructor invariant checks (N7).
-    bad_lost_cases: tuple[tuple[object, object, object], ...] = (
-        (VALID_UUIDV7, "consumer-1", cause),
-        (lease_id, "", cause),
-        (lease_id, "bad\ud800", cause),
-        (lease_id, "consumer-1", None),
-        (lease_id, "consumer-1", "not an exception"),
-        (lease_id, "consumer-1", KeyboardInterrupt("base")),
+    assert _collect_error_invariant_views(lease_id, cause) == snapshot(
+        {
+            "lost-bad-lease-id": """\
+raised| InvalidArgumentError: lease_id must be a LeaseId instance.
+cause| None
+""",
+            "lost-none-cause": """\
+raised| InvalidArgumentError: cause must be an Exception instance.
+cause| None
+""",
+            "rel-int-timed-out-1": """\
+raised| InvalidArgumentError: timed_out must be a bool.
+cause| None
+""",
+            "rel-timeout-with-cause": """\
+raised| InvalidArgumentError: cause must be None when timed_out is True.
+cause| None
+""",
+            "rel-non-timeout-none-cause": """\
+raised| InvalidArgumentError: cause must be an Exception instance when timed_out is False.
+cause| None
+""",
+        }
     )
-    for bad_lid, bad_cid, bad_cause in bad_lost_cases:
-        with pytest.raises(InvalidArgumentError):
-            LeaseLostError(
-                cast("LeaseId", bad_lid),
-                cast("str", bad_cid),
-                cast("Exception", bad_cause),
-            )
-
-    bad_release_cases: tuple[tuple[object, object, object, object], ...] = (
-        (VALID_UUIDV7, "consumer-1", None, True),
-        (lease_id, "", None, True),
-        (lease_id, "bad\ud800", None, True),
-        (lease_id, "consumer-1", None, 1),
-        (lease_id, "consumer-1", cause, 0),
-        (lease_id, "consumer-1", None, None),
-        (lease_id, "consumer-1", cause, True),
-        (lease_id, "consumer-1", None, False),
-        (lease_id, "consumer-1", "not an exception", False),
-        (lease_id, "consumer-1", KeyboardInterrupt("base"), False),
-    )
-    for bad_lid, bad_cid, bad_cause, bad_timed_out in bad_release_cases:
-        with pytest.raises(InvalidArgumentError):
-            LeaseReleaseError(
-                cast("LeaseId", bad_lid),
-                cast("str", bad_cid),
-                cast("Exception | None", bad_cause),
-                timed_out=cast("bool", bad_timed_out),
-            )
 
     assert error_view(lost) == snapshot("""\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
@@ -624,6 +695,136 @@ cause| None
 timed_out| True
 cause| None
 """)
+
+
+def test_lease_lost_and_release_error_format_unprintable_causes_defensively() -> None:
+    """HA1c: unprintable causes never raise in `LeaseLostError` or `LeaseReleaseError`."""
+
+    class _BrokenStrError(Exception):
+        def __str__(self) -> str:
+            msg = "broken __str__"
+            raise RuntimeError(msg)
+
+        def __repr__(self) -> str:
+            msg = "broken __repr__"
+            raise RuntimeError(msg)
+
+    lease_id = LeaseId(VALID_UUIDV7)
+    for unprintable in (ValueError(10**5000), _BrokenStrError()):
+        lost = LeaseLostError(lease_id, "consumer-1", unprintable)
+        assert lost.cause is unprintable
+        assert type(unprintable).__name__ in str(lost)
+        assert "<unprintable>" in str(lost)
+
+        rel = LeaseReleaseError(lease_id, "consumer-1", unprintable, timed_out=False)
+        assert rel.cause is unprintable
+        assert rel.timed_out is False
+        assert type(unprintable).__name__ in str(rel)
+        assert "<unprintable>" in str(rel)
+
+
+async def test_unprintable_cause_in_renew_sleep_never_escapes_into_task_group(
+    respx2_router: respx2.MockRouter,
+) -> None:
+    """HA1a: `policy.sleep` raising `ValueError(10**5000)` stays in helper; siblings keep going."""
+    respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
+        HTTPStatus.OK,
+        json={"pocket": "queued", "lease_id": VALID_UUIDV7},
+    )
+    huge_sleep_exc = ValueError(10**5000)
+    fake_sleep = _FakeSleep()
+    fake_sleep.fail_on(0, huge_sleep_exc, sync=False)
+    body_gate = anyio.Event()
+    sibling_stop = anyio.Event()
+    sibling_ticks = 0
+
+    async with (
+        _watchdog(fake_sleep=fake_sleep, events=[body_gate, sibling_stop]) as wd,
+        PachinkoClient(BASE_URL) as client,
+        anyio.create_task_group() as tg,
+    ):
+
+        async def _sibling() -> None:
+            nonlocal sibling_ticks
+            while not sibling_stop.is_set():
+                sibling_ticks += 1
+                await anyio.lowlevel.checkpoint()
+
+        async def _run() -> None:
+            async with client.hold_lease(
+                VALID_UUIDV7,
+                "consumer-1",
+                task_group=tg,
+                policy=LeaseHoldPolicy(sleep=fake_sleep),
+            ):
+                await fake_sleep.wait_started(0)
+                fake_sleep.release(0)
+                await body_gate.wait()
+
+        tg.start_soon(_sibling)
+        await anyio.lowlevel.checkpoint()
+        tasks_before = {task.id for task in anyio.get_running_tasks()}
+
+        with pytest.raises(LeaseLostError) as lost_info:
+            await _run()
+
+        tasks_after = {task.id for task in anyio.get_running_tasks()}
+        ticks_at_exit = sibling_ticks
+        await anyio.lowlevel.checkpoint()
+        await anyio.lowlevel.checkpoint()
+        ticks_after_exit = sibling_ticks
+        sibling_stop.set()
+
+    assert not wd.fired
+    assert lost_info.value.cause is huge_sleep_exc
+    assert lost_info.value.__cause__ is huge_sleep_exc
+    assert "ValueError" in str(lost_info.value)
+    assert "<unprintable>" in str(lost_info.value)
+    assert tasks_after == tasks_before
+    assert ticks_after_exit > ticks_at_exit
+
+
+async def test_unprintable_cause_in_exit_release_never_replaces_body_exc(
+    respx2_router: respx2.MockRouter,
+) -> None:
+    """HA1b: exit release raising `ValueError(10**5000)` leaves `body_exc` intact with a note."""
+    huge_release_exc = ValueError(10**5000)
+
+    def _release_raises_unprintable(_request: httpx2.Request) -> httpx2.Response:
+        raise huge_release_exc
+
+    respx2_router.post(f"{BASE_URL}/leases/{OTHER_UUIDV7}/release").mock(
+        side_effect=_release_raises_unprintable,
+    )
+    fake_sleep = _FakeSleep()
+    body_sentinel = RuntimeError("body error must survive")
+
+    async with (
+        _watchdog(fake_sleep=fake_sleep) as wd,
+        PachinkoClient(BASE_URL) as client,
+        anyio.create_task_group() as tg,
+    ):
+
+        async def _run() -> None:
+            async with client.hold_lease(
+                OTHER_UUIDV7,
+                "consumer-1",
+                task_group=tg,
+                policy=LeaseHoldPolicy(sleep=fake_sleep),
+            ):
+                await fake_sleep.wait_started(0)
+                raise body_sentinel
+
+        with pytest.raises(RuntimeError, match="body error must survive") as body_info:
+            await _run()
+
+    assert not wd.fired
+    assert body_info.value is body_sentinel
+    notes = getattr(body_sentinel, "__notes__", [])
+    assert len(notes) == 1
+    assert "LeaseReleaseError" in notes[0]
+    assert "ValueError" in notes[0]
+    assert "<unprintable>" in notes[0]
 
 
 async def test_hold_lease_call_is_plain_def_and_raises_nothing_until_aenter() -> None:
@@ -676,6 +877,7 @@ async def test_aenter_validation_order_and_invalid_arguments(
     respx2_router: respx2.MockRouter,
 ) -> None:
     """`ClientClosedError` precedes argument checks; bad args fail before starting any task."""
+    aenter_invalid_views: dict[str, str] = {}
     async with anyio.create_task_group() as tg:
         # NEW client -> ClientClosedError even with bad args.
         new_client = PachinkoClient(BASE_URL)
@@ -716,25 +918,31 @@ cause| None
                 123,
                 None,
             ):
-                with pytest.raises(InvalidArgumentError):
+                with pytest.raises(InvalidArgumentError) as exc_info:
                     async with client.hold_lease(
                         cast("str", bad_lease_id),
                         "consumer-1",
                         task_group=tg,
                     ):
                         pytest.fail("body must not run")
+                assert "lease_id" in exc_info.value.detail
+                if bad_lease_id == VALID_UUIDV7.upper():
+                    aenter_invalid_views["bad-lease-id"] = error_view(exc_info.value)
 
             for bad_consumer_id in ("", "bad\ud800", 123, None):
-                with pytest.raises(InvalidArgumentError):
+                with pytest.raises(InvalidArgumentError) as exc_info:
                     async with client.hold_lease(
                         VALID_UUIDV7,
                         cast("str", bad_consumer_id),
                         task_group=tg,
                     ):
                         pytest.fail("body must not run")
+                assert "consumer_id" in exc_info.value.detail
+                if bad_consumer_id == "":
+                    aenter_invalid_views["empty-consumer-id"] = error_view(exc_info.value)
 
             for bad_expires_at in (-1, True, False, 1.5, "100"):
-                with pytest.raises(InvalidArgumentError):
+                with pytest.raises(InvalidArgumentError) as exc_info:
                     async with client.hold_lease(
                         VALID_UUIDV7,
                         "consumer-1",
@@ -742,9 +950,14 @@ cause| None
                         initial_expires_at=cast("int", bad_expires_at),
                     ):
                         pytest.fail("body must not run")
+                assert "initial_expires_at" in exc_info.value.detail
+                if bad_expires_at == -1:
+                    aenter_invalid_views["negative-expires-at"] = error_view(exc_info.value)
+                elif bad_expires_at is True:
+                    aenter_invalid_views["bool-expires-at"] = error_view(exc_info.value)
 
             for bad_policy in (None, {}, object()):
-                with pytest.raises(InvalidArgumentError):
+                with pytest.raises(InvalidArgumentError) as exc_info:
                     async with client.hold_lease(
                         VALID_UUIDV7,
                         "consumer-1",
@@ -752,7 +965,34 @@ cause| None
                         policy=cast("LeaseHoldPolicy", bad_policy),
                     ):
                         pytest.fail("body must not run")
+                assert "policy" in exc_info.value.detail
+                if bad_policy is None:
+                    aenter_invalid_views["none-policy"] = error_view(exc_info.value)
 
+    assert aenter_invalid_views == snapshot(
+        {
+            "bad-lease-id": """\
+raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+cause| None
+""",
+            "empty-consumer-id": """\
+raised| InvalidArgumentError: consumer_id must not be empty.
+cause| None
+""",
+            "negative-expires-at": """\
+raised| InvalidArgumentError: initial_expires_at must be >= 0.
+cause| None
+""",
+            "bool-expires-at": """\
+raised| InvalidArgumentError: initial_expires_at must be a non-negative int or None.
+cause| None
+""",
+            "none-policy": """\
+raised| InvalidArgumentError: policy must be a LeaseHoldPolicy instance.
+cause| None
+""",
+        }
+    )
     assert respx2_router.calls.call_count == 0
 
 
@@ -1330,6 +1570,7 @@ class _MixedGroupRun:
     tg: anyio.abc.TaskGroup
     fake_sleep: _FakeSleep
     body_gate: anyio.Event
+    child_ready: anyio.Event
 
 
 async def _run_mixed_group_body(run: _MixedGroupRun, held_box: list[HeldLease]) -> None:
@@ -1344,10 +1585,9 @@ async def _run_mixed_group_body(run: _MixedGroupRun, held_box: list[HeldLease]) 
         held_box.append(held)
         if run.mode == "inner-task-group-409":
             async with anyio.create_task_group() as inner_tg:
-                child_ready = anyio.Event()
 
                 async def _child() -> None:
-                    child_ready.set()
+                    run.child_ready.set()
                     try:
                         await run.body_gate.wait()
                     except cancelled_cls:
@@ -1355,7 +1595,7 @@ async def _run_mixed_group_body(run: _MixedGroupRun, held_box: list[HeldLease]) 
                         raise ValueError(msg) from None
 
                 inner_tg.start_soon(_child)
-                await child_ready.wait()
+                await run.child_ready.wait()
                 await run.fake_sleep.wait_started(0)
                 run.fake_sleep.release(0)
                 await run.body_gate.wait()
@@ -1416,13 +1656,17 @@ async def test_mixed_base_exception_group_runs_cleanup_and_propagates_stripped_r
     renew_route, release_route = _setup_mixed_group_routes(respx2_router, mode)
     fake_sleep = _FakeSleep()
     body_gate = anyio.Event()
+    child_ready = anyio.Event()
     sibling_stop = anyio.Event()
     sibling_ticks = 0
     cancelled_cls = anyio.get_cancelled_exc_class()
     held_box: list[HeldLease] = []
 
     async with (
-        _watchdog(fake_sleep=fake_sleep, events=[body_gate, sibling_stop]) as wd,
+        _watchdog(
+            fake_sleep=fake_sleep,
+            events=[body_gate, child_ready, sibling_stop],
+        ) as wd,
         PachinkoClient(BASE_URL) as client,
         anyio.create_task_group() as tg,
     ):
@@ -1437,7 +1681,7 @@ async def test_mixed_base_exception_group_runs_cleanup_and_propagates_stripped_r
         await anyio.lowlevel.checkpoint()
         tasks_before = {task.id for task in anyio.get_running_tasks()}
 
-        run = _MixedGroupRun(mode, client, tg, fake_sleep, body_gate)
+        run = _MixedGroupRun(mode, client, tg, fake_sleep, body_gate, child_ready)
         with pytest.raises(ExceptionGroup) as exc_info:
             await _run_mixed_group_body(run, held_box)
 
@@ -3694,11 +3938,25 @@ def test_hold_lease_and_pull_docstrings_carry_lost_batch_recovery_and_clock_guid
         assert token in hold_doc, f"missing {token!r} in PachinkoClient.hold_lease docstring"
         assert token in pull_doc, f"missing {token!r} in PachinkoClient.pull docstring"
 
+    for name, raw_doc in (
+        ("PachinkoClient.hold_lease", hold_doc),
+        ("PachinkoClient.pull", pull_doc),
+        ("HeldLease", held_doc),
+        ("HeldLease.expires_at", expires_doc),
+    ):
+        normalized = " ".join(raw_doc.split())
+        assert "anchored monotonic" in normalized, (
+            f"missing 'anchored monotonic' in {name} docstring"
+        )
+        assert "not comparable with the local wall clock" in normalized, (
+            f"missing local wall clock warning in {name} docstring"
+        )
+        assert "host suspend" in normalized, f"missing 'host suspend' in {name} docstring"
+
     assert "limit=0" in pull_doc
     assert "T46" in pull_doc
     assert "client.release" in hold_doc
     assert "client.release" in held_doc
-    assert "anchored monotonic" in expires_doc
 
 
 async def test_lost_batch_recovery_workflow_get_lease_renew_hold_lease(
@@ -3804,6 +4062,10 @@ _RENEW_PATH_STUBS: dict[str, httpx2.Response | Exception] = {
         json={"error": "lease_not_yours", "message": "not yours"},
     ),
     "renew_retries_exhausted": httpx2.ConnectError("down"),
+    "renew_408_exhausted": httpx2.Response(
+        HTTPStatus.REQUEST_TIMEOUT,
+        json={"error": "request_timeout", "message": "owner busy"},
+    ),
     "renew_not_ready_fatal": httpx2.Response(
         HTTPStatus.SERVICE_UNAVAILABLE,
         json={"error": "not_ready", "message": "draining"},
@@ -3812,9 +4074,12 @@ _RENEW_PATH_STUBS: dict[str, httpx2.Response | Exception] = {
 _RELEASE_OK_PATHS = frozenset(
     {
         "normal_return",
+        "normal_exit_cancels_inflight_renew",
         "body_raises",
         "outer_cancelled",
         "renew_retries_exhausted",
+        "renew_408_exhausted",
+        "renew_attempt_timeout_exhausted",
         "renew_not_ready_fatal",
         "renew_sleep_raises_fatal",
     },
@@ -3826,6 +4091,7 @@ def _configure_path_routes(
     path: str,
     *,
     stall_gate: anyio.Event,
+    renew_entered: anyio.Event,
 ) -> None:
     """Configure `respx2` routes for one path of the all-paths task-cleanup matrix."""
     renew_url = f"{BASE_URL}/leases/{VALID_UUIDV7}/renew"
@@ -3835,6 +4101,15 @@ def _configure_path_routes(
         router.post(renew_url).mock(side_effect=renew_stub)
     elif renew_stub is not None:
         router.post(renew_url).mock(return_value=renew_stub)
+    elif path in {"renew_attempt_timeout_exhausted", "normal_exit_cancels_inflight_renew"}:
+
+        async def _stalled_renew(_request: httpx2.Request) -> httpx2.Response:
+            renew_entered.set()
+            await stall_gate.wait()
+            return _renew_response()
+
+        router.post(renew_url).mock(side_effect=_stalled_renew)
+
     if path in _RELEASE_OK_PATHS:
         router.post(release_url).respond(
             HTTPStatus.OK,
@@ -3862,6 +4137,7 @@ class _CleanupEnv:
     fake_sleep: _FakeSleep
     policy: LeaseHoldPolicy
     body_gate: anyio.Event
+    renew_entered: anyio.Event
     on_active: Callable[[], None]
 
 
@@ -3874,10 +4150,13 @@ async def _run_cleanup_body(path: str, env: _CleanupEnv) -> None:
         task_group=env.tg,
         policy=env.policy,
     ):
-        if path != "renew_sleep_raises_fatal":
-            await env.fake_sleep.wait_started(0)
+        await env.fake_sleep.wait_started(0)
         env.on_active()
         if path in {"normal_return", "release_fails", "release_timeout"}:
+            return
+        if path == "normal_exit_cancels_inflight_renew":
+            env.fake_sleep.release(0)
+            await env.renew_entered.wait()
             return
         if path == "body_raises":
             msg = "boom"
@@ -3893,9 +4172,8 @@ async def _run_cleanup_body(path: str, env: _CleanupEnv) -> None:
         if path == "renew_client_closed_fatal":
             assert env.supplied is not None
             await env.supplied.aclose()
-        if path != "renew_sleep_raises_fatal":
-            env.fake_sleep.release(0)
-        if path == "renew_retries_exhausted":
+        env.fake_sleep.release(0)
+        if path in {"renew_retries_exhausted", "renew_408_exhausted"}:
             await env.fake_sleep.wait_started(1)
             env.fake_sleep.release(1)
         await env.body_gate.wait()
@@ -3924,6 +4202,7 @@ async def _drive_cleanup_path(path: str, env: _CleanupEnv) -> None:
 
     expected_exc: type[BaseException] | None = {
         "normal_return": None,
+        "normal_exit_cancels_inflight_renew": None,
         "body_raises": ValueError,
         "mixed_base_exception_group": ExceptionGroup,
         "release_fails": LeaseReleaseError,
@@ -3941,12 +4220,15 @@ async def _drive_cleanup_path(path: str, env: _CleanupEnv) -> None:
     "path",
     [
         pytest.param("normal_return", id="normal-return"),
+        pytest.param("normal_exit_cancels_inflight_renew", id="normal-exit-cancels-inflight"),
         pytest.param("body_raises", id="body-raises"),
         pytest.param("mixed_base_exception_group", id="mixed-base-exception-group"),
         pytest.param("outer_cancelled", id="outer-cancelled"),
         pytest.param("renew_lease_not_active", id="renew-lease-not-active"),
         pytest.param("renew_lease_not_yours", id="renew-lease-not-yours"),
         pytest.param("renew_retries_exhausted", id="renew-retries-exhausted"),
+        pytest.param("renew_408_exhausted", id="renew-408-exhausted"),
+        pytest.param("renew_attempt_timeout_exhausted", id="renew-attempt-timeout-exhausted"),
         pytest.param("renew_not_ready_fatal", id="renew-not-ready-fatal"),
         pytest.param("renew_client_closed_fatal", id="renew-client-closed-fatal"),
         pytest.param("renew_sleep_raises_fatal", id="renew-sleep-raises-fatal"),
@@ -3961,17 +4243,28 @@ async def test_no_helper_task_outlives_hold_lease_and_siblings_keep_running_acro
 ) -> None:
     """Every path cleans up the helper task before exit while sibling tasks keep running."""
     stall_gate = anyio.Event()
+    renew_entered = anyio.Event()
     body_gate = anyio.Event()
     sibling_stop = anyio.Event()
-    _configure_path_routes(respx2_cancel_router, path, stall_gate=stall_gate)
+    _configure_path_routes(
+        respx2_cancel_router,
+        path,
+        stall_gate=stall_gate,
+        renew_entered=renew_entered,
+    )
 
     fake_sleep = _FakeSleep()
     if path == "renew_sleep_raises_fatal":
-        fake_sleep.fail_on(0, RuntimeError("sleep boom"), sync=True)
+        fake_sleep.fail_on(0, RuntimeError("sleep boom"), sync=False)
 
-    # Tiny real release_timeout for release_timeout path so move_on_after fires promptly.
+    # Tiny real timeouts only where `move_on_after` must fire promptly in the matrix.
     policy = LeaseHoldPolicy(
-        renew_retry_delays=(0.0,) if path == "renew_retries_exhausted" else (),
+        renew_attempt_timeout=(
+            TINY_TIMEOUT_SECONDS if path == "renew_attempt_timeout_exhausted" else 10.0
+        ),
+        renew_retry_delays=(
+            (0.0,) if path in {"renew_retries_exhausted", "renew_408_exhausted"} else ()
+        ),
         release_timeout=TINY_TIMEOUT_SECONDS if path == "release_timeout" else 5.0,
         sleep=fake_sleep,
     )
@@ -3983,7 +4276,7 @@ async def test_no_helper_task_outlives_hold_lease_and_siblings_keep_running_acro
         async with (
             _watchdog(
                 fake_sleep=fake_sleep,
-                events=[stall_gate, body_gate, sibling_stop],
+                events=[stall_gate, renew_entered, body_gate, sibling_stop],
             ) as wd,
             PachinkoClient(BASE_URL, http_client=supplied) as client,
             anyio.create_task_group() as tg,
@@ -4011,6 +4304,7 @@ async def test_no_helper_task_outlives_hold_lease_and_siblings_keep_running_acro
                 fake_sleep=fake_sleep,
                 policy=policy,
                 body_gate=body_gate,
+                renew_entered=renew_entered,
                 on_active=_record_during,
             )
             await _drive_cleanup_path(path, env)
@@ -4029,7 +4323,7 @@ async def test_no_helper_task_outlives_hold_lease_and_siblings_keep_running_acro
             await supplied.aclose()
 
     assert not wd.fired
-    if path not in {"startup_aborted", "renew_sleep_raises_fatal"}:
+    if path != "startup_aborted":
         assert during_extra_tasks == 1
     assert tasks_after == tasks_before
     assert fake_sleep.active == 0

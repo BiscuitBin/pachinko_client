@@ -3,6 +3,7 @@
 """Structured-concurrency held-lease helper, policy, handle, and error types."""
 
 import math
+import sys
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
@@ -25,6 +26,16 @@ from pachinko_client._errors import (
 from pachinko_client._types import ReleaseResult, RenewResult
 
 
+def _format_exception_cause(cause: Exception) -> str:
+    """Format `cause` for error detail strings without raising from `str(cause)`."""
+    type_name = type(cause).__name__
+    try:
+        rendered = str(cause)
+    except Exception:  # noqa: BLE001 -- arbitrary Exception.__str__() may raise any Exception (HA1).
+        return f"{type_name}: <unprintable>"
+    return f"{type_name}: {rendered}"
+
+
 def _reconstruct_lease_lost_error(
     exc_cls: type["LeaseLostError"],
     lease_id: LeaseId,
@@ -39,9 +50,8 @@ def _reconstruct_lease_release_error(
     lease_id: LeaseId,
     consumer_id: str,
     cause: Exception | None,
-    timed_out: bool,  # noqa: FBT001 -- positional pickle reconstruction helper.
 ) -> "LeaseReleaseError":
-    return exc_cls(lease_id, consumer_id, cause, timed_out=timed_out)
+    return exc_cls(lease_id, consumer_id, cause, timed_out=cause is None)
 
 
 class LeaseLostError(PachinkoError):
@@ -71,7 +81,7 @@ class LeaseLostError(PachinkoError):
         self.cause = raw_cause
         detail = (
             f"Lease {raw_lease_id.value} for consumer {validated_consumer_id!r} was lost: "
-            f"{type(raw_cause).__name__}: {raw_cause}"
+            f"{_format_exception_cause(raw_cause)}"
         )
         super().__init__(detail)
 
@@ -134,7 +144,7 @@ class LeaseReleaseError(PachinkoError):
             detail = (
                 f"Exit release for lease {raw_lease_id.value} "
                 f"(consumer {validated_consumer_id!r}) failed: "
-                f"{type(raw_cause).__name__}: {raw_cause}"
+                f"{_format_exception_cause(raw_cause)}"
             )
         self.lease_id = raw_lease_id
         self.consumer_id = validated_consumer_id
@@ -148,7 +158,7 @@ class LeaseReleaseError(PachinkoError):
         """Support `copy` and `pickle` (including `add_note` notes)."""
         return (
             _reconstruct_lease_release_error,
-            (type(self), self.lease_id, self.consumer_id, self.cause, self.timed_out),
+            (type(self), self.lease_id, self.consumer_id, self.cause),
             self.__dict__,
         )
 
@@ -240,6 +250,9 @@ class HeldLease:
     Exposes strictly four read-only properties (`lease_id`, `consumer_id`, `expires_at`, and
     `release_result`) and no methods; callers call `client.ack(...)` and `client.nack(...)`
     directly and must not call `client.release(...)` on the held lease inside the block.
+    `expires_at` is milliseconds since the Unix epoch on the service's anchored monotonic
+    clock; it is not comparable with the local wall clock and falls behind wall time across
+    a host suspend.
     """
 
     __slots__ = ("_state",)
@@ -260,7 +273,11 @@ class HeldLease:
 
     @property
     def expires_at(self) -> int | None:
-        """Latest known expiry in anchored monotonic epoch ms (not local wall time), or `None`."""
+        """Latest known expiry in milliseconds since the Unix epoch, or `None`.
+
+        Comes from the service's anchored monotonic clock; it is not comparable with the
+        local wall clock and falls behind wall time across a host suspend.
+        """
         return self._state.expires_at
 
     @property
@@ -303,14 +320,8 @@ class _BodyExitInfo:
     """Classified result of exiting `body_scope` at the start of `__aexit__`."""
 
     suppressed: bool
-    raised_remainder: BaseException | None
     outer_cancelled: bool
     body_exc: BaseException | None
-
-
-def _is_retryable_renew_error(exc: Exception) -> bool:
-    """Return True iff `exc` is retryable in background renewal (`TransportError` or `408`)."""
-    return isinstance(exc, (TransportError, RequestTimeoutError))
 
 
 def _is_pure_cancellation(exc: BaseException, cancelled_cls: type[BaseException]) -> bool:
@@ -337,20 +348,17 @@ def _classify_body_exit(
     if effective_exc is None:
         return _BodyExitInfo(
             suppressed=suppressed,
-            raised_remainder=None,
             outer_cancelled=False,
             body_exc=None,
         )
     if _is_pure_cancellation(effective_exc, cancelled_cls):
         return _BodyExitInfo(
             suppressed=suppressed,
-            raised_remainder=raised_remainder,
             outer_cancelled=True,
             body_exc=None,
         )
     return _BodyExitInfo(
         suppressed=suppressed,
-        raised_remainder=raised_remainder,
         outer_cancelled=False,
         body_exc=effective_exc,
     )
@@ -410,7 +418,7 @@ class _HoldLeaseContextManager(AbstractAsyncContextManager[HeldLease]):
         self._body_scope.cancel()
 
     async def _attempt_single_renew(self) -> Exception | None:
-        """Run one bounded `renew` attempt; return `None` on success or the failing `Exception`."""
+        """Run one bounded `renew` attempt; return `None` on success or a retryable error."""
         caught: Exception | None = None
         with anyio.move_on_after(self._policy.renew_attempt_timeout):
             try:
@@ -418,7 +426,7 @@ class _HoldLeaseContextManager(AbstractAsyncContextManager[HeldLease]):
                     self._state.lease_id,
                     self._state.consumer_id,
                 )
-            except Exception as exc:  # noqa: BLE001 -- renew loop catches every Exception internally (decision 0018).
+            except (TransportError, RequestTimeoutError) as exc:
                 caught = exc
             else:
                 self._state.expires_at = renewed.expires_at
@@ -437,7 +445,7 @@ class _HoldLeaseContextManager(AbstractAsyncContextManager[HeldLease]):
             error = await self._attempt_single_renew()
             if error is None:
                 return True
-            if not _is_retryable_renew_error(error) or attempt >= len(retry_delays):
+            if attempt >= len(retry_delays):
                 self._record_renew_loss(error)
                 return False
             if self._renew_scope.cancel_called:
@@ -493,19 +501,6 @@ class _HoldLeaseContextManager(AbstractAsyncContextManager[HeldLease]):
             timed_out=True,
         )
 
-    def _exit_body_scope(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> tuple[bool, BaseException | None]:
-        """Exit `body_scope` while capturing any stripped remainder `BaseException`."""
-        try:
-            suppressed = bool(self._body_scope.__exit__(exc_type, exc_val, exc_tb))
-        except BaseException as remaining:  # noqa: BLE001 -- capture stripped remainder before cleanup.
-            return False, remaining
-        return suppressed, None
-
     async def _resolve_exit_outcome(
         self,
         exit_info: _BodyExitInfo,
@@ -515,14 +510,6 @@ class _HoldLeaseContextManager(AbstractAsyncContextManager[HeldLease]):
     ) -> bool:
         """Apply Decision 0018 Section 8 exception precedence and pending cancellation."""
         if exit_info.outer_cancelled or exit_info.body_exc is not None:
-            if exit_info.body_exc is not None:
-                _attach_secondary_notes(
-                    exit_info.body_exc,
-                    renew_error=renew_error,
-                    release_error=release_error,
-                )
-            if exit_info.raised_remainder is not None:
-                raise exit_info.raised_remainder
             return False
 
         await anyio.lowlevel.checkpoint_if_cancelled()
@@ -589,30 +576,47 @@ class _HoldLeaseContextManager(AbstractAsyncContextManager[HeldLease]):
     ) -> bool:
         """Stop background renewal, run shielded bounded release, and resolve precedence."""
         cancelled_cls = anyio.get_cancelled_exc_class()
-        suppressed, raised_remainder = self._exit_body_scope(exc_type, exc_val, exc_tb)
-        exit_info = _classify_body_exit(
-            exc_val=exc_val,
-            suppressed=suppressed,
-            raised_remainder=raised_remainder,
-            cancelled_cls=cancelled_cls,
-        )
-
-        # Shielded block 1: stop the renew task and wait for it before reading `_renew_error`.
-        with anyio.CancelScope(shield=True):
-            self._renew_scope.cancel()
-            await self._renew_done.wait()
-
-        renew_error = self._renew_error
-        skip_release = renew_error is not None and isinstance(
-            renew_error.cause,
-            (LeaseNotActiveError, LeaseNotYoursError),
-        )
-
-        # Shielded block 2: bounded exit release (zero checkpoint between blocks 1 and 2).
+        suppressed = False
+        body_exit_returned = False
+        raised_remainder: BaseException | None = None
+        renew_error: LeaseLostError | None = None
         release_error: LeaseReleaseError | None = None
-        if not skip_release:
+        exit_info: _BodyExitInfo
+        try:
+            suppressed = bool(self._body_scope.__exit__(exc_type, exc_val, exc_tb))
+            body_exit_returned = True
+        finally:
+            if not body_exit_returned:
+                raised_remainder = sys.exception()
+            exit_info = _classify_body_exit(
+                exc_val=exc_val,
+                suppressed=suppressed,
+                raised_remainder=raised_remainder,
+                cancelled_cls=cancelled_cls,
+            )
+
+            # Shielded block 1: stop the renew task and wait for it before reading `_renew_error`.
             with anyio.CancelScope(shield=True):
-                release_error = await self._run_bounded_release()
+                self._renew_scope.cancel()
+                await self._renew_done.wait()
+
+            renew_error = self._renew_error
+            skip_release = renew_error is not None and isinstance(
+                renew_error.cause,
+                (LeaseNotActiveError, LeaseNotYoursError),
+            )
+
+            # Shielded block 2: bounded exit release (zero checkpoint between blocks 1 and 2).
+            if not skip_release:
+                with anyio.CancelScope(shield=True):
+                    release_error = await self._run_bounded_release()
+
+            if exit_info.body_exc is not None:
+                _attach_secondary_notes(
+                    exit_info.body_exc,
+                    renew_error=renew_error,
+                    release_error=release_error,
+                )
 
         return await self._resolve_exit_outcome(
             exit_info,
