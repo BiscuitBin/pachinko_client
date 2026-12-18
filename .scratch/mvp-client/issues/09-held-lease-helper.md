@@ -279,6 +279,47 @@ Per the maintainer's request, the rework hand-back will propose a follow-up tick
 2. **Rewrite `_hold_lease.py` for `Batch.hold()` / `Lease.hold()` + Round 5 `_safe_cause_class_name`:** write red tests for all 12 Rework criteria, all 8 precedence rows, all manager-probed unwrapping/mixed-group cases, clock-skew/backoff/min-gap simulations, Round 5 hostile causes + `str(name)` kill test, README example, and narrowed `test_structured_concurrency.py` AST controls; implement `_hold_lease.py` and `__init__.py` cleanup to green.
 3. **Update docs, `scripts/wheel_smoke.py`, `tests/test_refusals.py`, and snapshots:** update `AGENTS.md`, `README.md`, docstrings, `wheel_smoke.py`, `test_refusals.py`, regenerate inline snapshots via the snapshot commands, run every available offline check, draft the rework hand-back (including the follow-up ticket proposal and `MANAGER TO RUN` markers), commit, push, and hand back.
 
+### Rework design review triage (Astra and Neon at `0f883dd`)
+
+The reviews ran on 2026-12-17 and 2026-12-18. Both reviewers exited 0 and wrote a review, and the worktree was unchanged; Neon used the no-shell form. Below, A is Astra's finding number, N is Neon's, and M is the manager's. Every finding is accepted unless it says otherwise. Fix the decision, the specs and the rework test plan, then stop for a second design review.
+
+- **M1 = A1 = N1 (blocker): the task group is exited inside a shield.** The manager ran 0021 §3 step 2 as written. Exiting `tg` inside shielded block 1 raises `RuntimeError` on asyncio ("Attempted to exit a cancel scope that isn't the current tasks's current cancel scope") and on trio ("Cancel scope stack corrupted"). Use the probed order:
+  1. Shielded block 1 cancels `renew_scope` and awaits `renew_done`, and nothing more.
+  2. `await tg.__aexit__(...)` runs unshielded.
+  3. Shielded block 2 runs the release, outside the task group.
+
+  Put the release, the `_held_lease_ids` and `is_held` cleanup, and the notes in a `finally`, so they still run when `tg.__aexit__` raises a bare `Cancelled` (the outer cancellation that arrives there) or an unexpected group. In `__aenter__`, roll back the tracking and `tg` in a `try` that also covers `tg.__aenter__()` raising, and a startup exception that `tg.__aexit__` wraps.
+- **A2 = N2 (major): in-body `release()` or `pull()` races with a background renew.** Serialise them with one `anyio.Lock` per live object.
+  - The background renew loop holds the lock for each attempt, not across a backoff sleep. `lease.release()` and `lease.pull()` hold it for their request. `ack` and `nack` do not take it.
+  - After the renew loop acquires the lock, it stops cleanly if the lease is released or proven ended.
+  - An in-body `release()` that fails transiently leaves `release_result` as `None`. Renewal goes on, and the exit release still runs.
+  - Add gated `respx2` tests for both reply orders: release vs renew, and pull vs renew.
+- **A3 = N5 (major): a confirmed loss is not persisted.** A renew answered `409 lease_not_active` or `403 lease_not_yours`, in the body window or the shutdown window, sets `ended_on_service` on the object. A second `hold()` on it raises `InvalidArgumentError` with no task and no request. Test both windows.
+- **N3 (major): `pull` on a released or ended object goes to the wire.** `lease.pull()` on an object that is released or ended raises `InvalidArgumentError` before sending. Unlike the other lease actions, pull is not fenced by the service.
+- **Flagged point 1 (`LeaseEndedError`): rejected by the maintainer on 2026-12-18.** Add no new exported error.
+  - When `lease.pull()` is answered with a different `lease_id`, it is a lease the caller never meant to claim. Release it at once, best effort, shielded and bounded by the exit-release timeout. Then mark the object ended and raise `LeaseLostError`. Its `cause` is the same `LeaseNotActiveError` the refusal decoder builds for `409 lease_not_active`; if that cannot be built faithfully, say so in the spec and pick the closest existing error.
+  - If releasing the unwanted lease fails, attach its `LeaseReleaseError` text to the `LeaseLostError` as a note.
+  - A `no_pocket` answer marks the object ended and raises the same `LeaseLostError` with nothing to release.
+  - Drop `LeaseEndedError` from 0021, the specs, `__all__` and the test plan.
+  - The pull route carries no lease id. The maintainer asked upstream for a fenced pull in [BiscuitBin/pachinko#115](https://github.com/BiscuitBin/pachinko/issues/115). Cite it in 0021 as the reason for this workaround.
+- **N4 (major): an equal `expires_at` hammers the service.** After every successful background renew, recompute the schedule from the current `expires_at`, even when the reply equals it. Keep the stored `expires_at` rising-only.
+- **N6 (major): check order on live methods.** For every live method: an unbound object raises `InvalidArgumentError` first, a closed client raises `ClientClosedError` next, and only then do argument or state checks raise `InvalidArgumentError`. This matches the route methods. The `LeaseEndedError` contract part is moot.
+- **N7 (major): retry edge cases.**
+  - Take the expiry from the current `expires_at` at every decision, so an extension that arrives while an attempt is in flight counts.
+  - Re-check it after waking from a backoff, and stop if it has passed.
+  - Never pass a bound of zero or less to `move_on_after`.
+  - The cause is the last real exception.
+- **N8 (minor): spec drift.** Fix all three:
+  - `PrecedenceNormalBodyExit` must allow `release_result = null` when the exit release was skipped;
+  - `lease.allium` must state that `HeldRecord` snapshots are not mutated, and that `ack` and `nack` check `isinstance` before membership;
+  - known limit 2 must say that retries drop to none in that regime.
+- **N9 (minor): test-plan gaps.** Fill all four:
+  - a startup abort during `tg.start` that checks the rollback;
+  - an in-body release that fails, and the race tests above;
+  - the 301 s-ahead skew case and an equal `expires_at` reply, plus equality before and after a live update;
+  - a second `create_task_group` call, including an aliased one, inside `_hold_lease.py` as a negative control.
+- **Flagged points 2, 3 and 5:** accepted. **Flagged point 4** (yielding `self`) is accepted with the A2 lock fix.
+
 ## Behaviour
 
 Each criterion is a test on both backends.
