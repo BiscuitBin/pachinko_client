@@ -448,6 +448,18 @@ At `0f6b1b4`, `just snapshots` made no change and `just check` passed with 2928 
   - `hold()` on a lease whose `expires_at` is `10**400` enters, sends no immediate renew, and exits normally with one release;
   - a renew reply with an enormous `expires_at` does not break the loop.
 
+#### Rework hand-back second fix-round triage (Astra and Neon at `aba7e65`)
+
+At `aba7e65`, `just snapshots` made no change and `just check` passed with 2936 tests and 98.03% coverage. Both reviewers exited 0 and wrote a review, and the worktree was unchanged; Neon used the no-shell form. Every finding is accepted.
+
+- **A1 (major, code), `_hold_lease.py:232`: the one-day clamp also cuts the retry deadline.** The clamped value feeds `expiry_mono`, so any expiry beyond a day gets a 24-hour retry deadline. Astra reproduced this on both backends: on a 48-hour lease, a single `408` at hour 25 raises `LeaseLostError` with 23 hours left. 0021 §4 and `RetryUntilEstimatedExpiryAndFatalRule` require retries until the estimated expiry. Keep the two concerns apart:
+  - Track the real estimated expiry for every retry and stop decision. Compute it in integer milliseconds, and cap it only as a guard against absurd values: a private maximum of 100 years, so a value like `10**400` cannot overflow.
+  - Renew at half the tracked remaining time, as the spec says.
+  - Bound each individual sleep or `move_on_after` duration to at most one day. The loop wakes, re-checks against the anchored target and sleeps again, so a long wait is several bounded sleeps and never a changed schedule.
+  - Add a test: a 48-hour lease whose first renew, at half the remaining time, fails once with `408` keeps retrying and succeeds. Keep the enormous-expiry tests.
+- **N1 (minor, test), `test_hold_lease.py:3941-3990`: the startup-abort test cannot prove the rollback ran.** Make the test show that the cancellation arrived after `is_held` was set and `tg.__aenter__()` ran, for example by recording `get_held_lease_ids(client)` at the injection point. Assert that `_renew_loop` never reached its first anchor (`clock.delays == []`). Both of Neon's mutations must fail the test: deleting `checkpoint_if_cancelled()` in `_renew_loop`, and moving the entry checkpoint below `get_timing()`.
+- **N2 (minor, spec drift).** Record the integer-millisecond arithmetic, the expiry guard cap and the one-day bound per sleep in `helper.allium` (its private `config` and `ExpiresAtDrivenCadenceAndClockSkewLimits`) and in 0021 §4, so the formula there matches the code.
+
 #### Rework gate and fail-then-pass evidence
 
 - **Builder offline checks (sandbox lacks `just` and `lychee`):**
