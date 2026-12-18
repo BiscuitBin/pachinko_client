@@ -62,7 +62,6 @@ def test_import_pachinko_client_does_not_load_cli_stack(imported: dict[str, obje
 
 
 EXPECTED_PUBLIC_ALL: list[str] = [
-    "DEFAULT_LEASE_HOLD_POLICY",
     "DEFAULT_TIMEOUT",
     "BadRequestError",
     "Batch",
@@ -73,11 +72,9 @@ EXPECTED_PUBLIC_ALL: list[str] = [
     "ClientTimeout",
     "EqualRankError",
     "HealthStatus",
-    "HeldLease",
     "HeldRecord",
     "InvalidArgumentError",
     "Lease",
-    "LeaseHoldPolicy",
     "LeaseId",
     "LeaseLostError",
     "LeaseNotActiveError",
@@ -117,6 +114,32 @@ def test_public_api_exports_expected_surface(imported: dict[str, object]) -> Non
     """`pachinko_client.__all__` exports the exact expected public surface."""
     assert imported["all"] == EXPECTED_PUBLIC_ALL
     assert imported["all_type"] == "list"
+
+
+def test_public_all_and_removed_hold_lease_symbols(imported: dict[str, object]) -> None:
+    """Old `hold_lease` API is removed; `LeaseLostError`/`LeaseReleaseError` and T08 stay."""
+    import pachinko_client  # noqa: PLC0415 -- verify module attributes directly alongside probe
+
+    exported = imported["all"]
+    assert isinstance(exported, list)
+    assert len(exported) == len(EXPECTED_PUBLIC_ALL)
+    assert exported == EXPECTED_PUBLIC_ALL
+    for removed in ("DEFAULT_LEASE_HOLD_POLICY", "HeldLease", "LeaseHoldPolicy"):
+        assert removed not in exported
+        assert not hasattr(pachinko_client, removed)
+    assert not hasattr(pachinko_client.PachinkoClient, "hold_lease")
+    assert not hasattr(pachinko_client.PachinkoClient, "pull")
+    assert hasattr(pachinko_client.PachinkoClient, "acquire_lease")
+    for kept in (
+        "LeaseLostError",
+        "LeaseReleaseError",
+        "PublishRecord",
+        "BatchPublishOutcome",
+        "BatchPublishResult",
+        "decode_payload",
+    ):
+        assert kept in exported
+        assert hasattr(pachinko_client, kept)
 
 
 def test_version_matches_installed_metadata(imported: dict[str, object]) -> None:

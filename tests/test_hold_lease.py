@@ -1,1212 +1,2292 @@
 # Copyright 2026 Steven Cutting
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for `PachinkoClient.hold_lease`, `LeaseHoldPolicy`, `HeldLease`, and helper errors."""
+"""Tests for live `Batch`/`Lease` methods, `lease.hold()`, and Round 5 error formatting."""
 
-import copy
 import inspect
-import io
 import json
-import pickle
-import time
-import tomllib
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
-from contextlib import asynccontextmanager
-from dataclasses import FrozenInstanceError, dataclass, replace
+from collections.abc import Iterator, Sequence
+from dataclasses import FrozenInstanceError, dataclass, field
 from http import HTTPStatus
-from pathlib import Path
-from typing import cast
 
 import anyio
+import anyio.abc
 import anyio.lowlevel
 import httpx2
 import pytest
 import respx2
 from inline_snapshot import snapshot
+from typer.testing import CliRunner
 
 from pachinko_client import (
-    DEFAULT_LEASE_HOLD_POLICY,
     BadRequestError,
+    Batch,
     BodyTooLargeError,
     ClientClosedError,
-    HeldLease,
+    HeldRecord,
     InvalidArgumentError,
-    LeaseHoldPolicy,
+    Lease,
     LeaseId,
     LeaseLostError,
     LeaseNotActiveError,
     LeaseNotYoursError,
     LeaseReleaseError,
+    Mark,
+    MarkResult,
     NotReadyError,
     PachinkoClient,
-    PachinkoError,
     PocketFate,
     ProtocolError,
-    RefusalError,
+    PulledRecord,
+    PullTimeoutError,
     ReleaseResult,
+    RenewResult,
     RequestTimeoutError,
     TransportError,
     TransportTimeoutError,
+    encode_payload,
 )
+from pachinko_client._client import configure_hold_timing, get_held_lease_ids
+from pachinko_client._hold_lease import HoldTiming, _safe_cause_class_name
 from pachinko_client.cli import app as cli_app
-from snapshot_views import case_name, error_view
+from snapshot_views import error_view
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
 BASE_URL = "http://pachinko.invalid"
-VALID_UUIDV7 = "01960c90-7c4e-7b2a-9a1b-1234567890ab"
-OTHER_UUIDV7 = "01960c90-7c4e-7b2a-9a1b-ffffffffffff"
-VALID_UUIDV4 = "550e8400-e29b-41d4-a716-446655440000"
-EXPIRES_AT = 1_700_000_000_000
-WATCHDOG_SECONDS = 2.0
-# Tiny real deadline used ONLY where `anyio.move_on_after` must actually expire.
-TINY_TIMEOUT_SECONDS = 0.03
-MAX_BOUNDED_ELAPSED_SECONDS = 1.0
-DEFAULT_RENEW_INTERVAL = 30.0
-DEFAULT_RENEW_ATTEMPT_TIMEOUT = 10.0
-DEFAULT_RENEW_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 16.0)
-DEFAULT_RELEASE_TIMEOUT = 5.0
+CONSUMER_ID = "consumer-1"
+LEASE_V7 = "01960c90-7c4e-7b2a-9a1b-1234567890ab"
+LEASE_V7_ALT = "01960c90-7c4e-7b2a-9a1b-abcdef012345"
+LEASE_V4 = "550e8400-e29b-41d4-a716-446655440000"
+POCKET_KEY = "orders"
+RECORD_KEY_1 = "rec-1"
+RECORD_KEY_2 = "rec-2"
+BASE_WALL_S = 1_700_000_000.0
+BASE_MONO_S = 1_000.0
+TTL_300_S = 300.0
+TTL_10_S = 10.0
+TTL_3_S = 3.0
+ONE_SECOND = 1.0
+TWO_RENEWS = 2
+THREE_RENEWS = 3
 TWO_CALLS = 2
 THREE_CALLS = 3
 FOUR_CALLS = 4
-SIX_CALLS = 6
+FIVE_CALLS = 5
 TWO_NOTES = 2
-_ALLOWED_PICKLE_MODULES = frozenset(
-    {
-        "pachinko_client._codecs",
-        "pachinko_client._errors",
-        "pachinko_client._hold_lease",
-    },
-)
+EXTENDED_DELAY_FLOOR_S = 100.0
+# Real wall-clock bound used ONLY where anyio.move_on_after must fire (attempt/release timeout).
+TINY_TIMEOUT_S = 0.03
+LONG_LOCK_SLEEP_S = 0.08
+WATCHDOG_BOUND_S = 2.0
+HUGE_NAME_LEN = 10_000_000
+HUGE_UNPRINTABLE_INT = 10**5000
 
 
-class _HoldLeaseErrorUnpickler(pickle.Unpickler):
-    """Restricted unpickler allowing only pachinko_client codec/error/helper globals (HN4)."""
-
-    def find_class(self, module: str, name: str) -> object:
-        """Reject any pickle global outside pachinko_client's codec, error, and helper modules."""
-        if module not in _ALLOWED_PICKLE_MODULES:
-            msg = f"Unexpected pickle global: {module}.{name}"
-            raise pickle.UnpicklingError(msg)
-        return super().find_class(module, name)
+def _ms(wall_seconds: float) -> int:
+    """Convert wall-clock seconds to integer epoch milliseconds."""
+    return round(wall_seconds * 1000.0)
 
 
-def _unpickle_error(payload: bytes) -> object:
-    """Unpickle an error using `_HoldLeaseErrorUnpickler` without `pickle.loads`."""
-    return _HoldLeaseErrorUnpickler(io.BytesIO(payload)).load()
+def _pulled_record_payload(record_key: str = RECORD_KEY_1, rank: int = 1) -> dict[str, object]:
+    return {
+        "record_key": record_key,
+        "rank": rank,
+        "payload": encode_payload(b"payload"),
+    }
 
 
-class _FakeSleep:
-    """Hand-written deterministic async sleep gate for `LeaseHoldPolicy.sleep`."""
-
-    def __init__(self) -> None:
-        self.delays: list[float] = []
-        self.active: int = 0
-        self._pass_through: bool = False
-        self._started: dict[int, anyio.Event] = {}
-        self._gates: dict[int, anyio.Event] = {}
-        self._failures: dict[int, tuple[Exception, bool]] = {}
-
-    def _started_event(self, index: int) -> anyio.Event:
-        if index not in self._started:
-            self._started[index] = anyio.Event()
-        return self._started[index]
-
-    def _gate_event(self, index: int) -> anyio.Event:
-        if index not in self._gates:
-            self._gates[index] = anyio.Event()
-        return self._gates[index]
-
-    def fail_on(self, index: int, exc: Exception, *, sync: bool = False) -> None:
-        """Make the 0-based sleep call `index` raise `exc` (optionally before awaiting)."""
-        self._failures[index] = (exc, sync)
-
-    async def wait_started(self, index: int) -> None:
-        """Wait until sleep call `index` starts, or return immediately on pass-through."""
-        if self._pass_through:
-            await anyio.lowlevel.checkpoint()
-            return
-        await self._started_event(index).wait()
-
-    def release(self, index: int) -> None:
-        """Unblock the 0-based sleep call `index`."""
-        self._gate_event(index).set()
-
-    def open_pass_through(self) -> None:
-        """Unblock all current and future sleeps and `wait_started` waiters (used by watchdogs)."""
-        self._pass_through = True
-        for started in self._started.values():
-            started.set()
-        for gate in self._gates.values():
-            gate.set()
-
-    async def __call__(self, delay: float) -> None:
-        """Record `delay` and wait on this call's gate (or checkpoint in pass-through mode)."""
-        index = len(self.delays)
-        self.delays.append(delay)
-        failure = self._failures.get(index)
-        if failure is not None and failure[1]:
-            raise failure[0]
-        self.active += 1
-        try:
-            self._started_event(index).set()
-            if self._pass_through:
-                await anyio.lowlevel.checkpoint()
-            else:
-                await self._gate_event(index).wait()
-            if failure is not None:
-                raise failure[0]
-        finally:
-            self.active -= 1
+def _held_record_payload(
+    record_key: str = RECORD_KEY_1,
+    rank: int = 1,
+    mark: str = "unsettled",
+) -> dict[str, object]:
+    return {
+        "record_key": record_key,
+        "rank": rank,
+        "payload": encode_payload(b"payload"),
+        "mark": mark,
+    }
 
 
-class _WatchdogState:
-    """Mutable state exposed by `_watchdog` so tests can register gates and assert no firing."""
+def _batch_json(
+    *,
+    lease_id: str = LEASE_V7,
+    pocket_key: str = POCKET_KEY,
+    expires_at: int,
+    records: list[dict[str, object]] | None = None,
+) -> dict[str, object]:
+    return {
+        "outcome": "batch",
+        "lease_id": lease_id,
+        "pocket_key": pocket_key,
+        "expires_at": expires_at,
+        "records": [_pulled_record_payload()] if records is None else records,
+    }
+
+
+def _lease_json(
+    *,
+    lease_id: str = LEASE_V7,
+    pocket_key: str = POCKET_KEY,
+    expires_at: int,
+    records: list[dict[str, object]] | None = None,
+) -> dict[str, object]:
+    return {
+        "lease_id": lease_id,
+        "pocket_key": pocket_key,
+        "expires_at": expires_at,
+        "records": [_held_record_payload()] if records is None else records,
+    }
+
+
+def _release_json(
+    *,
+    lease_id: str = LEASE_V7,
+    pocket: str = "idle",
+) -> dict[str, object]:
+    return {"pocket": pocket, "lease_id": lease_id}
+
+
+def _refusal_json(code: str, message: str = "refused") -> dict[str, str]:
+    return {"error": code, "message": message}
+
+
+class _FakeHoldClock:
+    """Deterministic fake wall/monotonic clock + gate-controlled sleep for `HoldTiming`."""
 
     def __init__(
         self,
         *,
-        fake_sleep: _FakeSleep | None = None,
-        events: Sequence[anyio.Event] = (),
-        scopes: Sequence[anyio.CancelScope] = (),
+        wall_s: float = BASE_WALL_S,
+        mono_s: float = BASE_MONO_S,
+        auto_advance: bool = False,
     ) -> None:
-        self.fired: bool = False
-        self._fake_sleep = fake_sleep
-        self._events: list[anyio.Event] = list(events)
-        self._scopes: list[anyio.CancelScope] = list(scopes)
+        self.wall_s = wall_s
+        self.mono_s = mono_s
+        self.auto_advance = auto_advance
+        self.delays: list[float] = []
+        self.pass_through = False
+        self._started: list[anyio.Event] = []
+        self._release: list[anyio.Event] = []
+        self._custom_advances: dict[int, tuple[float, float]] = {}
 
-    def watch_event(self, gate: anyio.Event) -> None:
-        """Register an `anyio.Event` that the watchdog must set if it fires."""
-        self._events.append(gate)
+    def wall_time(self) -> float:
+        return self.wall_s
 
-    def watch_scope(self, scope: anyio.CancelScope) -> None:
-        """Register a `CancelScope` that the watchdog must cancel if it fires."""
-        self._scopes.append(scope)
+    def monotonic(self) -> float:
+        return self.mono_s
 
-    def trip(self) -> None:
-        """Unblock every registered gate, switch `_FakeSleep` to pass-through, and mark fired."""
+    def advance(self, delta_s: float, *, wall_delta_s: float | None = None) -> None:
+        """Advance virtual monotonic clock (and wall clock by `wall_delta_s` or `delta_s`)."""
+        self.mono_s += delta_s
+        self.wall_s += delta_s if wall_delta_s is None else wall_delta_s
+
+    def _ensure_slot(self, index: int) -> None:
+        while len(self._started) <= index:
+            ev_started = anyio.Event()
+            ev_release = anyio.Event()
+            if self.pass_through:
+                ev_started.set()
+                ev_release.set()
+            self._started.append(ev_started)
+            self._release.append(ev_release)
+
+    async def sleep(self, delay: float) -> None:
+        idx = len(self.delays)
+        self.delays.append(delay)
+        self._ensure_slot(idx)
+        self._started[idx].set()
+        if self.pass_through:
+            await anyio.lowlevel.checkpoint()
+            return
+        if self.auto_advance:
+            await anyio.lowlevel.checkpoint()
+            self.mono_s += delay
+            self.wall_s += delay
+            return
+        await self._release[idx].wait()
+        if idx in self._custom_advances:
+            mono_d, wall_d = self._custom_advances.pop(idx)
+            self.mono_s += mono_d
+            self.wall_s += wall_d
+        else:
+            self.mono_s += delay
+            self.wall_s += delay
+
+    async def wait_started(self, count: int) -> None:
+        """Wait until at least `count` sleep calls have started (immediate in pass-through)."""
+        if self.pass_through:
+            return
+        self._ensure_slot(count - 1)
+        await self._started[count - 1].wait()
+
+    def release(
+        self,
+        count: int,
+        *,
+        mono_advance: float | None = None,
+        wall_advance: float | None = None,
+    ) -> None:
+        """Unblock the `count`-th (1-based) sleep call."""
+        idx = count - 1
+        self._ensure_slot(idx)
+        if mono_advance is not None or wall_advance is not None:
+            default_d = self.delays[idx] if idx < len(self.delays) else 0.0
+            m_adv = default_d if mono_advance is None else mono_advance
+            w_adv = m_adv if wall_advance is None else wall_advance
+            self._custom_advances[idx] = (m_adv, w_adv)
+        self._release[idx].set()
+
+    async def step(
+        self,
+        count: int,
+        *,
+        mono_advance: float | None = None,
+        wall_advance: float | None = None,
+    ) -> None:
+        """Wait for sleep `count` to start, then release it."""
+        await self.wait_started(count)
+        self.release(count, mono_advance=mono_advance, wall_advance=wall_advance)
+
+    def open_pass_through(self) -> None:
+        """Unblock every current and future `sleep` and `wait_started` call (watchdog rescue)."""
+        self.pass_through = True
+        for ev in self._started:
+            ev.set()
+        for ev in self._release:
+            ev.set()
+
+    def timing(
+        self,
+        *,
+        renew_attempt_timeout: float = 10.0,
+        release_timeout: float = 5.0,
+    ) -> HoldTiming:
+        return HoldTiming(
+            renew_attempt_timeout=renew_attempt_timeout,
+            release_timeout=release_timeout,
+            wall_time=self.wall_time,
+            monotonic=self.monotonic,
+            sleep=self.sleep,
+        )
+
+
+@dataclass(slots=True)
+class _Watchdog:
+    """In-test sibling watchdog that opens every gate after a bounded real wait."""
+
+    fired: bool = False
+    _done: anyio.Event = field(default_factory=anyio.Event)
+
+    def stop(self) -> None:
+        self._done.set()
+
+    def spawn(
+        self,
+        tg: anyio.abc.TaskGroup,
+        *,
+        gates: Sequence[anyio.Event] = (),
+        clock: _FakeHoldClock | None = None,
+        cancel_scopes: Sequence[anyio.CancelScope] = (),
+        bound_seconds: float = WATCHDOG_BOUND_S,
+    ) -> None:
+        tg.start_soon(self._run, gates, clock, cancel_scopes, bound_seconds)
+
+    async def _run(
+        self,
+        gates: Sequence[anyio.Event],
+        clock: _FakeHoldClock | None,
+        cancel_scopes: Sequence[anyio.CancelScope],
+        bound_seconds: float,
+    ) -> None:
+        with anyio.move_on_after(bound_seconds):
+            await self._done.wait()
+            return
         self.fired = True
-        if self._fake_sleep is not None:
-            self._fake_sleep.open_pass_through()
-        for gate in self._events:
+        if clock is not None:
+            clock.open_pass_through()
+        for gate in gates:
             gate.set()
-        for scope in self._scopes:
+        for scope in cancel_scopes:
             scope.cancel()
 
 
-@asynccontextmanager
-async def _watchdog(
-    *,
-    limit_seconds: float = WATCHDOG_SECONDS,
-    fake_sleep: _FakeSleep | None = None,
-    events: Sequence[anyio.Event] = (),
-    scopes: Sequence[anyio.CancelScope] = (),
-) -> AsyncIterator[_WatchdogState]:
-    """Run an in-test sibling watchdog that unblocks every gate after `limit_seconds`."""
-    state = _WatchdogState(fake_sleep=fake_sleep, events=events, scopes=scopes)
-    async with anyio.create_task_group() as watchdog_tg:
-
-        async def _timer() -> None:
-            await anyio.sleep(limit_seconds)
-            state.trip()
-
-        watchdog_tg.start_soon(_timer)
-        try:
-            yield state
-        finally:
-            watchdog_tg.cancel_scope.cancel()
-
-
-def _release_response(
-    lease_id: str = VALID_UUIDV7,
-    pocket: str = "queued",
-) -> httpx2.Response:
-    """Build a post-T51 HTTP 200 release response."""
-    return httpx2.Response(
-        HTTPStatus.OK,
-        json={"pocket": pocket, "lease_id": lease_id},
-    )
-
-
-def _renew_response(expires_at: int = EXPIRES_AT) -> httpx2.Response:
-    """Build an HTTP 200 renew response."""
-    return httpx2.Response(HTTPStatus.OK, json={"expires_at": expires_at})
-
-
 @pytest.fixture
-def respx2_cancel_router() -> Iterator[respx2.MockRouter]:
-    """Isolated `respx2` router for stubs cancelled mid-await (unrecorded by respx2)."""
+def hold_router() -> Iterator[respx2.MockRouter]:
+    """Provide a mock router enforcing mocking while permitting skipped-route checks."""
     with respx2.MockRouter(assert_all_called=False, assert_all_mocked=True) as router:
         yield router
 
 
-def test_lease_hold_policy_defaults_immutability_and_validation() -> None:
-    """`LeaseHoldPolicy` validates all five fields on construction and is frozen and slotted."""
-    assert LeaseHoldPolicy() == DEFAULT_LEASE_HOLD_POLICY
-    assert DEFAULT_LEASE_HOLD_POLICY.renew_interval == DEFAULT_RENEW_INTERVAL
-    assert DEFAULT_LEASE_HOLD_POLICY.renew_attempt_timeout == DEFAULT_RENEW_ATTEMPT_TIMEOUT
-    assert DEFAULT_LEASE_HOLD_POLICY.renew_retry_delays == DEFAULT_RENEW_RETRY_DELAYS
-    assert DEFAULT_LEASE_HOLD_POLICY.release_timeout == DEFAULT_RELEASE_TIMEOUT
-    assert DEFAULT_LEASE_HOLD_POLICY.sleep is anyio.sleep
-
-    custom = LeaseHoldPolicy(
-        renew_interval=1,
-        renew_attempt_timeout=2,
-        renew_retry_delays=(0, 0.5, 2),
-        release_timeout=3,
-        sleep=_FakeSleep(),
+async def _acquire_batch(
+    client: PachinkoClient,
+    hold_router: respx2.MockRouter,
+    *,
+    expires_at: int,
+    base_url: str = BASE_URL,
+) -> Batch:
+    """Acquire a live `Batch` via `acquire_lease`."""
+    hold_router.post(f"{base_url}/consumers/{CONSUMER_ID}/pull").respond(
+        HTTPStatus.OK,
+        json=_batch_json(
+            lease_id=LEASE_V7,
+            pocket_key=POCKET_KEY,
+            expires_at=expires_at,
+        ),
     )
-    assert custom.renew_retry_delays == (0.0, 0.5, 2.0)
-    empty_retries = LeaseHoldPolicy(renew_retry_delays=())
-    assert empty_retries.renew_retry_delays == ()
+    result = await client.acquire_lease(CONSUMER_ID, 5)
+    assert isinstance(result, Batch)
+    return result
 
-    with pytest.raises(FrozenInstanceError):
-        custom.renew_interval = 5.0  # type: ignore[misc]
-    with pytest.raises((AttributeError, TypeError)):
-        custom.extra = 1  # type: ignore[attr-defined]
+
+async def _acquire_live_object(
+    client: PachinkoClient,
+    hold_router: respx2.MockRouter,
+    *,
+    kind: str,
+    expires_at: int,
+    base_url: str = BASE_URL,
+) -> Batch | Lease:
+    """Acquire either a live `Batch` (via `acquire_lease`) or live `Lease` (via `get_lease`)."""
+    if kind == "batch":
+        return await _acquire_batch(
+            client,
+            hold_router,
+            expires_at=expires_at,
+            base_url=base_url,
+        )
+    hold_router.get(f"{base_url}/consumers/{CONSUMER_ID}/lease").respond(
+        HTTPStatus.OK,
+        json=_lease_json(
+            lease_id=LEASE_V7,
+            pocket_key=POCKET_KEY,
+            expires_at=expires_at,
+        ),
+    )
+    lease = await client.get_lease(CONSUMER_ID)
+    assert isinstance(lease, Lease)
+    return lease
+
+
+# ---------------------------------------------------------------------------
+# Criterion 1: Entry with far expires_at vs near/past; recovered Lease direct hold
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["batch", "lease"])
+async def test_hold_entry_far_expiry_sends_no_immediate_renew(
+    hold_router: respx2.MockRouter,
+    kind: str,
+) -> None:
+    """Entering `hold()` with `expires_at` +300 s out sends 0 renews and 1 exit release."""
+    clock = _FakeHoldClock()
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").respond(
+        HTTPStatus.OK,
+        json={"expires_at": _ms(BASE_WALL_S + 600.0)},
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(pocket="idle"),
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        obj = await _acquire_live_object(
+            client,
+            hold_router,
+            kind=kind,
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        async with obj.hold() as held:
+            assert held is obj
+            await clock.wait_started(1)
+            assert clock.delays == [pytest.approx(150.0)]
+            assert renew_route.call_count == 0
+
+    assert renew_route.call_count == 0
+    assert release_route.call_count == 1
+    assert obj.release_result == ReleaseResult(pocket=PocketFate.IDLE, lease_id=LeaseId(LEASE_V7))
+
+
+@pytest.mark.parametrize("kind", ["batch", "lease"])
+@pytest.mark.parametrize("remaining_s", [0.5, 1.0, -5.0], ids=["near-0.5s", "edge-1s", "past-5s"])
+async def test_hold_entry_near_or_past_expiry_renews_at_once(
+    hold_router: respx2.MockRouter,
+    kind: str,
+    remaining_s: float,
+) -> None:
+    """Entering `hold()` with `expires_at` <= 1 s away or past renews at once with zero sleep."""
+    clock = _FakeHoldClock()
+    renewed_at = _ms(BASE_WALL_S + TTL_300_S)
+    renewed_event = anyio.Event()
+
+    def _on_renew(_request: httpx2.Request) -> httpx2.Response:
+        renewed_event.set()
+        return httpx2.Response(HTTPStatus.OK, json={"expires_at": renewed_at})
+
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=_on_renew,
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(pocket="queued"),
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        obj = await _acquire_live_object(
+            client,
+            hold_router,
+            kind=kind,
+            expires_at=_ms(BASE_WALL_S + remaining_s),
+        )
+        async with obj.hold():
+            await renewed_event.wait()
+            await clock.wait_started(1)
+            assert renew_route.call_count == 1
+            assert obj.expires_at == renewed_at
+            # First sleep happened AFTER the immediate renew, paced to half of 300 s.
+            assert clock.delays == [pytest.approx(150.0)]
+
+    assert release_route.call_count == 1
+    assert obj.release_result == ReleaseResult(
+        pocket=PocketFate.QUEUED,
+        lease_id=LeaseId(LEASE_V7),
+    )
+
+
+async def test_recovered_lease_from_get_lease_holds_directly_without_renew_first(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Recovered `Lease` from `get_lease` enters `lease.hold()` directly with no manual renew."""
+    clock = _FakeHoldClock()
+    renewed_at = _ms(BASE_WALL_S + TTL_300_S)
+    renew_done = anyio.Event()
+
+    def _on_renew(_request: httpx2.Request) -> httpx2.Response:
+        renew_done.set()
+        return httpx2.Response(HTTPStatus.OK, json={"expires_at": renewed_at})
+
+    hold_router.post(f"{BASE_URL}/consumers/{CONSUMER_ID}/pull").respond(
+        HTTPStatus.REQUEST_TIMEOUT,
+        json=_refusal_json("request_timeout", "owner busy"),
+    )
+    hold_router.get(f"{BASE_URL}/consumers/{CONSUMER_ID}/lease").respond(
+        HTTPStatus.OK,
+        json=_lease_json(expires_at=_ms(BASE_WALL_S + 0.2)),
+    )
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=_on_renew,
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(pocket="idle"),
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        with pytest.raises(PullTimeoutError):
+            await client.acquire_lease(CONSUMER_ID, 5)
+        recovered = await client.get_lease(CONSUMER_ID)
+        assert isinstance(recovered, Lease)
+        # No manual client.renew() needed before lease.hold().
+        async with recovered.hold():
+            await renew_done.wait()
+            assert recovered.expires_at == renewed_at
+
+    assert renew_route.call_count == 1
+    assert release_route.call_count == 1
+    assert recovered.release_result == ReleaseResult(
+        pocket=PocketFate.IDLE,
+        lease_id=LeaseId(LEASE_V7),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Criterion 2: Half-remaining cadence, skew, equal expires_at, ack/nack/pull/renew, 1s gap
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "expected_field"),
+    ("ttl_s", "skew_s", "expected_first_delay", "expected_second_delay"),
     [
-        pytest.param({"renew_interval": 0}, "renew_interval", id="renew-interval-zero"),
-        pytest.param({"renew_interval": -1.0}, "renew_interval", id="renew-interval-negative"),
-        pytest.param({"renew_interval": True}, "renew_interval", id="renew-interval-bool"),
-        pytest.param({"renew_interval": float("nan")}, "renew_interval", id="renew-interval-nan"),
-        pytest.param({"renew_interval": float("inf")}, "renew_interval", id="renew-interval-inf"),
-        pytest.param({"renew_interval": 10**400}, "renew_interval", id="renew-interval-overflow"),
-        pytest.param({"renew_interval": "10"}, "renew_interval", id="renew-interval-str"),
-        pytest.param(
-            {"renew_attempt_timeout": 0},
-            "renew_attempt_timeout",
-            id="attempt-timeout-zero",
-        ),
-        pytest.param(
-            {"renew_attempt_timeout": False},
-            "renew_attempt_timeout",
-            id="attempt-timeout-bool",
-        ),
-        pytest.param(
-            {"renew_attempt_timeout": float("-inf")},
-            "renew_attempt_timeout",
-            id="attempt-timeout-neg-inf",
-        ),
-        pytest.param(
-            {"renew_attempt_timeout": 10**5000},
-            "renew_attempt_timeout",
-            id="attempt-timeout-overflow",
-        ),
-        pytest.param({"release_timeout": 0.0}, "release_timeout", id="release-timeout-zero"),
-        pytest.param({"release_timeout": -0.1}, "release_timeout", id="release-timeout-negative"),
-        pytest.param({"release_timeout": True}, "release_timeout", id="release-timeout-bool"),
-        pytest.param(
-            {"release_timeout": float("nan")},
-            "release_timeout",
-            id="release-timeout-nan",
-        ),
-        pytest.param(
-            {"release_timeout": 10**400},
-            "release_timeout",
-            id="release-timeout-overflow",
-        ),
-        pytest.param(
-            {"renew_retry_delays": [1.0, 2.0]},
-            "renew_retry_delays",
-            id="retry-delays-list",
-        ),
-        pytest.param(
-            {"renew_retry_delays": "123"},
-            "renew_retry_delays",
-            id="retry-delays-str",
-        ),
-        pytest.param(
-            {"renew_retry_delays": None},
-            "renew_retry_delays",
-            id="retry-delays-none",
-        ),
-        pytest.param(
-            {"renew_retry_delays": (1.0, -0.1)},
-            "renew_retry_delays",
-            id="retry-delays-negative",
-        ),
-        pytest.param(
-            {"renew_retry_delays": (True,)},
-            "renew_retry_delays",
-            id="retry-delays-bool",
-        ),
-        pytest.param(
-            {"renew_retry_delays": (float("inf"),)},
-            "renew_retry_delays",
-            id="retry-delays-inf",
-        ),
-        pytest.param(
-            {"renew_retry_delays": (10**400,)},
-            "renew_retry_delays",
-            id="retry-delays-overflow",
-        ),
-        pytest.param(
-            {"renew_retry_delays": ("1.0",)},
-            "renew_retry_delays",
-            id="retry-delays-str-elem",
-        ),
-        pytest.param({"sleep": None}, "sleep", id="sleep-none"),
-        pytest.param({"sleep": 123}, "sleep", id="sleep-int"),
+        pytest.param(TTL_300_S, 0.0, 150.0, 150.0, id="ttl-300s-no-skew"),
+        pytest.param(TTL_10_S, 0.0, 5.0, 5.0, id="ttl-10s-no-skew"),
+        pytest.param(TTL_3_S, 0.0, 1.5, 1.5, id="ttl-3s-no-skew"),
+        pytest.param(TTL_300_S, 200.0, 250.0, 250.0, id="ttl-300s-200s-ahead"),
+        pytest.param(TTL_300_S, 299.0, 299.5, 299.5, id="ttl-300s-299s-ahead"),
+        pytest.param(TTL_300_S, -200.0, 50.0, 50.0, id="ttl-300s-200s-behind"),
+        pytest.param(TTL_300_S, -400.0, 1.0, 1.0, id="ttl-300s-400s-behind-1s-gap"),
     ],
 )
-def test_lease_hold_policy_rejects_invalid_values(
-    request: pytest.FixtureRequest,
-    kwargs: dict[str, object],
-    expected_field: str,
+async def test_hold_renews_at_half_remaining_across_ttls_and_clock_skew(
+    hold_router: respx2.MockRouter,
+    ttl_s: float,
+    skew_s: float,
+    expected_first_delay: float,
+    expected_second_delay: float,
 ) -> None:
-    """Invalid `LeaseHoldPolicy` arguments fail fast with `InvalidArgumentError`."""
-    with pytest.raises(InvalidArgumentError) as exc_info:
-        LeaseHoldPolicy(**kwargs)  # type: ignore[arg-type]
-    assert expected_field in str(exc_info.value)
-    assert (
-        error_view(exc_info.value)
-        == snapshot(
-            {
-                "renew-interval-zero": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_interval must be a positive finite number.
-cause| None
-""",
-                "renew-interval-negative": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_interval must be a positive finite number.
-cause| None
-""",
-                "renew-interval-bool": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_interval must be a positive finite number.
-cause| None
-""",
-                "renew-interval-nan": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_interval must be a positive finite number.
-cause| None
-""",
-                "renew-interval-inf": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_interval must be a positive finite number.
-cause| None
-""",
-                "renew-interval-overflow": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_interval must be a positive finite number.
-cause| OverflowError
-""",
-                "renew-interval-str": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_interval must be a positive finite number.
-cause| None
-""",
-                "attempt-timeout-zero": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_attempt_timeout must be a positive finite
-...|  number.
-cause| None
-""",
-                "attempt-timeout-bool": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_attempt_timeout must be a positive finite
-...|  number.
-cause| None
-""",
-                "attempt-timeout-neg-inf": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_attempt_timeout must be a positive finite
-...|  number.
-cause| None
-""",
-                "attempt-timeout-overflow": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_attempt_timeout must be a positive finite
-...|  number.
-cause| OverflowError
-""",
-                "release-timeout-zero": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.release_timeout must be a positive finite number.
-cause| None
-""",
-                "release-timeout-negative": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.release_timeout must be a positive finite number.
-cause| None
-""",
-                "release-timeout-bool": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.release_timeout must be a positive finite number.
-cause| None
-""",
-                "release-timeout-nan": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.release_timeout must be a positive finite number.
-cause| None
-""",
-                "release-timeout-overflow": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.release_timeout must be a positive finite number.
-cause| OverflowError
-""",
-                "retry-delays-list": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_retry_delays must be a tuple of
-...|  non-negative finite numbers.
-cause| None
-""",
-                "retry-delays-str": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_retry_delays must be a tuple of
-...|  non-negative finite numbers.
-cause| None
-""",
-                "retry-delays-none": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_retry_delays must be a tuple of
-...|  non-negative finite numbers.
-cause| None
-""",
-                "retry-delays-negative": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_retry_delays[1] must be a non-negative
-...|  finite number.
-cause| None
-""",
-                "retry-delays-bool": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_retry_delays[0] must be a non-negative
-...|  finite number.
-cause| None
-""",
-                "retry-delays-inf": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_retry_delays[0] must be a non-negative
-...|  finite number.
-cause| None
-""",
-                "retry-delays-overflow": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_retry_delays[0] must be a non-negative
-...|  finite number.
-cause| OverflowError
-""",
-                "retry-delays-str-elem": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.renew_retry_delays[0] must be a non-negative
-...|  finite number.
-cause| None
-""",
-                "sleep-none": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.sleep must be callable.
-cause| None
-""",
-                "sleep-int": """\
-raised| InvalidArgumentError: LeaseHoldPolicy.sleep must be callable.
-cause| None
-""",
-            }
-        )[case_name(request)]
-    )
+    """Uncontended cadence matches half-remaining formula across TTLs and service clock skews."""
+    clock = _FakeHoldClock()
+    renew_count = 0
 
+    def _service_expiry() -> int:
+        # Service clock = local wall clock + skew_s.
+        return _ms(clock.wall_s + skew_s + ttl_s)
 
-async def test_held_lease_has_strictly_four_readonly_properties_and_no_methods(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """`HeldLease` exposes strictly four read-only properties and no public methods."""
-    respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
+    def _on_renew(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal renew_count
+        renew_count += 1
+        return httpx2.Response(HTTPStatus.OK, json={"expires_at": _service_expiry()})
+
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(side_effect=_on_renew)
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
         HTTPStatus.OK,
-        json={"pocket": "idle", "lease_id": VALID_UUIDV7},
-    )
-    fake_sleep = _FakeSleep()
-    policy = LeaseHoldPolicy(sleep=fake_sleep)
-
-    async with (
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-        client.hold_lease(
-            VALID_UUIDV7,
-            "consumer-1",
-            task_group=tg,
-            initial_expires_at=EXPIRES_AT,
-            policy=policy,
-        ) as held,
-    ):
-        assert isinstance(held, HeldLease)
-        public_names = sorted(name for name in dir(held) if not name.startswith("_"))
-        assert public_names == ["consumer_id", "expires_at", "lease_id", "release_result"]
-        for name in public_names:
-            assert not callable(getattr(held, name))
-        assert not hasattr(held, "ack")
-        assert not hasattr(held, "nack")
-        assert not hasattr(held, "release")
-        assert held.lease_id == LeaseId(VALID_UUIDV7)
-        assert held.consumer_id == "consumer-1"
-        assert held.expires_at == EXPIRES_AT
-        assert held.release_result is None
-        assert "HeldLease(" in repr(held)
-        assert VALID_UUIDV7 in repr(held)
-        with pytest.raises(AttributeError):
-            held.lease_id = LeaseId(OTHER_UUIDV7)  # type: ignore[misc]
-        with pytest.raises(AttributeError):
-            held.consumer_id = "other"  # type: ignore[misc]
-        with pytest.raises(AttributeError):
-            held.expires_at = 0  # type: ignore[misc]
-        with pytest.raises(AttributeError):
-            held.release_result = None  # type: ignore[misc]
-        with pytest.raises(AttributeError):
-            del held.expires_at
-        with pytest.raises(AttributeError):
-            held.extra = 1  # type: ignore[attr-defined]
-
-    assert held.release_result == ReleaseResult(
-        pocket=PocketFate.IDLE,
-        lease_id=LeaseId(VALID_UUIDV7),
-    )
-    assert "ReleaseResult(" in repr(held)
-
-
-def _collect_error_invariant_views(
-    lease_id: LeaseId,
-    cause: LeaseNotActiveError,
-) -> dict[str, str]:
-    """Assert `LeaseLostError`/`LeaseReleaseError` constructor invariants and return views."""
-    bad_lost_cases: tuple[tuple[str, object, object, object], ...] = (
-        ("lost-bad-lease-id", VALID_UUIDV7, "consumer-1", cause),
-        ("lost-empty-consumer", lease_id, "", cause),
-        ("lost-surrogate-consumer", lease_id, "bad\ud800", cause),
-        ("lost-none-cause", lease_id, "consumer-1", None),
-        ("lost-str-cause", lease_id, "consumer-1", "not an exception"),
-        ("lost-base-exc-cause", lease_id, "consumer-1", KeyboardInterrupt("base")),
-    )
-    invariant_views: dict[str, str] = {}
-    for label, bad_lid, bad_cid, bad_cause in bad_lost_cases:
-        with pytest.raises(InvalidArgumentError) as inv_err:
-            LeaseLostError(
-                cast("LeaseId", bad_lid),
-                cast("str", bad_cid),
-                cast("Exception", bad_cause),
-            )
-        assert inv_err.value.detail
-        if label in {"lost-bad-lease-id", "lost-none-cause"}:
-            invariant_views[label] = error_view(inv_err.value)
-
-    bad_release_cases: tuple[tuple[str, object, object, object, object], ...] = (
-        ("rel-bad-lease-id", VALID_UUIDV7, "consumer-1", None, True),
-        ("rel-empty-consumer", lease_id, "", None, True),
-        ("rel-surrogate-consumer", lease_id, "bad\ud800", None, True),
-        ("rel-int-timed-out-1", lease_id, "consumer-1", None, 1),
-        ("rel-int-timed-out-0", lease_id, "consumer-1", cause, 0),
-        ("rel-none-timed-out", lease_id, "consumer-1", None, None),
-        ("rel-timeout-with-cause", lease_id, "consumer-1", cause, True),
-        ("rel-non-timeout-none-cause", lease_id, "consumer-1", None, False),
-        ("rel-non-timeout-str-cause", lease_id, "consumer-1", "not an exception", False),
-        ("rel-non-timeout-base-exc", lease_id, "consumer-1", KeyboardInterrupt("base"), False),
-    )
-    for label, bad_lid, bad_cid, bad_cause, bad_timed_out in bad_release_cases:
-        with pytest.raises(InvalidArgumentError) as inv_err:
-            LeaseReleaseError(
-                cast("LeaseId", bad_lid),
-                cast("str", bad_cid),
-                cast("Exception | None", bad_cause),
-                timed_out=cast("bool", bad_timed_out),
-            )
-        assert inv_err.value.detail
-        if label in {
-            "rel-int-timed-out-1",
-            "rel-timeout-with-cause",
-            "rel-non-timeout-none-cause",
-        }:
-            invariant_views[label] = error_view(inv_err.value)
-    return invariant_views
-
-
-def test_lease_lost_and_release_error_hierarchy_invariants_and_pickle() -> None:
-    """`LeaseLostError` and `LeaseReleaseError` obey hierarchy, invariants, and pickle."""
-    assert issubclass(LeaseLostError, PachinkoError)
-    assert not issubclass(LeaseLostError, (RefusalError, TransportError))
-    assert issubclass(LeaseReleaseError, PachinkoError)
-    assert not issubclass(LeaseReleaseError, (RefusalError, TransportError))
-
-    lease_id = LeaseId(VALID_UUIDV7)
-    cause = LeaseNotActiveError(
-        status_code=int(HTTPStatus.CONFLICT),
-        code="lease_not_active",
-        message="lease expired",
-    )
-    lost = LeaseLostError(lease_id, "consumer-1", cause)
-    lost.add_note("secondary note")
-    assert lost.lease_id == lease_id
-    assert lost.consumer_id == "consumer-1"
-    assert lost.cause is cause
-
-    for round_tripped in (copy.copy(lost), _unpickle_error(pickle.dumps(lost))):
-        assert isinstance(round_tripped, LeaseLostError)
-        assert round_tripped.lease_id == lease_id
-        assert round_tripped.consumer_id == "consumer-1"
-        assert isinstance(round_tripped.cause, LeaseNotActiveError)
-        assert round_tripped.__notes__ == ["secondary note"]
-
-    rel_failed = LeaseReleaseError(lease_id, "consumer-1", cause, timed_out=False)
-    rel_failed.add_note("release note")
-    assert rel_failed.lease_id == lease_id
-    assert rel_failed.consumer_id == "consumer-1"
-    assert rel_failed.cause is cause
-    assert rel_failed.timed_out is False
-
-    rel_timeout = LeaseReleaseError(lease_id, "consumer-1", None, timed_out=True)
-    assert rel_timeout.lease_id == lease_id
-    assert rel_timeout.consumer_id == "consumer-1"
-    assert rel_timeout.cause is None
-    assert rel_timeout.timed_out is True
-
-    for original in (rel_failed, rel_timeout):
-        for round_tripped in (copy.copy(original), _unpickle_error(pickle.dumps(original))):
-            assert isinstance(round_tripped, LeaseReleaseError)
-            assert round_tripped.lease_id == original.lease_id
-            assert round_tripped.consumer_id == original.consumer_id
-            assert round_tripped.timed_out is original.timed_out
-            assert type(round_tripped.cause) is type(original.cause)
-            assert getattr(round_tripped, "__notes__", []) == getattr(original, "__notes__", [])
-
-    assert _collect_error_invariant_views(lease_id, cause) == snapshot(
-        {
-            "lost-bad-lease-id": """\
-raised| InvalidArgumentError: lease_id must be a LeaseId instance.
-cause| None
-""",
-            "lost-none-cause": """\
-raised| InvalidArgumentError: cause must be an Exception instance.
-cause| None
-""",
-            "rel-int-timed-out-1": """\
-raised| InvalidArgumentError: timed_out must be a bool.
-cause| None
-""",
-            "rel-timeout-with-cause": """\
-raised| InvalidArgumentError: cause must be None when timed_out is True.
-cause| None
-""",
-            "rel-non-timeout-none-cause": """\
-raised| InvalidArgumentError: cause must be an Exception instance when timed_out is False.
-cause| None
-""",
-        }
+        json=_release_json(),
     )
 
-    assert error_view(lost) == snapshot("""\
-raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| LeaseNotActiveError('409 lease_not_active: lease expired')
-cause| None
-""")
-    assert error_view(rel_failed) == snapshot("""\
-raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| LeaseNotActiveError('409 lease_not_active: lease expired')
-timed_out| False
-cause| None
-""")
-    assert error_view(rel_timeout) == snapshot("""\
-raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') timed out.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| None
-timed_out| True
-cause| None
-""")
-
-
-class _UnformattableMessage(str):
-    """`str` subclass whose `__format__` raises (HB2-A1 / HB3 repro)."""
-
-    __slots__ = ()
-
-    def __format__(self, format_spec: str) -> str:
-        """Always fail when formatted."""
-        del format_spec
-        msg = "format failed"
-        raise ValueError(msg)
-
-
-class _HookError(Exception):
-    """Exception whose `__str__` returns a `str` subclass with a raising `__format__`."""
-
-    def __str__(self) -> str:
-        return _UnformattableMessage("hook failed")
-
-
-_BadNameError: type[Exception] = type(_UnformattableMessage("BadNameError"), (Exception,), {})
-
-
-def _raise_metaclass_name(_cls: type) -> str:
-    msg = "metaclass __name__ failed"
-    raise RuntimeError(msg)
-
-
-def _reject_metaclass_name(_cls: type, _value: str) -> None:
-    msg = "metaclass __name__ failed"
-    raise RuntimeError(msg)
-
-
-class _RaisingNameMeta(type):
-    """Metaclass whose `__name__` property raises on access (HB3 repro)."""
-
-    __name__ = property(_raise_metaclass_name, _reject_metaclass_name)
-
-
-class _MetaNameError(Exception, metaclass=_RaisingNameMeta):
-    """Exception whose class `__name__` property raises."""
-
-
-class _HostileBaseError(BaseException):
-    """`BaseException` subclass raised from a hostile `__format__` (HB3 repro)."""
-
-
-class _BaseExcFormatError(Exception):
-    """Exception whose `__format__` raises a `BaseException` subclass."""
-
-    def __format__(self, format_spec: str) -> str:
-        """Always raise a non-`Exception` `BaseException` when formatted."""
-        del format_spec
-        msg = "base format boom"
-        raise _HostileBaseError(msg)
-
-
-_HOSTILE_CAUSE_CASES: tuple[str, ...] = (
-    "huge-int-value-error",
-    "hook-str-subclass-format-error",
-    "bad-name-str-subclass",
-    "raising-metaclass-name",
-    "format-raises-base-exception",
-)
-
-
-def _make_hostile_cause(case: str) -> Exception:
-    """Construct one hostile `Exception` instance for HA1 / HB2-A1 / HB3 tests."""
-    factories: dict[str, Callable[[], Exception]] = {
-        "huge-int-value-error": lambda: ValueError(10**5000),
-        "hook-str-subclass-format-error": _HookError,
-        "bad-name-str-subclass": lambda: _BadNameError("bad name"),
-        "raising-metaclass-name": lambda: _MetaNameError("meta name"),
-        "format-raises-base-exception": lambda: _BaseExcFormatError("base format"),
-    }
-    return factories[case]()
-
-
-@pytest.mark.parametrize("case", _HOSTILE_CAUSE_CASES)
-def test_lease_lost_and_release_error_format_unprintable_causes_defensively(case: str) -> None:
-    """HA1c / HB2-A1 / HB3: constructors never call `str`/`repr`/`format`/`__name__` on `cause`."""
-    lease_id = LeaseId(VALID_UUIDV7)
-    cause = _make_hostile_cause(case)
-
-    lost = LeaseLostError(lease_id, "consumer-1", cause)
-    assert lost.cause is cause
-    assert type(lost.detail) is str
-    assert str(lost) == (
-        f"Lease {VALID_UUIDV7} for consumer 'consumer-1' was lost; see the cause attribute."
-    )
-
-    rel = LeaseReleaseError(lease_id, "consumer-1", cause, timed_out=False)
-    assert rel.cause is cause
-    assert rel.timed_out is False
-    assert type(rel.detail) is str
-    assert str(rel) == (
-        f"Exit release for lease {VALID_UUIDV7} (consumer 'consumer-1') failed; "
-        "see the cause attribute."
-    )
-
-
-@pytest.mark.parametrize("case", _HOSTILE_CAUSE_CASES)
-async def test_unprintable_cause_in_renew_sleep_never_escapes_into_task_group(
-    respx2_router: respx2.MockRouter,
-    case: str,
-) -> None:
-    """HA1a / HB2-A1 / HB3: hostile `policy.sleep` errors stay in helper; siblings keep running."""
-    respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.OK,
-        json={"pocket": "queued", "lease_id": VALID_UUIDV7},
-    )
-    sleep_exc = _make_hostile_cause(case)
-    fake_sleep = _FakeSleep()
-    fake_sleep.fail_on(0, sleep_exc, sync=False)
-    body_gate = anyio.Event()
-    sibling_stop = anyio.Event()
-    sibling_ticks = 0
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[body_gate, sibling_stop]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-
-        async def _sibling() -> None:
-            nonlocal sibling_ticks
-            while not sibling_stop.is_set():
-                sibling_ticks += 1
-                await anyio.lowlevel.checkpoint()
-
-        async def _run() -> None:
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(sleep=fake_sleep),
-            ):
-                await fake_sleep.wait_started(0)
-                fake_sleep.release(0)
-                await body_gate.wait()
-
-        tg.start_soon(_sibling)
-        await anyio.lowlevel.checkpoint()
-        tasks_before = {task.id for task in anyio.get_running_tasks()}
-
-        with pytest.raises(LeaseLostError) as lost_info:
-            await _run()
-
-        tasks_after = {task.id for task in anyio.get_running_tasks()}
-        ticks_at_exit = sibling_ticks
-        await anyio.lowlevel.checkpoint()
-        await anyio.lowlevel.checkpoint()
-        ticks_after_exit = sibling_ticks
-        sibling_stop.set()
-
-    assert not wd.fired
-    assert lost_info.value.cause is sleep_exc
-    assert lost_info.value.__cause__ is sleep_exc
-    assert type(lost_info.value.detail) is str
-    assert str(lost_info.value) == (
-        f"Lease {VALID_UUIDV7} for consumer 'consumer-1' was lost; see the cause attribute."
-    )
-    assert tasks_after == tasks_before
-    assert ticks_after_exit > ticks_at_exit
-
-
-@pytest.mark.parametrize("case", _HOSTILE_CAUSE_CASES)
-async def test_unprintable_cause_in_exit_release_never_replaces_body_exc(
-    respx2_router: respx2.MockRouter,
-    case: str,
-) -> None:
-    """HA1b / HB2-A1 / HB3: hostile exit-release errors leave `body_exc` intact with a note."""
-    release_exc = _make_hostile_cause(case)
-
-    def _release_raises_hostile(_request: httpx2.Request) -> httpx2.Response:
-        raise release_exc
-
-    respx2_router.post(f"{BASE_URL}/leases/{OTHER_UUIDV7}/release").mock(
-        side_effect=_release_raises_hostile,
-    )
-    fake_sleep = _FakeSleep()
-    body_sentinel = RuntimeError("body error must survive")
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-
-        async def _run() -> None:
-            async with client.hold_lease(
-                OTHER_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(sleep=fake_sleep),
-            ):
-                await fake_sleep.wait_started(0)
-                raise body_sentinel
-
-        with pytest.raises(RuntimeError, match="body error must survive") as body_info:
-            await _run()
-
-    assert not wd.fired
-    assert body_info.value is body_sentinel
-    notes = getattr(body_sentinel, "__notes__", [])
-    assert len(notes) == 1
-    assert "LeaseReleaseError" in notes[0]
-    assert (
-        f"Exit release for lease {OTHER_UUIDV7} (consumer 'consumer-1') failed; "
-        "see the cause attribute."
-    ) in notes[0]
-
-
-async def test_hold_lease_call_is_plain_def_and_raises_nothing_until_aenter() -> None:
-    """`hold_lease` is a plain `def`; calling it raises nothing until `__aenter__`."""
-    assert not inspect.iscoroutinefunction(PachinkoClient.hold_lease)
-    sig = inspect.signature(PachinkoClient.hold_lease)
-    params = list(sig.parameters.values())
-    assert [p.name for p in params] == [
-        "self",
-        "lease_id",
-        "consumer_id",
-        "task_group",
-        "initial_expires_at",
-        "policy",
-    ]
-    assert params[1].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
-    assert params[2].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
-    assert params[3].kind is inspect.Parameter.KEYWORD_ONLY
-    assert params[4].kind is inspect.Parameter.KEYWORD_ONLY
-    assert params[4].default is None
-    assert params[5].kind is inspect.Parameter.KEYWORD_ONLY
-    assert params[5].default is DEFAULT_LEASE_HOLD_POLICY
-
-    unentered = PachinkoClient(BASE_URL)
-    async with anyio.create_task_group() as tg:
-        # Calling hold_lease with a NEW client and invalid arguments raises nothing on call.
-        cm_closed = unentered.hold_lease(
-            "not-a-uuid",
-            "",
-            task_group=tg,
-            initial_expires_at=-1,
-            policy=cast("LeaseHoldPolicy", None),
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_service_expiry(),
         )
-        with pytest.raises(ClientClosedError):
-            await cm_closed.__aenter__()
+        async with batch.hold():
+            await clock.step(1)
+            await clock.step(2)
+            await clock.wait_started(3)
 
-        async with PachinkoClient(BASE_URL) as client:
-            cm_bad = client.hold_lease(
-                "not-a-uuid",
-                "",
-                task_group=tg,
-                initial_expires_at=-1,
-                policy=cast("LeaseHoldPolicy", None),
-            )
-            with pytest.raises(InvalidArgumentError):
-                await cm_bad.__aenter__()
+    assert clock.delays[:2] == [
+        pytest.approx(expected_first_delay),
+        pytest.approx(expected_second_delay),
+    ]
+    # For 400 s behind, entry renewed immediately (renew #1) before sleep #1.
+    expected_renews = THREE_RENEWS if skew_s <= -ttl_s else TWO_RENEWS
+    assert renew_count == expected_renews
 
 
-async def test_aenter_validation_order_and_invalid_arguments(
-    respx2_router: respx2.MockRouter,
+async def test_hold_clock_301s_ahead_loses_lease_on_late_renew(
+    hold_router: respx2.MockRouter,
 ) -> None:
-    """`ClientClosedError` precedes argument checks; bad args fail before starting any task."""
-    aenter_invalid_views: dict[str, str] = {}
+    """Service clock 301 s ahead on 300 s TTL waits 300.5 s, hits 409 -> LeaseLostError."""
+    clock = _FakeHoldClock()
+    skew_s = 301.0
+    service_deadline_s = BASE_WALL_S + TTL_300_S
+
+    def _on_renew(_request: httpx2.Request) -> httpx2.Response:
+        assert clock.wall_s > service_deadline_s
+        return httpx2.Response(
+            HTTPStatus.CONFLICT,
+            json=_refusal_json("lease_not_active", "lease expired"),
+        )
+
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=_on_renew,
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+    body_gate = anyio.Event()
+
     async with anyio.create_task_group() as tg:
-        # NEW client -> ClientClosedError even with bad args.
-        new_client = PachinkoClient(BASE_URL)
-        with pytest.raises(ClientClosedError) as closed_new:
-            async with new_client.hold_lease("bad", "", task_group=tg):
-                pytest.fail("body must not run")
-        assert error_view(closed_new.value) == snapshot("""\
-raised| ClientClosedError: PachinkoClient must be entered as an async context manager and not
-...|  closed.
+        watchdog.spawn(tg, gates=(body_gate,), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_live_object(
+                    client,
+                    hold_router,
+                    kind="batch",
+                    expires_at=_ms(BASE_WALL_S + skew_s + TTL_300_S),
+                )
+
+                async def _drive_clock() -> None:
+                    await clock.step(1)
+
+                tg.start_soon(_drive_clock)
+                with pytest.raises(LeaseLostError) as exc_info:
+                    async with batch.hold():
+                        await body_gate.wait()
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert clock.delays == [pytest.approx(300.5)]
+    assert renew_route.call_count == 1
+    assert release_route.call_count == 0
+    assert isinstance(exc_info.value.cause, LeaseNotActiveError)
+
+
+async def test_equal_expires_at_reply_recomputes_schedule_without_hammering(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Equal `expires_at` reply from background renew paces at half remaining, not 1 s gap (N4)."""
+    clock = _FakeHoldClock()
+    fixed_expiry = _ms(BASE_WALL_S + TTL_300_S)
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").respond(
+        HTTPStatus.OK,
+        json={"expires_at": fixed_expiry},
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=fixed_expiry,
+        )
+        async with batch.hold():
+            # Sleep 1: 150 s -> renew replies equal expiry -> remaining is 150 s -> Sleep 2: 75 s
+            await clock.step(1)
+            await clock.step(2)
+            await clock.wait_started(3)
+
+    assert clock.delays == [
+        pytest.approx(150.0),
+        pytest.approx(75.0),
+        pytest.approx(37.5),
+    ]
+
+
+async def test_ack_nack_pull_and_renew_push_out_next_background_renew(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Periodic `ack` (every 20 s), `nack`, `pull`, and `renew` push out background renewal."""
+    clock = _FakeHoldClock()
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=lambda _req: httpx2.Response(
+            HTTPStatus.OK,
+            json={"expires_at": _ms(clock.wall_s + TTL_300_S)},
+        ),
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/ack").mock(
+        side_effect=lambda _req: httpx2.Response(
+            HTTPStatus.OK,
+            json={"expires_at": _ms(clock.wall_s + TTL_300_S)},
+        ),
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/nack").mock(
+        side_effect=lambda _req: httpx2.Response(
+            HTTPStatus.OK,
+            json={"expires_at": _ms(clock.wall_s + TTL_300_S)},
+        ),
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+
+    pull_calls = 0
+
+    def _pull_side_effect(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal pull_calls
+        pull_calls += 1
+        if pull_calls == 1:
+            return httpx2.Response(
+                HTTPStatus.OK,
+                json=_batch_json(
+                    expires_at=_ms(clock.wall_s + TTL_300_S),
+                    records=[
+                        _pulled_record_payload(RECORD_KEY_1, 1),
+                        _pulled_record_payload(RECORD_KEY_2, 2),
+                    ],
+                ),
+            )
+        return httpx2.Response(
+            HTTPStatus.OK,
+            json=_batch_json(
+                expires_at=_ms(clock.wall_s + 360.0),
+                records=[_pulled_record_payload("rec-3", 3)],
+            ),
+        )
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        hold_router.post(f"{BASE_URL}/consumers/{CONSUMER_ID}/pull").mock(
+            side_effect=_pull_side_effect,
+        )
+        batch = await client.acquire_lease(CONSUMER_ID, 2)
+        assert isinstance(batch, Batch)
+
+        async with batch.hold():
+            # Initial sleep #1 scheduled for 150 s.
+            await clock.wait_started(1)
+            assert clock.delays[0] == pytest.approx(150.0)
+
+            # Ack every 20 s restarts wait_scope without any background renew.
+            clock.advance(20.0)
+            await batch.ack(batch.records[0])
+            await clock.wait_started(2)
+            assert clock.delays[1] == pytest.approx(150.0)
+
+            # Nack 20 s later restarts wait_scope again.
+            clock.advance(20.0)
+            await batch.nack(batch.records[1])
+            await clock.wait_started(3)
+            assert clock.delays[2] == pytest.approx(150.0)
+
+            # Continuation pull returning +360 s restarts wait_scope to 180 s.
+            clock.advance(20.0)
+            more = await batch.pull(1)
+            assert len(more) == 1
+            await clock.wait_started(4)
+            assert clock.delays[3] == pytest.approx(180.0)
+
+            # Explicit renew() advancing further restarts wait_scope too.
+            clock.advance(100.0)
+            await batch.renew()
+            await clock.wait_started(5)
+            assert clock.delays[4] == pytest.approx(150.0)
+
+    # Only the 1 explicit renew() ran; zero background renews occurred!
+    assert renew_route.call_count == 1
+
+
+async def test_hold_enforces_one_second_minimum_renew_gap(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Background renews never fire closer together than the 1 s minimum gap."""
+    clock = _FakeHoldClock()
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=lambda _req: httpx2.Response(
+            HTTPStatus.OK,
+            json={"expires_at": _ms(clock.wall_s + 0.4)},
+        ),
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + 0.4),
+        )
+        async with batch.hold():
+            # Entry renews immediately, then subsequent sleeps are clamped to 1.0 s.
+            await clock.step(1)
+            await clock.step(2)
+            await clock.wait_started(3)
+
+    assert renew_route.call_count == THREE_RENEWS
+    assert clock.delays == [
+        pytest.approx(ONE_SECOND),
+        pytest.approx(ONE_SECOND),
+        pytest.approx(ONE_SECOND),
+    ]
+
+
+async def test_stale_expires_at_reply_never_moves_expiry_backward_or_shortens_wait(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """A stale lower `expires_at` reply keeps `expires_at` rising-only and keeps wait intact."""
+    clock = _FakeHoldClock()
+    initial_expiry = _ms(BASE_WALL_S + TTL_300_S)
+    stale_expiry = _ms(BASE_WALL_S + 5.0)
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/ack").respond(
+        HTTPStatus.OK,
+        json={"expires_at": stale_expiry},
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/nack").respond(
+        HTTPStatus.OK,
+        json={"expires_at": stale_expiry},
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_batch(
+            client,
+            hold_router,
+            expires_at=initial_expiry,
+        )
+        async with batch.hold():
+            await clock.wait_started(1)
+            mark = await batch.ack(batch.records[0])
+            assert mark == MarkResult(expires_at=stale_expiry)
+            assert batch.expires_at == initial_expiry
+            await anyio.lowlevel.checkpoint()
+            # Original 150 s sleep was NOT cancelled or shortened.
+            assert len(clock.delays) == 1
+            assert clock.delays == [pytest.approx(150.0)]
+
+
+# ---------------------------------------------------------------------------
+# Criterion 3: Normal exit, in-body release, failed/dup release, lock races
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["batch", "lease"])
+@pytest.mark.parametrize("pocket_fate", ["queued", "idle"])
+@pytest.mark.parametrize("use_supplied", [False, True], ids=["owned", "supplied"])
+async def test_normal_return_renews_and_releases_exactly_once_for_batch_and_lease(
+    hold_router: respx2.MockRouter,
+    kind: str,
+    pocket_fate: str,
+    *,
+    use_supplied: bool,
+) -> None:
+    """Normal exit renews when body outlasts half-TTL and releases once, storing release_result."""
+    clock = _FakeHoldClock()
+    prefixed_url = f"{BASE_URL}/v1/queue"
+    renewed_at = _ms(BASE_WALL_S + 450.0)
+    renew_route = hold_router.post(f"{prefixed_url}/leases/{LEASE_V7}/renew").respond(
+        HTTPStatus.OK,
+        json={"expires_at": renewed_at},
+    )
+    release_route = hold_router.post(f"{prefixed_url}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(pocket=pocket_fate),
+    )
+
+    async def _run(client: PachinkoClient) -> Batch | Lease:
+        configure_hold_timing(client, clock.timing())
+        obj = await _acquire_live_object(
+            client,
+            hold_router,
+            kind=kind,
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+            base_url=prefixed_url,
+        )
+        async with obj.hold() as held:
+            assert held is obj
+            assert held.release_result is None
+            await clock.step(1)
+            await clock.wait_started(2)
+            assert held.expires_at == renewed_at
+        return obj
+
+    if use_supplied:
+        async with (
+            httpx2.AsyncClient(trust_env=False) as supplied,
+            PachinkoClient(prefixed_url, http_client=supplied) as client,
+        ):
+            obj = await _run(client)
+            assert not supplied.is_closed
+    else:
+        async with PachinkoClient(prefixed_url) as client:
+            obj = await _run(client)
+
+    assert renew_route.call_count == 1
+    assert release_route.call_count == 1
+    assert obj.release_result == ReleaseResult(
+        pocket=PocketFate(pocket_fate),
+        lease_id=LeaseId(LEASE_V7),
+    )
+
+
+async def test_body_calling_lease_release_skips_exit_release_and_stops_renewal(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Calling `lease.release()` inside `hold()` stops renewal and skips exit release."""
+    clock = _FakeHoldClock()
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").respond(
+        HTTPStatus.CONFLICT,
+        json=_refusal_json("lease_not_active", "already released"),
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(pocket="queued"),
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        async with batch.hold():
+            await clock.wait_started(1)
+            rel = await batch.release()
+            assert rel == ReleaseResult(pocket=PocketFate.QUEUED, lease_id=LeaseId(LEASE_V7))
+            assert batch.release_result == rel
+            # Post-release body work runs cleanly without LeaseLostError.
+            clock.advance(500.0)
+            await anyio.lowlevel.checkpoint()
+
+    assert renew_route.call_count == 0
+    assert release_route.call_count == 1
+    assert batch.release_result == ReleaseResult(
+        pocket=PocketFate.QUEUED,
+        lease_id=LeaseId(LEASE_V7),
+    )
+
+
+async def test_failed_in_body_release_leaves_release_result_none_and_keeps_renewing(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Transient in-body `release()` failure keeps `release_result=None`, keeps renewing, exits."""
+    clock = _FakeHoldClock()
+    renewed_at = _ms(BASE_WALL_S + 450.0)
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").respond(
+        HTTPStatus.OK,
+        json={"expires_at": renewed_at},
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").mock(
+        side_effect=[
+            httpx2.Response(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                json=_refusal_json("not_ready", "restarting"),
+            ),
+            httpx2.Response(HTTPStatus.OK, json=_release_json(pocket="idle")),
+        ],
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        async with batch.hold():
+            await clock.wait_started(1)
+            with pytest.raises(NotReadyError):
+                await batch.release()
+            assert batch.release_result is None
+            # Background renewal keeps running after transient release failure.
+            await clock.step(1)
+            await clock.wait_started(2)
+            assert batch.expires_at == renewed_at
+
+    assert renew_route.call_count == 1
+    assert release_route.call_count == TWO_CALLS
+    assert batch.release_result == ReleaseResult(
+        pocket=PocketFate.IDLE,
+        lease_id=LeaseId(LEASE_V7),
+    )
+
+
+@pytest.mark.parametrize("kind", ["batch", "lease"])
+async def test_second_release_or_release_on_ended_raises_invalid_argument_before_wire(
+    hold_router: respx2.MockRouter,
+    kind: str,
+) -> None:
+    """Second `release()` or `release()` on ended object raises `InvalidArgumentError` pre-wire."""
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(pocket="queued"),
+    )
+    ack_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/ack").respond(
+        HTTPStatus.CONFLICT,
+        json=_refusal_json("lease_not_active", "ended"),
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        obj1 = await _acquire_live_object(
+            client,
+            hold_router,
+            kind=kind,
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        first = await obj1.release()
+        assert first == ReleaseResult(pocket=PocketFate.QUEUED, lease_id=LeaseId(LEASE_V7))
+        with pytest.raises(InvalidArgumentError) as dup_exc:
+            await obj1.release()
+        assert error_view(dup_exc.value) == snapshot("""\
+raised| InvalidArgumentError: Cannot call release() on a lease that has already been released.
 cause| None
 """)
+        # Failed second release never alters existing release_result and sends no wire call.
+        assert obj1.release_result == first
+        assert release_route.call_count == 1
 
-        # CLOSED owned client -> ClientClosedError even with bad args.
-        exited_client = PachinkoClient(BASE_URL)
-        async with exited_client:
-            pass
-        with pytest.raises(ClientClosedError):
-            async with exited_client.hold_lease("bad", "", task_group=tg):
-                pytest.fail("body must not run")
-
-        # Closed caller-supplied httpx2.AsyncClient -> ClientClosedError even with bad args.
-        supplied = httpx2.AsyncClient()
-        async with PachinkoClient(BASE_URL, http_client=supplied) as wrapped:
-            await supplied.aclose()
-            with pytest.raises(ClientClosedError):
-                async with wrapped.hold_lease("bad", "", task_group=tg):
-                    pytest.fail("body must not run")
-
-        # Open client validates lease_id, consumer_id, initial_expires_at, and policy before start.
-        async with PachinkoClient(BASE_URL) as client:
-            for bad_lease_id in (
-                "",
-                VALID_UUIDV7.upper(),
-                "01960C90-7c4e-7b2a-9a1b-1234567890ab",
-                VALID_UUIDV7.replace("-", ""),
-                "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz",
-                f"{VALID_UUIDV7}\n",
-                123,
-                None,
-            ):
-                with pytest.raises(InvalidArgumentError) as exc_info:
-                    async with client.hold_lease(
-                        cast("str", bad_lease_id),
-                        "consumer-1",
-                        task_group=tg,
-                    ):
-                        pytest.fail("body must not run")
-                assert "lease_id" in exc_info.value.detail
-                if bad_lease_id == VALID_UUIDV7.upper():
-                    aenter_invalid_views["bad-lease-id"] = error_view(exc_info.value)
-
-            for bad_consumer_id in ("", "bad\ud800", 123, None):
-                with pytest.raises(InvalidArgumentError) as exc_info:
-                    async with client.hold_lease(
-                        VALID_UUIDV7,
-                        cast("str", bad_consumer_id),
-                        task_group=tg,
-                    ):
-                        pytest.fail("body must not run")
-                assert "consumer_id" in exc_info.value.detail
-                if bad_consumer_id == "":
-                    aenter_invalid_views["empty-consumer-id"] = error_view(exc_info.value)
-
-            for bad_expires_at in (-1, True, False, 1.5, "100"):
-                with pytest.raises(InvalidArgumentError) as exc_info:
-                    async with client.hold_lease(
-                        VALID_UUIDV7,
-                        "consumer-1",
-                        task_group=tg,
-                        initial_expires_at=cast("int", bad_expires_at),
-                    ):
-                        pytest.fail("body must not run")
-                assert "initial_expires_at" in exc_info.value.detail
-                if bad_expires_at == -1:
-                    aenter_invalid_views["negative-expires-at"] = error_view(exc_info.value)
-                elif bad_expires_at is True:
-                    aenter_invalid_views["bool-expires-at"] = error_view(exc_info.value)
-
-            for bad_policy in (None, {}, object()):
-                with pytest.raises(InvalidArgumentError) as exc_info:
-                    async with client.hold_lease(
-                        VALID_UUIDV7,
-                        "consumer-1",
-                        task_group=tg,
-                        policy=cast("LeaseHoldPolicy", bad_policy),
-                    ):
-                        pytest.fail("body must not run")
-                assert "policy" in exc_info.value.detail
-                if bad_policy is None:
-                    aenter_invalid_views["none-policy"] = error_view(exc_info.value)
-
-    assert aenter_invalid_views == snapshot(
-        {
-            "bad-lease-id": """\
-raised| InvalidArgumentError: lease_id must be a 36-character hyphenated lower-case UUID.
+        obj2 = await _acquire_live_object(
+            client,
+            hold_router,
+            kind=kind,
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        with pytest.raises(LeaseNotActiveError):
+            await obj2.ack(obj2.records[0])  # type: ignore[arg-type]
+        assert ack_route.call_count == 1
+        with pytest.raises(InvalidArgumentError) as ended_exc:
+            await obj2.release()
+        assert error_view(ended_exc.value) == snapshot("""\
+raised| InvalidArgumentError: Cannot call release() on a lease that has already ended on the
+...|  service.
 cause| None
-""",
-            "empty-consumer-id": """\
-raised| InvalidArgumentError: consumer_id must not be empty.
-cause| None
-""",
-            "negative-expires-at": """\
-raised| InvalidArgumentError: initial_expires_at must be >= 0.
-cause| None
-""",
-            "bool-expires-at": """\
-raised| InvalidArgumentError: initial_expires_at must be a non-negative int or None.
-cause| None
-""",
-            "none-policy": """\
-raised| InvalidArgumentError: policy must be a LeaseHoldPolicy instance.
-cause| None
-""",
-        }
+""")
+        assert obj2.release_result is None
+        assert release_route.call_count == 1
+
+
+class _SerialLockProbe:
+    """Track in-flight overlap and start/end order across two serialised endpoints."""
+
+    def __init__(self, first_holder: str) -> None:
+        self.first_holder = first_holder
+        self.in_flight = 0
+        self.max_in_flight = 0
+        self.order: list[str] = []
+        self.first_entered = anyio.Event()
+        self.unblock_first = anyio.Event()
+
+    async def run(self, name: str, response: httpx2.Response) -> httpx2.Response:
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        self.order.append(f"{name}-start")
+        try:
+            if self.first_holder == name:
+                self.first_entered.set()
+                await self.unblock_first.wait()
+            return response
+        finally:
+            self.order.append(f"{name}-end")
+            self.in_flight -= 1
+
+    async def drive_unlock(self, clock: _FakeHoldClock) -> None:
+        if self.first_holder == "renew":
+            await anyio.lowlevel.checkpoint()
+            await anyio.lowlevel.checkpoint()
+            self.unblock_first.set()
+        else:
+            await self.first_entered.wait()
+            clock.release(1)
+            await anyio.lowlevel.checkpoint()
+            await anyio.lowlevel.checkpoint()
+            self.unblock_first.set()
+
+
+@pytest.mark.parametrize("first_holder", ["renew", "release"])
+async def test_in_body_release_and_background_renew_serialised_both_lock_acquisition_orders(
+    hold_router: respx2.MockRouter,
+    first_holder: str,
+) -> None:
+    """Per-object lock serialises `lease.release()` and background `renew` in both lock orders."""
+    clock = _FakeHoldClock()
+    probe = _SerialLockProbe(first_holder)
+
+    async def _on_renew(_request: httpx2.Request) -> httpx2.Response:
+        return await probe.run(
+            "renew",
+            httpx2.Response(HTTPStatus.OK, json={"expires_at": _ms(BASE_WALL_S + 450.0)}),
+        )
+
+    async def _on_release(_request: httpx2.Request) -> httpx2.Response:
+        return await probe.run(
+            "release",
+            httpx2.Response(HTTPStatus.OK, json=_release_json(pocket="idle")),
+        )
+
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=_on_renew,
     )
-    assert respx2_router.calls.call_count == 0
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").mock(
+        side_effect=_on_release,
+    )
+    watchdog = _Watchdog()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(probe.first_entered, probe.unblock_first), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_batch(
+                    client,
+                    hold_router,
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+                async with batch.hold():
+                    await clock.wait_started(1)
+                    if first_holder == "renew":
+                        clock.release(1)
+                        await probe.first_entered.wait()
+                    tg.start_soon(probe.drive_unlock, clock)
+                    await batch.release()
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert probe.max_in_flight == 1
+    assert release_route.call_count == 1
+    if first_holder == "renew":
+        assert probe.order == ["renew-start", "renew-end", "release-start", "release-end"]
+        assert renew_route.call_count == 1
+    else:
+        assert probe.order == ["release-start", "release-end"]
+        assert renew_route.call_count == 0
 
 
-def test_cli_has_no_hold_lease_command() -> None:
-    """The CLI registers no held-lease command and `tach.toml` excludes all five helper names."""
-    command_names = {cmd.name for cmd in cli_app.registered_commands}
-    assert "hold-lease" not in command_names
-    assert "hold_lease" not in command_names
+@pytest.mark.parametrize("first_holder", ["renew", "pull"])
+async def test_in_body_pull_and_background_renew_serialised_both_lock_acquisition_orders(
+    hold_router: respx2.MockRouter,
+    first_holder: str,
+) -> None:
+    """Per-object lock serialises `lease.pull()` and background `renew` in both lock orders."""
+    clock = _FakeHoldClock()
+    probe = _SerialLockProbe(first_holder)
+    pull_calls = 0
 
-    tach_cfg = tomllib.loads((REPO_ROOT / "tach.toml").read_text(encoding="utf-8"))
-    exposed = set(tach_cfg["interfaces"][0]["expose"])
-    helper_names = {
-        "DEFAULT_LEASE_HOLD_POLICY",
-        "HeldLease",
-        "LeaseHoldPolicy",
-        "LeaseLostError",
-        "LeaseReleaseError",
-    }
-    assert exposed.isdisjoint(helper_names)
+    async def _on_renew(_request: httpx2.Request) -> httpx2.Response:
+        return await probe.run(
+            "renew",
+            httpx2.Response(HTTPStatus.OK, json={"expires_at": _ms(BASE_WALL_S + 450.0)}),
+        )
+
+    async def _on_pull(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal pull_calls
+        pull_calls += 1
+        if pull_calls == 1:
+            return httpx2.Response(
+                HTTPStatus.OK,
+                json=_batch_json(expires_at=_ms(BASE_WALL_S + TTL_300_S)),
+            )
+        return await probe.run(
+            "pull",
+            httpx2.Response(
+                HTTPStatus.OK,
+                json=_batch_json(
+                    expires_at=_ms(BASE_WALL_S + 500.0),
+                    records=[_pulled_record_payload(RECORD_KEY_2, 2)],
+                ),
+            ),
+        )
+
+    hold_router.post(f"{BASE_URL}/consumers/{CONSUMER_ID}/pull").mock(side_effect=_on_pull)
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=_on_renew,
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(probe.first_entered, probe.unblock_first), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                raw = await client.acquire_lease(CONSUMER_ID, 1)
+                assert isinstance(raw, Batch)
+                async with raw.hold():
+                    await clock.wait_started(1)
+                    if first_holder == "renew":
+                        clock.release(1)
+                        await probe.first_entered.wait()
+                    tg.start_soon(probe.drive_unlock, clock)
+                    more = await raw.pull(1)
+                    assert len(more) == 1
+                    if first_holder == "pull":
+                        await clock.wait_started(2)
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert probe.max_in_flight == 1
+    if first_holder == "renew":
+        assert probe.order == ["renew-start", "renew-end", "pull-start", "pull-end"]
+        assert renew_route.call_count == 1
+    else:
+        assert probe.order == ["pull-start", "pull-end"]
+        assert renew_route.call_count == 0
+
+
+async def test_explicit_renew_takes_per_object_lock_against_background_renew(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Explicit `lease.renew()` takes the per-object lock and never overlaps background renew."""
+    clock = _FakeHoldClock()
+    in_flight = 0
+    max_in_flight = 0
+    entered = anyio.Event()
+    unblock = anyio.Event()
+
+    async def _on_renew(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            entered.set()
+            await unblock.wait()
+            return httpx2.Response(
+                HTTPStatus.OK,
+                json={"expires_at": _ms(BASE_WALL_S + 500.0)},
+            )
+        finally:
+            in_flight -= 1
+
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=_on_renew,
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(entered, unblock), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_live_object(
+                    client,
+                    hold_router,
+                    kind="batch",
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+                async with batch.hold():
+                    await clock.wait_started(1)
+
+                    async def _trigger_bg_while_explicit_holds_lock() -> None:
+                        await entered.wait()
+                        clock.release(1)
+                        await anyio.lowlevel.checkpoint()
+                        await anyio.lowlevel.checkpoint()
+                        unblock.set()
+
+                    tg.start_soon(_trigger_bg_while_explicit_holds_lock)
+                    res = await batch.renew()
+                    assert res == RenewResult(expires_at=_ms(BASE_WALL_S + 500.0))
+                    await clock.wait_started(2)
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert max_in_flight == 1
+    # Explicit renew extended expires_at while background waited for lock -> 0 background renews.
+    assert renew_route.call_count == 1
+
+
+async def test_lock_held_longer_than_attempt_bound_never_causes_spurious_timeout(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Lock wait stays outside `move_on_after(attempt_bound)` so it never times out."""
+    clock = _FakeHoldClock()
+    pull_started = anyio.Event()
+    pull_calls = 0
+
+    async def _pull_side_effect(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal pull_calls
+        pull_calls += 1
+        if pull_calls == 1:
+            return httpx2.Response(
+                HTTPStatus.OK,
+                json=_batch_json(expires_at=_ms(BASE_WALL_S + TTL_300_S)),
+            )
+        pull_started.set()
+        # Hold the lock longer than TINY_TIMEOUT_S (0.03 s) using a tiny real sleep so
+        # move_on_after WOULD have fired if lock acquisition were inside it.
+        await anyio.sleep(LONG_LOCK_SLEEP_S)
+        return httpx2.Response(
+            HTTPStatus.OK,
+            json=_batch_json(
+                expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                records=[_pulled_record_payload(RECORD_KEY_2, 2)],
+            ),
+        )
+
+    hold_router.post(f"{BASE_URL}/consumers/{CONSUMER_ID}/pull").mock(
+        side_effect=_pull_side_effect,
+    )
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").respond(
+        HTTPStatus.OK,
+        json={"expires_at": _ms(BASE_WALL_S + 600.0)},
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+    acquired: Batch | None = None
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(pull_started,), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(
+                    client,
+                    clock.timing(renew_attempt_timeout=TINY_TIMEOUT_S),
+                )
+                raw = await client.acquire_lease(CONSUMER_ID, 1)
+                assert isinstance(raw, Batch)
+                acquired = raw
+                async with raw.hold():
+                    await clock.wait_started(1)
+
+                    async def _release_sleep_while_pull_holds_lock() -> None:
+                        await pull_started.wait()
+                        clock.release(1)
+
+                    tg.start_soon(_release_sleep_while_pull_holds_lock)
+                    await raw.pull(1)
+                    # Wait for the immediate post-lock renew to succeed and start sleep #2.
+                    await clock.wait_started(2)
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert renew_route.call_count == 1
+    assert acquired is not None
+    assert acquired.expires_at == _ms(BASE_WALL_S + 600.0)
+
+
+async def test_pull_extending_expiry_while_renew_waits_for_lock_skips_immediate_renew(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """`pull()` advancing `expires_at` while `_renew_loop` waits for lock skips immediate renew."""
+    clock = _FakeHoldClock()
+    pull_started = anyio.Event()
+    pull_release = anyio.Event()
+    pull_calls = 0
+
+    async def _pull_side_effect(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal pull_calls
+        pull_calls += 1
+        if pull_calls == 1:
+            return httpx2.Response(
+                HTTPStatus.OK,
+                json=_batch_json(expires_at=_ms(BASE_WALL_S + TTL_300_S)),
+            )
+        pull_started.set()
+        await pull_release.wait()
+        return httpx2.Response(
+            HTTPStatus.OK,
+            json=_batch_json(
+                expires_at=_ms(BASE_WALL_S + 600.0),
+                records=[_pulled_record_payload(RECORD_KEY_2, 2)],
+            ),
+        )
+
+    hold_router.post(f"{BASE_URL}/consumers/{CONSUMER_ID}/pull").mock(
+        side_effect=_pull_side_effect,
+    )
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").respond(
+        HTTPStatus.OK,
+        json={"expires_at": _ms(BASE_WALL_S + 900.0)},
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(pull_started, pull_release), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await client.acquire_lease(CONSUMER_ID, 1)
+                assert isinstance(batch, Batch)
+                async with batch.hold():
+                    await clock.wait_started(1)
+
+                    async def _drive() -> None:
+                        await pull_started.wait()
+                        clock.release(1)
+                        await anyio.lowlevel.checkpoint()
+                        await anyio.lowlevel.checkpoint()
+                        pull_release.set()
+
+                    tg.start_soon(_drive)
+                    await batch.pull(1)
+                    await clock.wait_started(2)
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert renew_route.call_count == 0
+    # After pull extended expiry to +600 s at t=+150 s -> remaining=450 s -> next sleep 225 s.
+    assert clock.delays == [pytest.approx(150.0), pytest.approx(225.0)]
+
+
+async def _invoke_lock_holder(batch: Batch, holder: str) -> None:
+    """Invoke the explicit lock-holding method for the N2 due-renew test."""
+    if holder == "failing-release":
+        with pytest.raises(NotReadyError):
+            await batch.release()
+    elif holder == "failing-pull":
+        with pytest.raises(NotReadyError):
+            await batch.pull(1)
+    else:
+        await batch.pull(1)
+
+
+def _n2_holder_response(holder: str, initial_expiry: int) -> httpx2.Response:
+    """Return the second-call pull response for the N2 lock-held-across-due test."""
+    if holder == "failing-pull":
+        return httpx2.Response(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            json=_refusal_json("not_ready", "busy"),
+        )
+    return httpx2.Response(
+        HTTPStatus.OK,
+        json=_batch_json(
+            expires_at=initial_expiry,
+            records=[_pulled_record_payload(RECORD_KEY_2, 2)],
+        ),
+    )
+
+
+async def _drive_n2_lock(
+    clock: _FakeHoldClock,
+    holder_started: anyio.Event,
+    holder_unblock: anyio.Event,
+) -> None:
+    """Wake the due renew while the explicit op holds the lock, then release the lock."""
+    await holder_started.wait()
+    clock.release(1)
+    await anyio.lowlevel.checkpoint()
+    await anyio.lowlevel.checkpoint()
+    clock.advance(10.0)
+    holder_unblock.set()
+
+
+@pytest.mark.parametrize("holder", ["failing-release", "failing-pull", "same-expiry-pull"])
+async def test_lock_held_across_due_time_without_expiry_advance_sends_renew_immediately(
+    hold_router: respx2.MockRouter,
+    holder: str,
+) -> None:
+    """Due renew is sent immediately once lock frees if `expires_at` did not advance (N2)."""
+    clock = _FakeHoldClock()
+    initial_expiry = _ms(BASE_WALL_S + TTL_300_S)
+    holder_started = anyio.Event()
+    holder_unblock = anyio.Event()
+    renew_done = anyio.Event()
+    pull_calls = 0
+    release_calls = 0
+    delays_at_renew: int | None = None
+
+    async def _pull_side_effect(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal pull_calls
+        pull_calls += 1
+        if pull_calls == 1:
+            return httpx2.Response(HTTPStatus.OK, json=_batch_json(expires_at=initial_expiry))
+        holder_started.set()
+        await holder_unblock.wait()
+        return _n2_holder_response(holder, initial_expiry)
+
+    async def _release_side_effect(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal release_calls
+        release_calls += 1
+        if holder == "failing-release" and release_calls == 1:
+            holder_started.set()
+            await holder_unblock.wait()
+            return httpx2.Response(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                json=_refusal_json("not_ready", "busy"),
+            )
+        return httpx2.Response(HTTPStatus.OK, json=_release_json())
+
+    def _on_renew(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal delays_at_renew
+        delays_at_renew = len(clock.delays)
+        renew_done.set()
+        return httpx2.Response(HTTPStatus.OK, json={"expires_at": _ms(clock.wall_s + TTL_300_S)})
+
+    hold_router.post(f"{BASE_URL}/consumers/{CONSUMER_ID}/pull").mock(
+        side_effect=_pull_side_effect,
+    )
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=_on_renew,
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").mock(
+        side_effect=_release_side_effect,
+    )
+    watchdog = _Watchdog()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(holder_started, holder_unblock, renew_done), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                raw = await client.acquire_lease(CONSUMER_ID, 1)
+                assert isinstance(raw, Batch)
+                async with raw.hold():
+                    await clock.wait_started(1)
+                    tg.start_soon(_drive_n2_lock, clock, holder_started, holder_unblock)
+                    await _invoke_lock_holder(raw, holder)
+                    await renew_done.wait()
+                    assert delays_at_renew == 1
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert renew_route.call_count == 1
+
+
+async def test_retry_waiting_for_lock_past_expiry_stops_after_lock_without_sending(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """A retry that waited on the per-object lock past `expiry_mono` stops without sending."""
+    clock = _FakeHoldClock()
+    initial_expiry = _ms(BASE_WALL_S + 10.0)
+    pull_started = anyio.Event()
+    pull_unblock = anyio.Event()
+    pull_calls = 0
+
+    async def _pull_side_effect(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal pull_calls
+        pull_calls += 1
+        if pull_calls == 1:
+            return httpx2.Response(HTTPStatus.OK, json=_batch_json(expires_at=initial_expiry))
+        pull_started.set()
+        await pull_unblock.wait()
+        return httpx2.Response(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            json=_refusal_json("not_ready", "slow fail"),
+        )
+
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").respond(
+        HTTPStatus.REQUEST_TIMEOUT,
+        json=_refusal_json("request_timeout", "first attempt timed out"),
+    )
+    hold_router.post(f"{BASE_URL}/consumers/{CONSUMER_ID}/pull").mock(
+        side_effect=_pull_side_effect,
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+
+    async def _wake_retry_then_expire() -> None:
+        await pull_started.wait()
+        clock.release(2)
+        await anyio.lowlevel.checkpoint()
+        await anyio.lowlevel.checkpoint()
+        clock.advance(10.0)
+        pull_unblock.set()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(pull_started, pull_unblock), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                raw = await client.acquire_lease(CONSUMER_ID, 1)
+                assert isinstance(raw, Batch)
+
+                async def _run_hold() -> None:
+                    async with raw.hold():
+                        await clock.step(1)
+                        await clock.wait_started(2)
+                        tg.start_soon(_wake_retry_then_expire)
+                        with pytest.raises(NotReadyError):
+                            await raw.pull(1)
+                        await anyio.sleep_forever()
+
+                with pytest.raises(LeaseLostError) as exc_info:
+                    await _run_hold()
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert renew_route.call_count == 1
+    assert release_route.call_count == 1
+    assert isinstance(exc_info.value.cause, RequestTimeoutError)
+
+
+async def test_unlocked_ack_409_and_inflight_renew_409_exits_normally_when_body_catches_ack(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Unlocked `ack()` 409 + in-flight renew 409 exits normally with no LeaseLostError (N3)."""
+    clock = _FakeHoldClock()
+    renew_started = anyio.Event()
+    renew_unblock = anyio.Event()
+
+    async def _renew_side_effect(_request: httpx2.Request) -> httpx2.Response:
+        renew_started.set()
+        await renew_unblock.wait()
+        return httpx2.Response(
+            HTTPStatus.CONFLICT,
+            json=_refusal_json("lease_not_active", "expired during renew"),
+        )
+
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=_renew_side_effect,
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/ack").respond(
+        HTTPStatus.CONFLICT,
+        json=_refusal_json("lease_not_active", "expired during ack"),
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(renew_started, renew_unblock), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_batch(
+                    client,
+                    hold_router,
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+                async with batch.hold():
+                    # Start background renew so it is in flight on renew_unblock.
+                    await clock.step(1)
+                    await renew_started.wait()
+                    # Unlocked ack() gets 409 while background renew is in flight.
+                    with pytest.raises(LeaseNotActiveError):
+                        await batch.ack(batch.records[0])
+                    # Now let the in-flight renew also receive 409.
+                    renew_unblock.set()
+                    await anyio.lowlevel.checkpoint()
+                    await anyio.lowlevel.checkpoint()
+                    # Body returns normally after catching ack()'s refusal.
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert renew_route.call_count == 1
+    assert release_route.call_count == 0
+    assert batch.release_result is None
+
+
+# ---------------------------------------------------------------------------
+# Criterion 4: Body exception identity, ExceptionGroup, Step 4 outside finally, M3
+# ---------------------------------------------------------------------------
+
+
+async def test_body_exception_returns_exact_object_with_no_context_and_runs_release(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Body raising `ValueError` delivers the exact object with `__context__ is None` + release."""
+    clock = _FakeHoldClock()
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(pocket="queued"),
+    )
+    original = ValueError("body exploded")
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        with pytest.raises(ValueError, match="body exploded") as exc_info:
+            async with batch.hold():
+                raise original
+
+    assert exc_info.value is original
+    assert exc_info.value.__context__ is None
+    assert not hasattr(exc_info.value, "__notes__")
+    assert release_route.call_count == 1
+    assert batch.release_result == ReleaseResult(
+        pocket=PocketFate.QUEUED,
+        lease_id=LeaseId(LEASE_V7),
+    )
+
+
+async def test_body_exception_group_returns_exact_same_object(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """An `ExceptionGroup` raised by the body returns the exact same group (never wrapped)."""
+    clock = _FakeHoldClock()
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    leaf_a = ValueError("leaf-a")
+    leaf_b = KeyError("leaf-b")
+    body_group = ExceptionGroup("caller-group", [leaf_a, leaf_b])
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        with pytest.raises(ExceptionGroup) as exc_info:
+            async with batch.hold():
+                raise body_group
+
+    assert exc_info.value is body_group
+    assert exc_info.value.exceptions == (leaf_a, leaf_b)
+    assert exc_info.value.__context__ is None
+    assert release_route.call_count == 1
+
+
+async def _run_mixed_hold_body(
+    *,
+    form: str,
+    batch: Batch,
+    clock: _FakeHoldClock,
+    child_err: ValueError,
+    child_ready: anyio.Event,
+) -> None:
+    """Run one mixed `[Cancelled, ValueError]` body form inside `batch.hold()`."""
+    cancelled_cls = anyio.get_cancelled_exc_class()
+    async with batch.hold():
+        if form == "explicit-mixed":
+            try:
+                await clock.step(1)
+                await anyio.sleep_forever()
+            except cancelled_cls as cancel_exc:
+                msg = "mixed"
+                raise BaseExceptionGroup(msg, [cancel_exc, child_err]) from None
+        else:
+            async with anyio.create_task_group() as inner_tg:
+
+                async def _child() -> None:
+                    child_ready.set()
+                    try:
+                        await anyio.sleep_forever()
+                    finally:
+                        raise child_err
+
+                inner_tg.start_soon(_child)
+                await child_ready.wait()
+                await clock.step(1)
+                await anyio.sleep_forever()
+
+
+@pytest.mark.parametrize("form", ["explicit-mixed", "inner-task-group"])
+async def test_mixed_cancelled_and_value_error_on_lease_loss_and_outer_cancel(
+    hold_router: respx2.MockRouter,
+    form: str,
+) -> None:
+    """Lease-loss cancel + `ValueError` returns stripped `ExceptionGroup([ValueError])` + note."""
+    clock = _FakeHoldClock()
+    cancelled_cls = anyio.get_cancelled_exc_class()
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").respond(
+        HTTPStatus.BAD_REQUEST,
+        json=_refusal_json("bad_request", "fatal renew"),
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    child_err = ValueError("inner-child-boom")
+    child_ready = anyio.Event()
+    watchdog = _Watchdog()
+
+    async with anyio.create_task_group() as outer_tg:
+        watchdog.spawn(outer_tg, gates=(child_ready,), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_batch(
+                    client,
+                    hold_router,
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+                tasks_before = len(anyio.get_running_tasks())
+                with pytest.raises(ExceptionGroup) as exc_info:
+                    await _run_mixed_hold_body(
+                        form=form,
+                        batch=batch,
+                        clock=clock,
+                        child_err=child_err,
+                        child_ready=child_ready,
+                    )
+                tasks_after = len(anyio.get_running_tasks())
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert tasks_after == tasks_before
+    assert get_held_lease_ids(client) == frozenset()
+    assert renew_route.call_count == 1
+    assert release_route.call_count == 1
+    exc_group: BaseExceptionGroup[BaseException] = exc_info.value
+    assert exc_group.subgroup(cancelled_cls) is None
+    assert exc_info.value.exceptions == (child_err,)
+    notes = getattr(exc_info.value, "__notes__", [])
+    assert any("LeaseLostError" in note and "(BadRequestError)" in note for note in notes)
+
+
+async def test_body_own_mixed_group_under_outer_cancellation_returns_unchanged(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Body raising its own `[Cancelled, ValueError]` under outer cancel passes through (M3)."""
+    clock = _FakeHoldClock()
+    cancelled_cls = anyio.get_cancelled_exc_class()
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    leaf = ValueError("body-mixed-leaf")
+    body_group: BaseExceptionGroup[BaseException] | None = None
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        with anyio.CancelScope() as outer_scope:
+
+            async def _run_own_mixed() -> None:
+                nonlocal body_group
+                async with batch.hold():
+                    outer_scope.cancel()
+                    try:
+                        await anyio.lowlevel.checkpoint()
+                    except cancelled_cls as cancel_exc:
+                        msg = "caller-own-mixed"
+                        body_group = BaseExceptionGroup(msg, [cancel_exc, leaf])
+                        raise body_group from None
+
+            with pytest.raises(BaseExceptionGroup) as exc_info:
+                await _run_own_mixed()
+            assert exc_info.value is body_group
+            assert exc_info.value.message == "caller-own-mixed"
+            assert exc_info.value.subgroup(ValueError) is not None
+            assert exc_info.value.subgroup(cancelled_cls) is not None
+
+    assert release_route.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Criterion 5: Outer cancel, M1/M2/N3/N4/N6, fail_after, delayed shield, combined
+# ---------------------------------------------------------------------------
 
 
 async def test_outer_cancellation_runs_shielded_release_and_propagates(
-    respx2_router: respx2.MockRouter,
+    hold_router: respx2.MockRouter,
 ) -> None:
-    """Fail-then-pass #1 (N2, N2-3, N2-4): outer cancel still completes shielded release."""
-    release_entered = False
+    """Outer cancel runs shielded release (checkpointing stub) and propagates (Mutation 1)."""
+    clock = _FakeHoldClock()
+    body_entered = anyio.Event()
+    release_completed = False
+
+    async def _checkpointing_release(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal release_completed
+        # Real checkpoint ensures Mutation 1 (unshielded block 2) fails deterministically.
+        await anyio.lowlevel.checkpoint()
+        release_completed = True
+        return httpx2.Response(HTTPStatus.OK, json=_release_json(pocket="queued"))
+
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").mock(
+        side_effect=_checkpointing_release,
+    )
+    watchdog = _Watchdog()
+    after_block_ran = False
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(body_entered,), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_live_object(
+                    client,
+                    hold_router,
+                    kind="batch",
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+                with anyio.CancelScope() as outer_scope:
+
+                    async def _cancel_outer() -> None:
+                        await body_entered.wait()
+                        outer_scope.cancel()
+
+                    tg.start_soon(_cancel_outer)
+                    async with batch.hold():
+                        body_entered.set()
+                        await anyio.sleep_forever()
+                    after_block_ran = True
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert outer_scope.cancelled_caught
+    assert not after_block_ran
+    assert release_completed
+    assert release_route.call_count == 1
+    assert batch.release_result == ReleaseResult(
+        pocket=PocketFate.QUEUED,
+        lease_id=LeaseId(LEASE_V7),
+    )
+    assert get_held_lease_ids(client) == frozenset()
+
+
+async def test_outer_cancel_at_tg_exit_still_runs_bounded_release_and_clears_tracking(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Outer cancel at unshielded `tg.__aexit__` still runs release and clears tracking."""
+    clock = _FakeHoldClock()
+    renew_started = anyio.Event()
     release_completed = False
 
     async def _release_side_effect(_request: httpx2.Request) -> httpx2.Response:
-        nonlocal release_entered, release_completed
-        release_entered = True
-        # Awaits a real checkpoint so unshielding ONLY the exit release block cancels
-        # release deterministically on both asyncio and trio while shielded passes instantly.
+        nonlocal release_completed
         await anyio.lowlevel.checkpoint()
         release_completed = True
-        return _release_response(VALID_UUIDV7, "queued")
+        return httpx2.Response(HTTPStatus.OK, json=_release_json())
 
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").mock(
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").mock(
         side_effect=_release_side_effect,
     )
-    fake_sleep = _FakeSleep()
-    policy = LeaseHoldPolicy(sleep=fake_sleep)
-    held_ref: HeldLease | None = None
 
-    async with (
-        _watchdog(fake_sleep=fake_sleep) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-        with anyio.CancelScope() as outer:
-            wd.watch_scope(outer)
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=policy,
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-                outer.cancel()
-                await anyio.lowlevel.checkpoint()
-                pytest.fail("outer cancellation must cancel the body")
+    async def _cancel_during_renew_shutdown(_request: httpx2.Request) -> httpx2.Response:
+        renew_started.set()
+        try:
+            await anyio.sleep_forever()
+        finally:
+            # Cancel outer scope right before Shielded block 1 finishes so tg.__aexit__ sees it.
+            outer_scope.cancel()
+        raise AssertionError  # pragma: no cover
 
-    assert not wd.fired
-    assert outer.cancelled_caught is True
-    assert release_entered is True
-    assert release_completed is True
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=_cancel_during_renew_shutdown,
+    )
+    watchdog = _Watchdog()
+    after_block = False
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(renew_started,), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_live_object(
+                    client,
+                    hold_router,
+                    kind="batch",
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+                with anyio.CancelScope() as outer_scope:
+                    async with batch.hold():
+                        await clock.step(1)
+                        await renew_started.wait()
+                    after_block = True
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert outer_scope.cancelled_caught
+    assert not after_block
+    assert release_completed
     assert release_route.call_count == 1
-    assert held_ref is not None
-    assert held_ref.release_result == ReleaseResult(
-        pocket=PocketFate.QUEUED,
-        lease_id=LeaseId(VALID_UUIDV7),
-    )
-    assert fake_sleep.active == 0
+    assert get_held_lease_ids(client) == frozenset()
 
 
-async def test_renew_lease_not_active_cancels_body_skips_release_and_raises_lease_lost(
-    respx2_router: respx2.MockRouter,
+async def test_outer_cancel_pending_when_body_raises_delivers_body_exc_then_outer_cancel(
+    hold_router: respx2.MockRouter,
 ) -> None:
-    """Fail-then-pass #2 (A2, N2-3): 409 `lease_not_active` cancels body, skips release."""
-    renew_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").respond(
-        HTTPStatus.CONFLICT,
-        json={"error": "lease_not_active", "message": "lease expired"},
+    """Body cancels outer scope then raises `ValueError`: `ValueError` wins, then cancel (M2a)."""
+    clock = _FakeHoldClock()
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
     )
-    fake_sleep = _FakeSleep()
-    policy = LeaseHoldPolicy(sleep=fake_sleep)
+    original = ValueError("wins-over-pending-outer-cancel")
+    after_checkpoint_ran = False
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        with anyio.CancelScope() as outer_scope:
+
+            async def _run_cancel_and_raise() -> None:
+                async with batch.hold():
+                    outer_scope.cancel()
+                    raise original
+
+            with pytest.raises(ValueError, match="wins-over-pending-outer-cancel") as exc_info:
+                await _run_cancel_and_raise()
+            assert exc_info.value is original
+            assert release_route.call_count == 1
+            # Outer scope remains cancelled and delivers at the next checkpoint afterwards.
+            await anyio.lowlevel.checkpoint()
+            after_checkpoint_ran = True
+
+    assert outer_scope.cancelled_caught
+    assert not after_checkpoint_ran
+    assert get_held_lease_ids(client) == frozenset()
+
+
+async def test_outer_cancel_pending_when_body_returns_delivers_outer_cancel_after_release(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Body cancels outer scope then returns: release runs, outer catches cancel (M2b)."""
+    clock = _FakeHoldClock()
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    after_block_ran = False
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        with anyio.CancelScope() as outer_scope:
+            async with batch.hold():
+                outer_scope.cancel()
+            after_block_ran = True
+
+    assert outer_scope.cancelled_caught
+    assert not after_block_ran
+    assert release_route.call_count == 1
+    assert batch.release_result == ReleaseResult(
+        pocket=PocketFate.IDLE,
+        lease_id=LeaseId(LEASE_V7),
+    )
+
+
+async def test_outer_move_on_after_cancels_cleanly_and_runs_release(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Outer `anyio.move_on_after` cancels `hold()` cleanly and runs shielded exit release."""
+    clock = _FakeHoldClock()
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        # Tiny real move_on_after bound because anyio.move_on_after must actually fire.
+        with anyio.move_on_after(TINY_TIMEOUT_S) as scope:
+            async with batch.hold():
+                await anyio.sleep_forever()
+
+    assert scope.cancelled_caught
+    assert release_route.call_count == 1
+    assert get_held_lease_ids(client) == frozenset()
+
+
+@pytest.mark.parametrize("placement", ["outside", "inside"])
+async def test_fail_after_outside_and_inside_hold_delivers_timeout_error_and_releases(
+    hold_router: respx2.MockRouter,
+    placement: str,
+) -> None:
+    """`anyio.fail_after` outside or inside `hold()` delivers `TimeoutError` after release."""
+    clock = _FakeHoldClock()
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+
+        async def _run_fail_after() -> None:
+            # Tiny real fail_after bound because anyio.fail_after must actually fire.
+            if placement == "outside":
+                with anyio.fail_after(TINY_TIMEOUT_S):
+                    async with batch.hold():
+                        await anyio.sleep_forever()
+            else:
+                async with batch.hold():
+                    with anyio.fail_after(TINY_TIMEOUT_S):
+                        await anyio.sleep_forever()
+
+        with pytest.raises(TimeoutError):
+            await _run_fail_after()
+
+    assert release_route.call_count == 1
+    assert get_held_lease_ids(client) == frozenset()
+
+
+async def test_delayed_shield_keeps_renewing_while_body_drains_under_outer_cancellation(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Delayed shield on `renew_scope` keeps renewing while cancelled body drains (Mutation 3)."""
+    clock = _FakeHoldClock()
+    renew_count = 0
+    second_renew_done = anyio.Event()
+
+    def _on_renew(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal renew_count
+        renew_count += 1
+        if renew_count >= TWO_RENEWS:
+            second_renew_done.set()
+        return httpx2.Response(
+            HTTPStatus.OK,
+            json={"expires_at": _ms(clock.wall_s + TTL_300_S)},
+        )
+
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(side_effect=_on_renew)
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+    body_entered = anyio.Event()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(
+            tg,
+            gates=(body_entered, second_renew_done),
+            clock=clock,
+        )
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_live_object(
+                    client,
+                    hold_router,
+                    kind="batch",
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+                with anyio.CancelScope() as outer_scope:
+
+                    async def _cancel_outer() -> None:
+                        await body_entered.wait()
+                        outer_scope.cancel()
+
+                    tg.start_soon(_cancel_outer)
+                    async with batch.hold():
+                        try:
+                            body_entered.set()
+                            await anyio.sleep_forever()
+                        finally:
+                            # Body drains in a shielded scope; renewal MUST keep running!
+                            with anyio.CancelScope(shield=True):
+                                await clock.step(1)
+                                await clock.step(2)
+                                await second_renew_done.wait()
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert outer_scope.cancelled_caught
+    assert renew_count >= TWO_RENEWS
+    assert release_route.call_count == 1
+
+
+async def test_outer_cancel_and_lease_loss_arriving_together(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Simultaneous outer cancel and lease loss propagates outer cancellation cleanly."""
+    clock = _FakeHoldClock()
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").respond(
+        HTTPStatus.CONFLICT,
+        json=_refusal_json("lease_not_active", "expired"),
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+    after_block = False
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_live_object(
+                    client,
+                    hold_router,
+                    kind="batch",
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+                with anyio.CancelScope() as outer_scope:
+                    async with batch.hold():
+                        await clock.wait_started(1)
+                        # Trigger both lease loss and outer cancel concurrently.
+                        clock.release(1)
+                        outer_scope.cancel()
+                        await anyio.sleep_forever()
+                    after_block = True
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert outer_scope.cancelled_caught
+    assert not after_block
+    assert release_route.call_count <= 1
+    assert get_held_lease_ids(client) == frozenset()
+
+
+# ---------------------------------------------------------------------------
+# Criterion 6: Fatal renew, confirmed end persistence, retries, shutdown window
+# ---------------------------------------------------------------------------
+
+
+async def test_renew_fatal_lease_not_active_cancels_body_skips_release_and_raises_lease_lost(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """409 `lease_not_active` cancels body, skips exit release, raises LeaseLostError (Mut 2)."""
+    clock = _FakeHoldClock()
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").respond(
+        HTTPStatus.CONFLICT,
+        json=_refusal_json("lease_not_active", "lease expired"),
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
     body_gate = anyio.Event()
-    body_cancelled = False
-    held_ref: HeldLease | None = None
 
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[body_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(body_gate,), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_live_object(
+                    client,
+                    hold_router,
+                    kind="batch",
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
 
-        async def _run() -> None:
-            nonlocal body_cancelled, held_ref
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=policy,
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-                fake_sleep.release(0)
-                try:
-                    await body_gate.wait()
-                except anyio.get_cancelled_exc_class():
-                    body_cancelled = True
-                    raise
+                async def _trigger_renew() -> None:
+                    await clock.step(1)
 
-        with pytest.raises(LeaseLostError) as exc_info:
-            await _run()
+                tg.start_soon(_trigger_renew)
+                with pytest.raises(LeaseLostError) as exc_info:
+                    async with batch.hold():
+                        await body_gate.wait()
+        finally:
+            watchdog.stop()
 
-    assert not wd.fired
-    assert body_cancelled is True
-    assert renew_route.call_count == 1
-    assert respx2_router.calls.call_count == 1
-    assert fake_sleep.delays == [DEFAULT_RENEW_INTERVAL]
-    assert fake_sleep.active == 0
-    assert held_ref is not None
-    assert held_ref.release_result is None
+    assert not watchdog.fired
     err = exc_info.value
-    assert err.lease_id == LeaseId(VALID_UUIDV7)
-    assert err.consumer_id == "consumer-1"
+    assert renew_route.call_count == 1
+    assert release_route.call_count == 0
+    assert batch.release_result is None
+    assert err.lease_id == LeaseId(LEASE_V7)
+    assert err.consumer_id == CONSUMER_ID
     assert isinstance(err.cause, LeaseNotActiveError)
     assert err.__cause__ is err.cause
     assert error_view(err) == snapshot("""\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost; see the cause attribute.
+...|  was lost (LeaseNotActiveError); see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| LeaseNotActiveError('409 lease_not_active: lease expired')
@@ -1214,2107 +2294,864 @@ cause| LeaseNotActiveError
 """)
 
 
-async def test_startup_abort_already_cancelled_caller_runs_no_body_and_sends_no_release(
-    respx2_router: respx2.MockRouter,
+async def test_renew_fatal_lease_not_yours_cancels_body_skips_release_and_raises_lease_lost(
+    hold_router: respx2.MockRouter,
 ) -> None:
-    """Already-cancelled caller aborts startup before body runs and sends no release."""
-    fake_sleep = _FakeSleep()
-    policy = LeaseHoldPolicy(sleep=fake_sleep)
-    body_ran = False
-
-    async with PachinkoClient(BASE_URL) as client, anyio.create_task_group() as tg:
-        tasks_before = {task.id for task in anyio.get_running_tasks()}
-        with anyio.CancelScope() as outer:
-            outer.cancel()
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=policy,
-            ):
-                body_ran = True
-        tasks_after = {task.id for task in anyio.get_running_tasks()}
-
-    assert outer.cancelled_caught is True
-    assert body_ran is False
-    assert respx2_router.calls.call_count == 0
-    assert fake_sleep.delays == []
-    assert fake_sleep.active == 0
-    assert tasks_after == tasks_before
-
-
-async def test_startup_abort_closed_task_group_propagates_runtime_error_and_sends_no_release(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """Closed `task_group` fails startup with `RuntimeError`, skipping body and release."""
-    fake_sleep = _FakeSleep()
-    policy = LeaseHoldPolicy(sleep=fake_sleep)
-    async with anyio.create_task_group() as closed_tg:
-        pass
-
-    async with PachinkoClient(BASE_URL) as client:
-
-        async def _enter() -> None:
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=closed_tg,
-                policy=policy,
-            ):
-                pytest.fail("body must not run")
-
-        with pytest.raises(RuntimeError):
-            await _enter()
-
-    assert respx2_router.calls.call_count == 0
-    assert fake_sleep.delays == []
-
-
-async def test_delayed_shield_keeps_renewing_while_body_drains_under_cancelled_task_group(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """Delayed shielding keeps renewals alive while body drains inside a cancelled task group."""
-    renew_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").respond(
-        HTTPStatus.OK,
-        json={"expires_at": EXPIRES_AT + 10_000},
+    """403 `lease_not_yours` cancels body, skips exit release, and raises plain LeaseLostError."""
+    clock = _FakeHoldClock()
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").respond(
+        HTTPStatus.FORBIDDEN,
+        json=_refusal_json("lease_not_yours", "wrong consumer"),
     )
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
         HTTPStatus.OK,
-        json={"pocket": "queued", "lease_id": VALID_UUIDV7},
+        json=_release_json(),
     )
-    fake_sleep = _FakeSleep()
-    policy = LeaseHoldPolicy(sleep=fake_sleep)
-    held_ref: HeldLease | None = None
-    observed_expiry_during_drain: int | None = None
+    watchdog = _Watchdog()
+    body_gate = anyio.Event()
 
-    async with (
-        _watchdog(fake_sleep=fake_sleep) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-        wd.watch_scope(tg.cancel_scope)
-        async with client.hold_lease(
-            VALID_UUIDV7,
-            "consumer-1",
-            task_group=tg,
-            initial_expires_at=EXPIRES_AT,
-            policy=policy,
-        ) as held:
-            held_ref = held
-            await fake_sleep.wait_started(0)
-            with anyio.CancelScope(shield=True):
-                tg.cancel_scope.cancel()
-                # Background renewal stays shielded and completes while tg is cancelled.
-                fake_sleep.release(0)
-                await fake_sleep.wait_started(1)
-                observed_expiry_during_drain = held.expires_at
-            await anyio.lowlevel.checkpoint()
-            pytest.fail("outer task_group cancellation must propagate after shielded drain")
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(body_gate,), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_live_object(
+                    client,
+                    hold_router,
+                    kind="batch",
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
 
-    assert not wd.fired
-    assert tg.cancel_scope.cancelled_caught is True
-    assert observed_expiry_during_drain == EXPIRES_AT + 10_000
+                async def _trigger_renew() -> None:
+                    await clock.step(1)
+
+                tg.start_soon(_trigger_renew)
+                with pytest.raises(LeaseLostError) as exc_info:
+                    async with batch.hold():
+                        await body_gate.wait()
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
     assert renew_route.call_count == 1
-    assert release_route.call_count == 1
-    assert fake_sleep.delays == [DEFAULT_RENEW_INTERVAL, DEFAULT_RENEW_INTERVAL]
-    assert fake_sleep.active == 0
-    assert held_ref is not None
-    assert held_ref.expires_at == EXPIRES_AT + 10_000
-    assert held_ref.release_result == ReleaseResult(
-        pocket=PocketFate.QUEUED,
-        lease_id=LeaseId(VALID_UUIDV7),
+    assert release_route.call_count == 0
+    assert isinstance(exc_info.value.cause, LeaseNotYoursError)
+    assert exc_info.value.__cause__ is exc_info.value.cause
+
+
+def _raise_shutdown_refusal(refusal_code: str) -> None:
+    """Raise the confirmed 409/403 refusal for the shutdown-window persistence test."""
+    if refusal_code == "lease_not_active":
+        raise LeaseNotActiveError(
+            status_code=HTTPStatus.CONFLICT,
+            code="lease_not_active",
+            message="expired on shutdown",
+        )
+    raise LeaseNotYoursError(
+        status_code=HTTPStatus.FORBIDDEN,
+        code="lease_not_yours",
+        message="wrong owner on shutdown",
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _NormalHoldCase:
-    lease_arg: LeaseId | str
-    use_supplied: bool
-    base_url: str
-    pocket_wire: str
-    expected_fate: PocketFate
-    initial_expires_at: int | None
-    consumer_id: str
+@pytest.mark.parametrize("window", ["body-window", "shutdown-window"])
+@pytest.mark.parametrize(
+    ("status_code", "refusal_code"),
+    [
+        pytest.param(HTTPStatus.CONFLICT, "lease_not_active", id="409-lease-not-active"),
+        pytest.param(HTTPStatus.FORBIDDEN, "lease_not_yours", id="403-lease-not-yours"),
+    ],
+)
+async def test_confirmed_lease_end_persists_across_body_and_shutdown_windows_blocking_second_hold(
+    hold_router: respx2.MockRouter,
+    window: str,
+    status_code: HTTPStatus,
+    refusal_code: str,
+) -> None:
+    """Confirmed 409/403 end persists across body & shutdown windows, blocking second hold/pull."""
+    clock = _FakeHoldClock()
+    renew_started = anyio.Event()
+    body_gate = anyio.Event()
+
+    async def _renew_side_effect(_request: httpx2.Request) -> httpx2.Response:
+        if window == "shutdown-window":
+            renew_started.set()
+            try:
+                await anyio.sleep_forever()
+            finally:
+                _raise_shutdown_refusal(refusal_code)
+        return httpx2.Response(status_code, json=_refusal_json(refusal_code, "ended"))
+
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=_renew_side_effect,
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(body_gate, renew_started), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_batch(
+                    client,
+                    hold_router,
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+
+                async def _run_loss_window() -> None:
+                    if window == "body-window":
+                        tg.start_soon(clock.step, 1)
+                        async with batch.hold():
+                            await body_gate.wait()
+                    else:
+                        async with batch.hold():
+                            await clock.step(1)
+                            await renew_started.wait()
+
+                with pytest.raises(LeaseLostError):
+                    await _run_loss_window()
+
+                tasks_before = len(anyio.get_running_tasks())
+                calls_before = len(hold_router.calls)
+                with pytest.raises(InvalidArgumentError):
+                    async with batch.hold():
+                        pytest.fail("body must not run on ended lease")
+                with pytest.raises(InvalidArgumentError):
+                    await batch.pull(1)
+                with pytest.raises(InvalidArgumentError):
+                    await batch.release()
+                assert len(anyio.get_running_tasks()) == tasks_before
+                assert len(hold_router.calls) == calls_before
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert renew_route.call_count == 1
+    assert release_route.call_count == 0
+
+
+_FATAL_RENEW_RESPONSES: dict[str, tuple[HTTPStatus, dict[str, str] | None, bytes | None]] = {
+    "400-bad-request": (HTTPStatus.BAD_REQUEST, _refusal_json("bad_request", "invalid"), None),
+    "413-body-too-large": (
+        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+        _refusal_json("body_too_large", "too large"),
+        None,
+    ),
+    "503-not-ready": (
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        _refusal_json("not_ready", "draining"),
+        None,
+    ),
+    "protocol-error": (HTTPStatus.OK, None, b"not-json"),
+}
+_FATAL_RENEW_CAUSE_TYPES: dict[str, type[Exception]] = {
+    "400-bad-request": BadRequestError,
+    "413-body-too-large": BodyTooLargeError,
+    "503-not-ready": NotReadyError,
+    "protocol-error": ProtocolError,
+    "foreign-exception": ValueError,
+    "sleep-raises": RuntimeError,
+}
+
+
+def _assert_fatal_renew_outcome(
+    case: str,
+    err: LeaseLostError,
+    renew_calls: int,
+    release_calls: int,
+) -> None:
+    """Assert expected cause type, release count, and notes for one fatal-renew case."""
+    assert renew_calls == (0 if case == "sleep-raises" else 1)
+    if case == "client-closed-inflight":
+        assert isinstance(err.cause, ClientClosedError)
+        notes = getattr(err, "__notes__", [])
+        assert any("LeaseReleaseError" in note and "(ClientClosedError)" in note for note in notes)
+        assert release_calls == 0
+    else:
+        assert release_calls == 1
+        assert isinstance(err.cause, _FATAL_RENEW_CAUSE_TYPES[case])
 
 
 @pytest.mark.parametrize(
     "case",
     [
-        pytest.param(
-            _NormalHoldCase(
-                lease_arg=VALID_UUIDV7,
-                use_supplied=False,
-                base_url=BASE_URL,
-                pocket_wire="queued",
-                expected_fate=PocketFate.QUEUED,
-                initial_expires_at=None,
-                consumer_id="consumer-1",
-            ),
-            id="str-owned-queued-none",
-        ),
-        pytest.param(
-            _NormalHoldCase(
-                lease_arg=LeaseId(VALID_UUIDV7),
-                use_supplied=True,
-                base_url=f"{BASE_URL}/api/v1/",
-                pocket_wire="idle",
-                expected_fate=PocketFate.IDLE,
-                initial_expires_at=0,
-                consumer_id="consumer/é ü",
-            ),
-            id="leaseid-supplied-prefix-idle-zero",
-        ),
-        pytest.param(
-            _NormalHoldCase(
-                lease_arg=LeaseId(OTHER_UUIDV7),
-                use_supplied=False,
-                base_url=f"{BASE_URL}/nested",
-                pocket_wire="queued",
-                expected_fate=PocketFate.QUEUED,
-                initial_expires_at=EXPIRES_AT,
-                consumer_id="consumer-2",
-            ),
-            id="leaseid-owned-prefix-queued-positive",
-        ),
+        "400-bad-request",
+        "413-body-too-large",
+        "503-not-ready",
+        "protocol-error",
+        "client-closed-inflight",
+        "foreign-exception",
+        "sleep-raises",
     ],
 )
-async def test_normal_return_renews_multiple_times_and_releases_once_on_exit(
-    respx2_router: respx2.MockRouter,
-    case: _NormalHoldCase,
+async def test_renew_other_fatal_errors_and_client_closed_are_fatal_and_run_release(
+    hold_router: respx2.MockRouter,
+    case: str,
 ) -> None:
-    """Normal return sleeps `renew_interval` first, renews repeatedly, and releases once."""
-    lease_str = case.lease_arg.value if isinstance(case.lease_arg, LeaseId) else case.lease_arg
-    canonical_base = case.base_url.rstrip("/")
-    renew_route = respx2_router.post(f"{canonical_base}/leases/{lease_str}/renew").mock(
-        side_effect=[
-            _renew_response(EXPIRES_AT + 1_000),
-            _renew_response(EXPIRES_AT + 2_000),
-        ],
-    )
-    release_route = respx2_router.post(f"{canonical_base}/leases/{lease_str}/release").respond(
-        HTTPStatus.OK,
-        json={"pocket": case.pocket_wire, "lease_id": lease_str},
-    )
-    fake_sleep = _FakeSleep()
-    custom_interval = 7.5
-    policy = LeaseHoldPolicy(renew_interval=custom_interval, sleep=fake_sleep)
+    """Non-retryable renew errors (incl. in-flight ClientClosedError) are fatal & run release."""
+    clock = _FakeHoldClock()
+    renew_started = anyio.Event()
+    client_closed = anyio.Event()
+    sleep_boom = RuntimeError("custom sleep exploded")
+    foreign_boom = ValueError("foreign hook boom")
 
-    supplied = httpx2.AsyncClient() if case.use_supplied else None
-    try:
-        async with (
-            PachinkoClient(case.base_url, http_client=supplied) as client,
-            anyio.create_task_group() as tg,
-            client.hold_lease(
-                case.lease_arg,
-                case.consumer_id,
-                task_group=tg,
-                initial_expires_at=case.initial_expires_at,
-                policy=policy,
-            ) as held,
-        ):
-            assert held.lease_id == LeaseId(lease_str)
-            assert held.consumer_id == case.consumer_id
-            assert held.expires_at == case.initial_expires_at
-            assert held.release_result is None
-            # Must sleep `renew_interval` before the first renew (never derived from expiry).
-            await fake_sleep.wait_started(0)
-            assert renew_route.call_count == 0
-            fake_sleep.release(0)
-            await fake_sleep.wait_started(1)
-            assert held.expires_at == EXPIRES_AT + 1_000
-            fake_sleep.release(1)
-            await fake_sleep.wait_started(TWO_CALLS)
-            assert held.expires_at == EXPIRES_AT + 2_000
-            assert held.release_result is None
-    finally:
-        if supplied is not None:
+    async def _sleep_maybe_raises(delay: float) -> None:
+        if case == "sleep-raises":
+            clock.delays.append(delay)
+            raise sleep_boom
+        await clock.sleep(delay)
+
+    async def _renew_side_effect(_request: httpx2.Request) -> httpx2.Response:
+        if case in _FATAL_RENEW_RESPONSES:
+            status, json_body, raw_body = _FATAL_RENEW_RESPONSES[case]
+            return (
+                httpx2.Response(status, json=json_body)
+                if json_body is not None
+                else httpx2.Response(status, content=raw_body or b"")
+            )
+        if case == "client-closed-inflight":
+            renew_started.set()
+            await client_closed.wait()
+            msg = "connection closed"
+            raise httpx2.ReadError(msg)
+        raise foreign_boom
+
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=_renew_side_effect,
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+    body_gate = anyio.Event()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(body_gate, renew_started, client_closed), clock=clock)
+        try:
+            supplied = httpx2.AsyncClient(trust_env=False)
+            async with PachinkoClient(BASE_URL, http_client=supplied) as client:
+                configure_hold_timing(
+                    client,
+                    HoldTiming(
+                        wall_time=clock.wall_time,
+                        monotonic=clock.monotonic,
+                        sleep=_sleep_maybe_raises,
+                    ),
+                )
+                batch = await _acquire_batch(
+                    client,
+                    hold_router,
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+                if case == "client-closed-inflight":
+
+                    async def _close_supplied() -> None:
+                        await clock.step(1)
+                        await renew_started.wait()
+                        await supplied.aclose()
+                        client_closed.set()
+
+                    tg.start_soon(_close_supplied)
+                elif case != "sleep-raises":
+                    tg.start_soon(clock.step, 1)
+
+                with pytest.raises(LeaseLostError) as exc_info:
+                    async with batch.hold():
+                        await body_gate.wait()
+
             await supplied.aclose()
+        finally:
+            watchdog.stop()
 
-    assert renew_route.call_count == TWO_CALLS
-    assert release_route.call_count == 1
-    assert fake_sleep.delays == [custom_interval, custom_interval, custom_interval]
-    assert fake_sleep.active == 0
-    assert held.release_result == ReleaseResult(
-        pocket=case.expected_fate,
-        lease_id=LeaseId(lease_str),
+    assert not watchdog.fired
+    assert len(clock.delays) == 1
+    _assert_fatal_renew_outcome(
+        case,
+        exc_info.value,
+        renew_route.call_count,
+        release_route.call_count,
     )
-    for call in (*renew_route.calls, *release_route.calls):
-        assert json.loads(call.request.content.decode("utf-8")) == {
-            "consumer_id": case.consumer_id,
-        }
 
 
-async def test_normal_return_before_first_interval_skips_renew_and_releases_once(
-    respx2_router: respx2.MockRouter,
+@pytest.mark.parametrize("outcome", ["recovers", "turns-into-409"])
+async def test_renew_retries_transport_and_408_with_backoff_and_recovers(
+    hold_router: respx2.MockRouter,
+    outcome: str,
 ) -> None:
-    """Returning before the first `renew_interval` sends zero renews and one release."""
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.OK,
-        json={"pocket": "idle", "lease_id": VALID_UUIDV7},
-    )
-    fake_sleep = _FakeSleep()
-    policy = LeaseHoldPolicy(sleep=fake_sleep)
-
-    async with (
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-        client.hold_lease(
-            VALID_UUIDV7,
-            "consumer-1",
-            task_group=tg,
-            policy=policy,
-        ) as held,
-    ):
-        await fake_sleep.wait_started(0)
-
-    assert release_route.call_count == 1
-    assert respx2_router.calls.call_count == 1
-    assert fake_sleep.delays == [DEFAULT_RENEW_INTERVAL]
-    assert fake_sleep.active == 0
-    assert held.release_result == ReleaseResult(
-        pocket=PocketFate.IDLE,
-        lease_id=LeaseId(VALID_UUIDV7),
-    )
-
-
-async def test_uuidv4_lease_id_reaches_service_and_maps_409_lease_not_active(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """UUIDv4 passes client shape checks and receives `409 lease_not_active` on renew/release."""
-    # Subcase (a): renew answers 409 lease_not_active -> LeaseLostError, release skipped.
-    renew_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV4}/renew").respond(
-        HTTPStatus.CONFLICT,
-        json={"error": "lease_not_active", "message": "lease not active"},
-    )
-    fake_sleep_a = _FakeSleep()
-    body_gate = anyio.Event()
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep_a, events=[body_gate]) as wd_a,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-
-        async def _run_renew() -> None:
-            async with client.hold_lease(
-                VALID_UUIDV4,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(sleep=fake_sleep_a),
-            ):
-                await fake_sleep_a.wait_started(0)
-                fake_sleep_a.release(0)
-                await body_gate.wait()
-
-        with pytest.raises(LeaseLostError) as lost_info:
-            await _run_renew()
-
-    assert not wd_a.fired
-    assert renew_route.call_count == 1
-    assert respx2_router.calls.call_count == 1
-    assert lost_info.value.lease_id == LeaseId(VALID_UUIDV4)
-    assert isinstance(lost_info.value.cause, LeaseNotActiveError)
-
-    # Subcase (b): normal exit release answers 409 lease_not_active -> LeaseReleaseError.
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV4}/release").respond(
-        HTTPStatus.CONFLICT,
-        json={"error": "lease_not_active", "message": "lease not active"},
-    )
-    fake_sleep_b = _FakeSleep()
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep_b) as wd_b,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-
-        async def _run_release() -> None:
-            async with client.hold_lease(
-                VALID_UUIDV4,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(sleep=fake_sleep_b),
-            ):
-                await fake_sleep_b.wait_started(0)
-
-        with pytest.raises(LeaseReleaseError) as release_info:
-            await _run_release()
-
-    assert not wd_b.fired
-    assert release_route.call_count == 1
-    assert release_info.value.lease_id == LeaseId(VALID_UUIDV4)
-    assert release_info.value.timed_out is False
-    assert isinstance(release_info.value.cause, LeaseNotActiveError)
-
-
-async def test_body_exception_runs_release_and_propagates_unchanged(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """Precedence row 5: body exception runs release and propagates exact instance unwrapped."""
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.OK,
-        json={"pocket": "queued", "lease_id": VALID_UUIDV7},
-    )
-    fake_sleep = _FakeSleep()
-    sentinel = ValueError("body boom")
-    held_ref: HeldLease | None = None
-
-    async with PachinkoClient(BASE_URL) as client, anyio.create_task_group() as tg:
-
-        async def _run() -> None:
-            nonlocal held_ref
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(sleep=fake_sleep),
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-                raise sentinel
-
-        with pytest.raises(ValueError, match="body boom") as exc_info:
-            await _run()
-
-    assert exc_info.value is sentinel
-    assert getattr(sentinel, "__notes__", []) == []
-    assert release_route.call_count == 1
-    assert held_ref is not None
-    assert held_ref.release_result == ReleaseResult(
-        pocket=PocketFate.QUEUED,
-        lease_id=LeaseId(VALID_UUIDV7),
-    )
-    assert fake_sleep.active == 0
-
-
-async def test_caller_raised_exception_group_propagates_unchanged(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """A caller-raised `ExceptionGroup` propagates unchanged with no extra wrapping."""
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.OK,
-        json={"pocket": "idle", "lease_id": VALID_UUIDV7},
-    )
-    fake_sleep = _FakeSleep()
-    caller_group = ExceptionGroup("caller-group", [ValueError("a"), KeyError("b")])
-
-    async with PachinkoClient(BASE_URL) as client, anyio.create_task_group() as tg:
-
-        async def _run() -> None:
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(sleep=fake_sleep),
-            ):
-                await fake_sleep.wait_started(0)
-                raise caller_group
-
-        with pytest.raises(ExceptionGroup) as exc_info:
-            await _run()
-
-    assert exc_info.value is caller_group
-    assert release_route.call_count == 1
-    assert fake_sleep.active == 0
-
-
-def _setup_mixed_group_routes(
-    router: respx2.MockRouter,
-    mode: str,
-) -> tuple[respx2.Route, respx2.Route | None]:
-    """Configure renew and release routes for one mixed `BaseExceptionGroup` mode."""
-    if mode in {"explicit-409-skip", "inner-task-group-409"}:
-        renew_route = router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").respond(
+    """Retries `TransportError`, `TransportTimeoutError`, and `408` with 1s, 2s, 4s backoff."""
+    clock = _FakeHoldClock()
+    renewed_at = _ms(BASE_WALL_S + 600.0)
+    final_response = (
+        httpx2.Response(HTTPStatus.OK, json={"expires_at": renewed_at})
+        if outcome == "recovers"
+        else httpx2.Response(
             HTTPStatus.CONFLICT,
-            json={"error": "lease_not_active", "message": "lease expired"},
+            json=_refusal_json("lease_not_active", "lapsed during retry"),
         )
-        return renew_route, None
-    renew_route = router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").respond(
-        HTTPStatus.SERVICE_UNAVAILABLE,
-        json={"error": "not_ready", "message": "draining"},
     )
-    release_ok = mode == "explicit-503-release-ok"
-    release_route = router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.OK if release_ok else HTTPStatus.SERVICE_UNAVAILABLE,
-        json=(
-            {"pocket": "queued", "lease_id": VALID_UUIDV7}
-            if release_ok
-            else {"error": "not_ready", "message": "still draining"}
-        ),
-    )
-    return renew_route, release_route
-
-
-@dataclass(frozen=True, slots=True)
-class _MixedGroupRun:
-    mode: str
-    client: PachinkoClient
-    tg: anyio.abc.TaskGroup
-    fake_sleep: _FakeSleep
-    body_gate: anyio.Event
-    child_ready: anyio.Event
-
-
-async def _run_mixed_group_body(run: _MixedGroupRun, held_box: list[HeldLease]) -> None:
-    """Trigger `body_scope` cancellation and exit with a mixed `BaseExceptionGroup`."""
-    cancelled_cls = anyio.get_cancelled_exc_class()
-    async with run.client.hold_lease(
-        VALID_UUIDV7,
-        "consumer-1",
-        task_group=run.tg,
-        policy=LeaseHoldPolicy(sleep=run.fake_sleep),
-    ) as held:
-        held_box.append(held)
-        if run.mode == "inner-task-group-409":
-            async with anyio.create_task_group() as inner_tg:
-
-                async def _child() -> None:
-                    run.child_ready.set()
-                    try:
-                        await run.body_gate.wait()
-                    except cancelled_cls:
-                        msg = "body boom"
-                        raise ValueError(msg) from None
-
-                inner_tg.start_soon(_child)
-                await run.child_ready.wait()
-                await run.fake_sleep.wait_started(0)
-                run.fake_sleep.release(0)
-                await run.body_gate.wait()
-            return
-        await run.fake_sleep.wait_started(0)
-        run.fake_sleep.release(0)
-        try:
-            await run.body_gate.wait()
-        except cancelled_cls as cancelled:
-            group_msg = "mixed"
-            raise BaseExceptionGroup(group_msg, [cancelled, ValueError("body boom")]) from None
-
-
-def _assert_mixed_group_release_outcome(
-    mode: str,
-    *,
-    router: respx2.MockRouter,
-    release_route: respx2.Route | None,
-    held: HeldLease,
-    notes: Sequence[str],
-) -> None:
-    """Verify release calls, `held.release_result`, and attached notes for one mixed-group mode."""
-    assert any("LeaseLostError" in note for note in notes)
-    if mode == "explicit-503-release-ok":
-        assert release_route is not None
-        assert release_route.call_count == 1
-        assert len(notes) == 1
-        assert held.release_result == ReleaseResult(
-            pocket=PocketFate.QUEUED,
-            lease_id=LeaseId(VALID_UUIDV7),
-        )
-    elif mode == "explicit-503-release-fail":
-        assert release_route is not None
-        assert release_route.call_count == 1
-        assert len(notes) == TWO_NOTES
-        assert any("LeaseReleaseError" in note for note in notes)
-        assert held.release_result is None
-    else:
-        assert router.calls.call_count == 1
-        assert len(notes) == 1
-        assert held.release_result is None
-
-
-@pytest.mark.parametrize(
-    "mode",
-    [
-        pytest.param("explicit-409-skip", id="explicit-409-skip"),
-        pytest.param("explicit-503-release-ok", id="explicit-503-release-ok"),
-        pytest.param("explicit-503-release-fail", id="explicit-503-release-fail"),
-        pytest.param("inner-task-group-409", id="inner-task-group-409"),
-    ],
-)
-async def test_mixed_base_exception_group_runs_cleanup_and_propagates_stripped_remainder(
-    respx2_router: respx2.MockRouter,
-    mode: str,
-) -> None:
-    """N1/A2-1/N2-1.1/1.2: mixed `BaseExceptionGroup` strips `Cancelled`, runs cleanup, notes."""
-    renew_route, release_route = _setup_mixed_group_routes(respx2_router, mode)
-    fake_sleep = _FakeSleep()
-    body_gate = anyio.Event()
-    child_ready = anyio.Event()
-    sibling_stop = anyio.Event()
-    sibling_ticks = 0
-    cancelled_cls = anyio.get_cancelled_exc_class()
-    held_box: list[HeldLease] = []
-
-    async with (
-        _watchdog(
-            fake_sleep=fake_sleep,
-            events=[body_gate, child_ready, sibling_stop],
-        ) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-
-        async def _sibling() -> None:
-            nonlocal sibling_ticks
-            while not sibling_stop.is_set():
-                sibling_ticks += 1
-                await anyio.lowlevel.checkpoint()
-
-        tg.start_soon(_sibling)
-        await anyio.lowlevel.checkpoint()
-        tasks_before = {task.id for task in anyio.get_running_tasks()}
-
-        run = _MixedGroupRun(mode, client, tg, fake_sleep, body_gate, child_ready)
-        with pytest.raises(ExceptionGroup) as exc_info:
-            await _run_mixed_group_body(run, held_box)
-
-        tasks_after = {task.id for task in anyio.get_running_tasks()}
-        ticks_at_exit = sibling_ticks
-        await anyio.lowlevel.checkpoint()
-        await anyio.lowlevel.checkpoint()
-        ticks_after_exit = sibling_ticks
-        sibling_stop.set()
-
-    assert not wd.fired
-    caught: BaseExceptionGroup[BaseException] = exc_info.value
-    assert caught.subgroup(cancelled_cls) is None
-    matched, unmatched = caught.split(ValueError)
-    assert matched is not None
-    assert unmatched is None
-    assert renew_route.call_count == 1
-    assert tasks_after == tasks_before
-    assert ticks_after_exit > ticks_at_exit
-    assert fake_sleep.active == 0
-    _assert_mixed_group_release_outcome(
-        mode,
-        router=respx2_router,
-        release_route=release_route,
-        held=held_box[0],
-        notes=getattr(caught, "__notes__", []),
-    )
-
-
-async def test_cancellation_only_base_exception_group_treated_as_outer_cancellation(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """N2-1.3: cancellation-only `BaseExceptionGroup` is row 8 outer cancel with no notes."""
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.SERVICE_UNAVAILABLE,
-        json={"error": "not_ready", "message": "draining"},
-    )
-    fake_sleep = _FakeSleep()
-    cancelled_cls = anyio.get_cancelled_exc_class()
-    observed: BaseException | None = None
-
-    async with PachinkoClient(BASE_URL) as client, anyio.create_task_group() as tg:
-        with anyio.CancelScope() as outer:
-            try:
-                async with client.hold_lease(
-                    VALID_UUIDV7,
-                    "consumer-1",
-                    task_group=tg,
-                    policy=LeaseHoldPolicy(sleep=fake_sleep),
-                ):
-                    await fake_sleep.wait_started(0)
-                    outer.cancel()
-                    try:
-                        await anyio.lowlevel.checkpoint()
-                    except cancelled_cls as exc:
-                        group_msg = "cancel-only"
-                        raise BaseExceptionGroup(group_msg, [exc]) from None
-            except BaseException as exc:
-                observed = exc
-                raise
-
-    assert outer.cancelled_caught is True
-    assert observed is not None
-    assert isinstance(observed, BaseExceptionGroup)
-    assert observed.split(cancelled_cls)[1] is None
-    assert getattr(observed, "__notes__", []) == []
-    assert release_route.call_count == 1
-    assert fake_sleep.active == 0
-
-
-def _raise_escape_value_error() -> None:
-    msg = "escape tg"
-    raise ValueError(msg)
-
-
-async def test_exceptions_escaping_task_group_wrap_in_exception_group(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """Exceptions escaping the caller's `task_group` wrap in `ExceptionGroup` (`except*`)."""
-    # 1. LeaseLostError escaping tg -> caught via except* LeaseLostError.
-    respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").respond(
-        HTTPStatus.CONFLICT,
-        json={"error": "lease_not_active", "message": "expired"},
-    )
-    fake_sleep_1 = _FakeSleep()
-    body_gate_1 = anyio.Event()
-    caught_lost: list[BaseException] = []
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep_1, events=[body_gate_1]) as wd_1,
-        PachinkoClient(BASE_URL) as client,
-    ):
-        try:
-            async with (
-                anyio.create_task_group() as tg,
-                client.hold_lease(
-                    VALID_UUIDV7,
-                    "consumer-1",
-                    task_group=tg,
-                    policy=LeaseHoldPolicy(sleep=fake_sleep_1),
-                ),
-            ):
-                await fake_sleep_1.wait_started(0)
-                fake_sleep_1.release(0)
-                await body_gate_1.wait()
-        except* LeaseLostError as eg:
-            caught_lost.extend(eg.exceptions)
-    assert not wd_1.fired
-    assert len(caught_lost) == 1
-    assert isinstance(caught_lost[0], LeaseLostError)
-
-    # 2. LeaseReleaseError escaping tg -> caught via except* LeaseReleaseError.
-    respx2_router.post(f"{BASE_URL}/leases/{OTHER_UUIDV7}/release").respond(
-        HTTPStatus.SERVICE_UNAVAILABLE,
-        json={"error": "not_ready", "message": "draining"},
-    )
-    fake_sleep_2 = _FakeSleep()
-    caught_release: list[BaseException] = []
-
-    async with PachinkoClient(BASE_URL) as client:
-        try:
-            async with (
-                anyio.create_task_group() as tg,
-                client.hold_lease(
-                    OTHER_UUIDV7,
-                    "consumer-1",
-                    task_group=tg,
-                    policy=LeaseHoldPolicy(sleep=fake_sleep_2),
-                ),
-            ):
-                await fake_sleep_2.wait_started(0)
-        except* LeaseReleaseError as eg:
-            caught_release.extend(eg.exceptions)
-    assert len(caught_release) == 1
-    assert isinstance(caught_release[0], LeaseReleaseError)
-
-    # 3. Body ValueError escaping tg -> caught via except* ValueError.
-    respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.OK,
-        json={"pocket": "idle", "lease_id": VALID_UUIDV7},
-    )
-    fake_sleep_3 = _FakeSleep()
-    caught_body: list[BaseException] = []
-
-    async with PachinkoClient(BASE_URL) as client:
-        try:
-            async with (
-                anyio.create_task_group() as tg,
-                client.hold_lease(
-                    VALID_UUIDV7,
-                    "consumer-1",
-                    task_group=tg,
-                    policy=LeaseHoldPolicy(sleep=fake_sleep_3),
-                ),
-            ):
-                await fake_sleep_3.wait_started(0)
-                _raise_escape_value_error()
-        except* ValueError as eg:
-            caught_body.extend(eg.exceptions)
-    assert len(caught_body) == 1
-    assert isinstance(caught_body[0], ValueError)
-
-
-async def test_renew_lease_not_yours_cancels_body_skips_release_and_raises_lease_lost(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """`403 lease_not_yours` on renew cancels body, skips exit release, raises `LeaseLostError`."""
-    renew_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").respond(
-        HTTPStatus.FORBIDDEN,
-        json={"error": "lease_not_yours", "message": "owned by another consumer"},
-    )
-    fake_sleep = _FakeSleep()
-    body_gate = anyio.Event()
-    body_cancelled = False
-    held_ref: HeldLease | None = None
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[body_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-
-        async def _run() -> None:
-            nonlocal body_cancelled, held_ref
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(sleep=fake_sleep),
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-                fake_sleep.release(0)
-                try:
-                    await body_gate.wait()
-                except anyio.get_cancelled_exc_class():
-                    body_cancelled = True
-                    raise
-
-        with pytest.raises(LeaseLostError) as exc_info:
-            await _run()
-
-    assert not wd.fired
-    assert body_cancelled is True
-    assert renew_route.call_count == 1
-    assert respx2_router.calls.call_count == 1
-    assert fake_sleep.delays == [DEFAULT_RENEW_INTERVAL]
-    assert fake_sleep.active == 0
-    assert held_ref is not None
-    assert held_ref.release_result is None
-    err = exc_info.value
-    assert isinstance(err.cause, LeaseNotYoursError)
-    assert err.__cause__ is err.cause
-    assert error_view(err) == snapshot("""\
-raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| LeaseNotYoursError('403 lease_not_yours: owned by another consumer')
-cause| LeaseNotYoursError
-""")
-
-
-async def test_renew_lease_not_active_body_returns_normally_without_checkpoint_raises_lease_lost(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """Row 3 (normal return after fatal renew): skips release and raises `LeaseLostError`."""
-    renew_done_signal = anyio.Event()
-
-    async def _renew_409(_request: httpx2.Request) -> httpx2.Response:
-        renew_done_signal.set()
-        return httpx2.Response(
-            HTTPStatus.CONFLICT,
-            json={"error": "lease_not_active", "message": "lease expired"},
-        )
-
-    renew_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").mock(
-        side_effect=_renew_409,
-    )
-    fake_sleep = _FakeSleep()
-    held_ref: HeldLease | None = None
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[renew_done_signal]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-
-        async def _run() -> None:
-            nonlocal held_ref
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(sleep=fake_sleep),
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-                with anyio.CancelScope(shield=True):
-                    fake_sleep.release(0)
-                    await renew_done_signal.wait()
-                    await anyio.lowlevel.checkpoint()
-                # Return immediately with zero checkpoints outside the shielded block.
-
-        with pytest.raises(LeaseLostError) as exc_info:
-            await _run()
-
-    assert not wd.fired
-    assert renew_route.call_count == 1
-    assert respx2_router.calls.call_count == 1
-    assert held_ref is not None
-    assert held_ref.release_result is None
-    assert isinstance(exc_info.value.cause, LeaseNotActiveError)
-    assert exc_info.value.__cause__ is exc_info.value.cause
-
-
-async def test_inflight_renew_failing_during_exit_shutdown_still_raises_lease_lost(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """A1 & N2-2: foreign error raised on cancel during `renew_done.wait()` still becomes lost."""
-    renew_entered = anyio.Event()
-    renew_gate = anyio.Event()
-    hook_error = RuntimeError("hook failed on cancel")
-    cancelled_cls = anyio.get_cancelled_exc_class()
-
-    async def _renew_fails_on_cancel(_request: httpx2.Request) -> httpx2.Response:
-        renew_entered.set()
-        try:
-            await renew_gate.wait()
-        except cancelled_cls:
-            raise hook_error from None
-        return _renew_response()
-
-    renew_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").mock(
-        side_effect=_renew_fails_on_cancel,
-    )
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.OK,
-        json={"pocket": "queued", "lease_id": VALID_UUIDV7},
-    )
-    fake_sleep = _FakeSleep()
-    held_ref: HeldLease | None = None
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[renew_entered, renew_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-
-        async def _run() -> None:
-            nonlocal held_ref
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(sleep=fake_sleep),
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-                fake_sleep.release(0)
-                await renew_entered.wait()
-                # Return while renew is in flight; hook_error arises only after renew_scope.cancel.
-
-        with pytest.raises(LeaseLostError) as exc_info:
-            await _run()
-
-    assert not wd.fired
-    assert renew_route.call_count == 1
-    assert release_route.call_count == 1
-    assert held_ref is not None
-    assert held_ref.release_result == ReleaseResult(
-        pocket=PocketFate.QUEUED,
-        lease_id=LeaseId(VALID_UUIDV7),
-    )
-    assert exc_info.value.cause is hook_error
-    assert exc_info.value.__cause__ is hook_error
-
-
-async def test_body_calling_client_release_then_renew_raises_lease_lost_skips_exit(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """Body calling `client.release` then renew hitting 409 -> `LeaseLostError`, skips exit."""
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.OK,
-        json={"pocket": "idle", "lease_id": VALID_UUIDV7},
-    )
-    renew_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").respond(
-        HTTPStatus.CONFLICT,
-        json={"error": "lease_not_active", "message": "already released"},
-    )
-    fake_sleep = _FakeSleep()
-    body_gate = anyio.Event()
-    held_ref: HeldLease | None = None
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[body_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-
-        async def _run() -> None:
-            nonlocal held_ref
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(sleep=fake_sleep),
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-                manual = await client.release(VALID_UUIDV7, "consumer-1")
-                assert manual.pocket is PocketFate.IDLE
-                fake_sleep.release(0)
-                await body_gate.wait()
-
-        with pytest.raises(LeaseLostError) as exc_info:
-            await _run()
-
-    assert not wd.fired
-    assert release_route.call_count == 1
-    assert renew_route.call_count == 1
-    assert held_ref is not None
-    assert held_ref.release_result is None
-    assert isinstance(exc_info.value.cause, LeaseNotActiveError)
-
-
-async def test_body_calling_client_release_then_exiting_raises_lease_release_error(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """Body calling `client.release` then exiting normally -> exit release raises 409 error."""
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").mock(
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
         side_effect=[
-            _release_response(VALID_UUIDV7, "idle"),
-            httpx2.Response(
-                HTTPStatus.CONFLICT,
-                json={"error": "lease_not_active", "message": "already released"},
-            ),
-        ],
-    )
-    fake_sleep = _FakeSleep()
-    held_ref: HeldLease | None = None
-
-    async with PachinkoClient(BASE_URL) as client, anyio.create_task_group() as tg:
-
-        async def _run() -> None:
-            nonlocal held_ref
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(sleep=fake_sleep),
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-                await client.release(VALID_UUIDV7, "consumer-1")
-
-        with pytest.raises(LeaseReleaseError) as exc_info:
-            await _run()
-
-    assert release_route.call_count == TWO_CALLS
-    assert held_ref is not None
-    assert held_ref.release_result is None
-    assert exc_info.value.timed_out is False
-    assert isinstance(exc_info.value.cause, LeaseNotActiveError)
-    assert exc_info.value.__cause__ is exc_info.value.cause
-
-
-@pytest.mark.parametrize(
-    "transient_failure",
-    [
-        pytest.param(httpx2.ConnectError("connection refused"), id="connect-error"),
-        pytest.param(httpx2.ReadError("connection reset"), id="read-error"),
-        pytest.param(httpx2.ReadTimeout("timed out reading"), id="read-timeout"),
-        pytest.param(
+            httpx2.ConnectError("transient connect"),
+            httpx2.ReadTimeout("transient read timeout"),
             httpx2.Response(
                 HTTPStatus.REQUEST_TIMEOUT,
-                json={"error": "request_timeout", "message": "slow"},
+                json=_refusal_json("request_timeout", "busy"),
             ),
-            id="http-408",
-        ),
-    ],
-)
-async def test_renew_retries_transport_and_408_and_recovers(
-    respx2_router: respx2.MockRouter,
-    transient_failure: Exception | httpx2.Response,
-) -> None:
-    """Retryable transport/408 failures retry along `renew_retry_delays`, recover, and reset."""
-    renew_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").mock(
-        side_effect=[
-            transient_failure,
-            _renew_response(EXPIRES_AT + 10_000),
-            transient_failure,
-            _renew_response(EXPIRES_AT + 20_000),
+            final_response,
         ],
     )
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
         HTTPStatus.OK,
-        json={"pocket": "queued", "lease_id": VALID_UUIDV7},
+        json=_release_json(),
     )
-    fake_sleep = _FakeSleep()
-    policy = LeaseHoldPolicy(
-        renew_interval=15.0,
-        renew_retry_delays=(1.5, 3.0),
-        sleep=fake_sleep,
-    )
-
-    async with (
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-        client.hold_lease(
-            VALID_UUIDV7,
-            "consumer-1",
-            task_group=tg,
-            initial_expires_at=EXPIRES_AT,
-            policy=policy,
-        ) as held,
-    ):
-        # Cycle 1: interval sleep -> failure -> retry delay 1.5 -> success.
-        await fake_sleep.wait_started(0)
-        fake_sleep.release(0)
-        await fake_sleep.wait_started(1)
-        fake_sleep.release(1)
-        await fake_sleep.wait_started(TWO_CALLS)
-        assert held.expires_at == EXPIRES_AT + 10_000
-        # Cycle 2 proves retry counter reset to delay[0] (1.5), not delay[1] (3.0).
-        fake_sleep.release(TWO_CALLS)
-        await fake_sleep.wait_started(THREE_CALLS)
-        fake_sleep.release(THREE_CALLS)
-        await fake_sleep.wait_started(FOUR_CALLS)
-        assert held.expires_at == EXPIRES_AT + 20_000
-
-    assert renew_route.call_count == FOUR_CALLS
-    assert release_route.call_count == 1
-    assert fake_sleep.delays == [15.0, 1.5, 15.0, 1.5, 15.0]
-    assert fake_sleep.active == 0
-
-
-async def test_renew_retries_exhausted_at_default_policy_delays(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """N6a: default policy retries 5 times (6 attempts) with exact delays [30, 1, 2, 4, 8, 16]."""
-    renew_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").mock(
-        side_effect=httpx2.ConnectError("down"),
-    )
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.OK,
-        json={"pocket": "queued", "lease_id": VALID_UUIDV7},
-    )
-    fake_sleep = _FakeSleep()
-    policy = replace(DEFAULT_LEASE_HOLD_POLICY, sleep=fake_sleep)
+    watchdog = _Watchdog()
     body_gate = anyio.Event()
 
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[body_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(body_gate,), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_live_object(
+                    client,
+                    hold_router,
+                    kind="batch",
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+                if outcome == "recovers":
+                    async with batch.hold():
+                        # Sleep 1: 150s pacing; sleeps 2-4: 1s, 2s, 4s backoff; sleep 5: pacing.
+                        await clock.step(1)
+                        await clock.step(2)
+                        await clock.step(3)
+                        await clock.step(4)
+                        await clock.wait_started(5)
+                        assert batch.expires_at == renewed_at
+                else:
 
-        async def _run() -> None:
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=policy,
-            ):
-                for sleep_index in range(SIX_CALLS):
-                    await fake_sleep.wait_started(sleep_index)
-                    fake_sleep.release(sleep_index)
-                await body_gate.wait()
+                    async def _drive() -> None:
+                        await clock.step(1)
+                        await clock.step(2)
+                        await clock.step(3)
+                        await clock.step(4)
 
-        with pytest.raises(LeaseLostError) as exc_info:
-            await _run()
+                    tg.start_soon(_drive)
+                    with pytest.raises(LeaseLostError) as exc_info:
+                        async with batch.hold():
+                            await body_gate.wait()
+        finally:
+            watchdog.stop()
 
-    assert not wd.fired
-    assert renew_route.call_count == SIX_CALLS
+    assert not watchdog.fired
+    assert renew_route.call_count == FOUR_CALLS
+    assert clock.delays[:4] == [
+        pytest.approx(150.0),
+        pytest.approx(1.0),
+        pytest.approx(2.0),
+        pytest.approx(4.0),
+    ]
+    if outcome == "recovers":
+        assert release_route.call_count == 1
+    else:
+        assert isinstance(exc_info.value.cause, LeaseNotActiveError)
+        assert release_route.call_count == 0
+
+
+async def test_renew_retries_stop_at_estimated_expiry_and_run_release(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Exponential backoff (1, 2, 4, 8, 16, 16...) stops before `expiry_mono`, keeping cause."""
+    clock = _FakeHoldClock(auto_advance=True)
+    # 100 s TTL -> first attempt at t=50 s (50 s remaining).
+    # Backoff delays fitting strictly before 100 s: 1, 2, 4, 8, 16, 16 (at t=97);
+    # next 16 would land at 113 >= 100 -> stop with 7 attempts total!
+    last_err = httpx2.ReadError("final attempt error")
+    responses: list[object] = [
+        httpx2.ConnectError("attempt 1"),
+        httpx2.ConnectError("attempt 2"),
+        httpx2.ConnectError("attempt 3"),
+        httpx2.ConnectError("attempt 4"),
+        httpx2.ConnectError("attempt 5"),
+        httpx2.ConnectError("attempt 6"),
+        last_err,
+    ]
+    call_idx = 0
+
+    def _on_renew(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal call_idx
+        item = responses[call_idx]
+        call_idx += 1
+        assert isinstance(item, Exception)
+        raise item
+
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=_on_renew,
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+    body_gate = anyio.Event()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(body_gate,), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_live_object(
+                    client,
+                    hold_router,
+                    kind="batch",
+                    expires_at=_ms(BASE_WALL_S + 100.0),
+                )
+                with pytest.raises(LeaseLostError) as exc_info:
+                    async with batch.hold():
+                        await body_gate.wait()
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert renew_route.call_count == len(responses)
+    assert clock.delays == [
+        pytest.approx(50.0),
+        pytest.approx(1.0),
+        pytest.approx(2.0),
+        pytest.approx(4.0),
+        pytest.approx(8.0),
+        pytest.approx(16.0),
+        pytest.approx(16.0),
+    ]
     assert release_route.call_count == 1
-    assert fake_sleep.delays == [30.0, 1.0, 2.0, 4.0, 8.0, 16.0]
-    assert fake_sleep.active == 0
+    assert isinstance(exc_info.value.cause, TransportError)
+    assert exc_info.value.cause.__cause__ is last_err
+
+
+async def test_renew_attempt_timeout_produces_retryable_transport_timeout(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """A stalled renew exceeding `renew_attempt_timeout` yields retryable timeout error."""
+    clock = _FakeHoldClock()
+    stalled_gate = anyio.Event()
+    renewed_at = _ms(BASE_WALL_S + 600.0)
+    attempts = 0
+
+    async def _renew_side_effect(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            # Wait forever so real move_on_after(TINY_TIMEOUT_S) fires on attempt 1.
+            await stalled_gate.wait()
+        return httpx2.Response(HTTPStatus.OK, json={"expires_at": renewed_at})
+
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=_renew_side_effect,
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(stalled_gate,), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                # Tiny real attempt timeout because move_on_after must fire on attempt 1.
+                configure_hold_timing(
+                    client,
+                    clock.timing(renew_attempt_timeout=TINY_TIMEOUT_S),
+                )
+                batch = await _acquire_live_object(
+                    client,
+                    hold_router,
+                    kind="batch",
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+                async with batch.hold():
+                    # Sleep 1 (150 s) -> attempt 1 times out -> sleep 2 (1 s) -> attempt 2 ok.
+                    await clock.step(1)
+                    await clock.step(2)
+                    await clock.wait_started(3)
+                    assert batch.expires_at == renewed_at
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert attempts == TWO_CALLS
+    assert renew_route.call_count == 1
+    assert clock.delays[:2] == [pytest.approx(150.0), pytest.approx(1.0)]
+    assert release_route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "remaining_s",
+    [-10.0, -100.0],
+    ids=["past-expiry-10s", "clock-400s-behind-on-300s-ttl"],
+)
+async def test_renew_past_expiry_and_clock_behind_drops_retries_to_none(
+    hold_router: respx2.MockRouter,
+    remaining_s: float,
+) -> None:
+    """When `expires_at` is already past (incl. >1 TTL behind), 1 attempt runs & 0 retries."""
+    clock = _FakeHoldClock()
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=httpx2.ConnectError("transient failure"),
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+    body_gate = anyio.Event()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(body_gate,), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_live_object(
+                    client,
+                    hold_router,
+                    kind="batch",
+                    expires_at=_ms(BASE_WALL_S + remaining_s),
+                )
+                with pytest.raises(LeaseLostError) as exc_info:
+                    async with batch.hold():
+                        await body_gate.wait()
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert renew_route.call_count == 1
+    assert clock.delays == []
+    assert release_route.call_count == 1
     assert isinstance(exc_info.value.cause, TransportError)
 
 
-async def test_renew_zero_delay_entry_still_invokes_policy_sleep(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """N6b: a `0.0` entry in `renew_retry_delays` still invokes `policy.sleep(0.0)`."""
-    renew_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").mock(
-        side_effect=[
-            httpx2.ConnectError("blip"),
-            _renew_response(EXPIRES_AT + 5_000),
-        ],
-    )
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.OK,
-        json={"pocket": "queued", "lease_id": VALID_UUIDV7},
-    )
-    fake_sleep = _FakeSleep()
-    policy = LeaseHoldPolicy(renew_retry_delays=(0.0, 1.0), sleep=fake_sleep)
+async def _run_retry_edge_scenario(
+    *,
+    scenario: str,
+    batch: Batch,
+    clock: _FakeHoldClock,
+    attempt_started: anyio.Event,
+    attempt_unblock: anyio.Event,
+) -> LeaseLostError | None:
+    """Execute one N7 retry edge scenario inside `batch.hold()`."""
+    if scenario == "ack-extends-during-attempt":
+        async with batch.hold():
+            await clock.step(1)
+            await attempt_started.wait()
+            await batch.ack(batch.records[0])
+            attempt_unblock.set()
+            await clock.wait_started(2)
+            assert clock.delays[1] > EXTENDED_DELAY_FLOOR_S
+        return None
+    if scenario == "ack-extends-during-backoff":
+        async with batch.hold():
+            await clock.step(1)
+            await clock.wait_started(2)
+            assert clock.delays[1] == pytest.approx(1.0)
+            await batch.ack(batch.records[0])
+            await clock.wait_started(3)
+            assert clock.delays[2] > EXTENDED_DELAY_FLOOR_S
+        return None
 
-    async with (
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-        client.hold_lease(
-            VALID_UUIDV7,
-            "consumer-1",
-            task_group=tg,
-            policy=policy,
-        ) as held,
-    ):
-        await fake_sleep.wait_started(0)
-        fake_sleep.release(0)
-        await fake_sleep.wait_started(1)
-        fake_sleep.release(1)
-        await fake_sleep.wait_started(TWO_CALLS)
-        assert held.expires_at == EXPIRES_AT + 5_000
+    async def _run_exhausting_hold() -> None:
+        async with batch.hold():
+            await clock.step(1)
+            if scenario == "expiry-passes-during-backoff":
+                await clock.step(2, mono_advance=20.0, wall_advance=20.0)
+            else:
+                await clock.step(2)
+            await anyio.sleep_forever()
 
-    assert renew_route.call_count == TWO_CALLS
-    assert release_route.call_count == 1
-    assert fake_sleep.delays == [DEFAULT_RENEW_INTERVAL, 0.0, DEFAULT_RENEW_INTERVAL]
-
-
-@pytest.mark.parametrize(
-    "first_failure",
-    [
-        pytest.param(
-            httpx2.Response(
-                HTTPStatus.REQUEST_TIMEOUT,
-                json={"error": "request_timeout", "message": "timed out"},
-            ),
-            id="408-then-409",
-        ),
-        pytest.param(
-            httpx2.ConnectError("temporary disconnect"),
-            id="connect-error-then-409",
-        ),
-    ],
-)
-async def test_renew_retryable_failure_then_lease_not_active_on_retry_skips_release(
-    respx2_router: respx2.MockRouter,
-    first_failure: Exception | httpx2.Response,
-) -> None:
-    """N6c: retryable failure then `409 lease_not_active` on retry stops and skips release."""
-    renew_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").mock(
-        side_effect=[
-            first_failure,
-            httpx2.Response(
-                HTTPStatus.CONFLICT,
-                json={"error": "lease_not_active", "message": "expired during retry"},
-            ),
-        ],
-    )
-    fake_sleep = _FakeSleep()
-    body_gate = anyio.Event()
-    held_ref: HeldLease | None = None
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[body_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-
-        async def _run() -> None:
-            nonlocal held_ref
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(renew_retry_delays=(1.0, 2.0, 4.0), sleep=fake_sleep),
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-                fake_sleep.release(0)
-                await fake_sleep.wait_started(1)
-                fake_sleep.release(1)
-                await body_gate.wait()
-
-        with pytest.raises(LeaseLostError) as exc_info:
-            await _run()
-
-    assert not wd.fired
-    assert renew_route.call_count == TWO_CALLS
-    assert respx2_router.calls.call_count == TWO_CALLS
-    assert fake_sleep.delays == [DEFAULT_RENEW_INTERVAL, 1.0]
-    assert held_ref is not None
-    assert held_ref.release_result is None
-    assert isinstance(exc_info.value.cause, LeaseNotActiveError)
-    assert exc_info.value.__cause__ is exc_info.value.cause
+    with pytest.raises(LeaseLostError) as exc_info:
+        await _run_exhausting_hold()
+    return exc_info.value
 
 
 @pytest.mark.parametrize(
-    "release_succeeds",
+    "scenario",
     [
-        pytest.param(True, id="release-ok"),
-        pytest.param(False, id="release-fails"),
+        "ack-extends-during-attempt",
+        "ack-extends-during-backoff",
+        "expiry-passes-during-backoff",
+        "retry-clamps-attempt-bound-positive",
     ],
 )
-async def test_renew_retries_exhausted_uses_last_cause_matches_delays_and_still_runs_release(
-    respx2_router: respx2.MockRouter,
-    release_succeeds: bool,  # noqa: FBT001 -- pytest parametrize boolean flag.
+async def test_renew_retry_uses_current_expiry_rechecks_after_backoff_and_never_passes_non_positive_bound(  # noqa: E501 -- exact rework test-plan name
+    hold_router: respx2.MockRouter,
+    scenario: str,
 ) -> None:
-    """Mixed retry exhaustion uses the final attempt's exception and still runs exit release."""
-    renew_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").mock(
-        side_effect=[
-            httpx2.ConnectError("first blip"),
-            httpx2.Response(
-                HTTPStatus.REQUEST_TIMEOUT,
-                json={"error": "request_timeout", "message": "second slow"},
-            ),
-            httpx2.ReadTimeout("final timeout"),
-        ],
+    """Retry decisions use latest `expires_at`, re-check post-backoff, and keep bounds > 0 (N7)."""
+    clock = _FakeHoldClock()
+    attempt_started = anyio.Event()
+    attempt_unblock = anyio.Event()
+    attempts = 0
+
+    async def _renew_side_effect(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal attempts
+        attempts += 1
+        if scenario == "ack-extends-during-attempt" and attempts == 1:
+            attempt_started.set()
+            await attempt_unblock.wait()
+            msg = "transient during ack"
+            raise httpx2.ConnectError(msg)
+        if scenario == "retry-clamps-attempt-bound-positive":
+            if attempts == 1:
+                msg = "first fail"
+                raise httpx2.ConnectError(msg)
+            # Remaining is TINY_TIMEOUT_S (< 10 s); wait so clamped bound fires.
+            await attempt_unblock.wait()
+        msg = "retryable failure"
+        raise httpx2.ConnectError(msg)
+
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=_renew_side_effect,
     )
-    if release_succeeds:
-        release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-            HTTPStatus.OK,
-            json={"pocket": "queued", "lease_id": VALID_UUIDV7},
-        )
-    else:
-        release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-            HTTPStatus.SERVICE_UNAVAILABLE,
-            json={"error": "not_ready", "message": "draining"},
-        )
-    fake_sleep = _FakeSleep()
-    body_gate = anyio.Event()
-    held_ref: HeldLease | None = None
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[body_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-
-        async def _run() -> None:
-            nonlocal held_ref
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(renew_retry_delays=(0.5, 1.5), sleep=fake_sleep),
-            ) as held:
-                held_ref = held
-                for sleep_index in range(THREE_CALLS):
-                    await fake_sleep.wait_started(sleep_index)
-                    fake_sleep.release(sleep_index)
-                await body_gate.wait()
-
-        with pytest.raises(LeaseLostError) as exc_info:
-            await _run()
-
-    assert not wd.fired
-    assert renew_route.call_count == THREE_CALLS
-    assert release_route.call_count == 1
-    assert fake_sleep.delays == [DEFAULT_RENEW_INTERVAL, 0.5, 1.5]
-    err = exc_info.value
-    assert isinstance(err.cause, TransportTimeoutError)
-    assert err.__cause__ is err.cause
-    assert held_ref is not None
-    if release_succeeds:
-        assert held_ref.release_result == ReleaseResult(
-            pocket=PocketFate.QUEUED,
-            lease_id=LeaseId(VALID_UUIDV7),
-        )
-        assert getattr(err, "__notes__", []) == []
-        assert error_view(err) == snapshot("""\
-raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| TransportTimeoutError('HTTP transport timeout during POST
-...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew: final timeout')
-cause| TransportTimeoutError
-""")
-    else:
-        assert held_ref.release_result is None
-        notes = getattr(err, "__notes__", [])
-        assert len(notes) == 1
-        assert "LeaseReleaseError" in notes[0]
-        assert "failed; see the cause attribute." in notes[0]
-
-
-async def test_renew_zero_retry_delays_fails_after_single_attempt_without_retry_sleep(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """`renew_retry_delays=()` makes 1 attempt, sleeps no backoff, and still runs release."""
-    renew_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").respond(
-        HTTPStatus.REQUEST_TIMEOUT,
-        json={"error": "request_timeout", "message": "timeout"},
-    )
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/ack").respond(
         HTTPStatus.OK,
-        json={"pocket": "idle", "lease_id": VALID_UUIDV7},
+        json={"expires_at": _ms(BASE_WALL_S + 600.0)},
     )
-    fake_sleep = _FakeSleep()
-    body_gate = anyio.Event()
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+    lost_err: LeaseLostError | None = None
 
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[body_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(attempt_started, attempt_unblock), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                initial_ttl = (
+                    2.0 + (2.0 * TINY_TIMEOUT_S)
+                    if scenario == "retry-clamps-attempt-bound-positive"
+                    else 10.0
+                )
+                batch = await _acquire_batch(
+                    client,
+                    hold_router,
+                    expires_at=_ms(BASE_WALL_S + initial_ttl),
+                )
+                lost_err = await _run_retry_edge_scenario(
+                    scenario=scenario,
+                    batch=batch,
+                    clock=clock,
+                    attempt_started=attempt_started,
+                    attempt_unblock=attempt_unblock,
+                )
+        finally:
+            watchdog.stop()
 
-        async def _run() -> None:
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(renew_retry_delays=(), sleep=fake_sleep),
-            ):
-                await fake_sleep.wait_started(0)
-                fake_sleep.release(0)
-                await body_gate.wait()
-
-        with pytest.raises(LeaseLostError) as exc_info:
-            await _run()
-
-    assert not wd.fired
+    assert not watchdog.fired
+    assert release_route.call_count == 1
     assert renew_route.call_count == 1
-    assert release_route.call_count == 1
-    assert fake_sleep.delays == [DEFAULT_RENEW_INTERVAL]
-    assert isinstance(exc_info.value.cause, RequestTimeoutError)
+    if scenario == "expiry-passes-during-backoff":
+        assert lost_err is not None
+        assert isinstance(lost_err.cause, TransportError)
+    elif scenario == "retry-clamps-attempt-bound-positive":
+        assert attempts == TWO_CALLS
+        assert lost_err is not None
+        assert isinstance(lost_err.cause, TransportTimeoutError)
+    else:
+        assert lost_err is None
 
 
-async def test_renew_attempt_timeout_produces_retryable_transport_timeout_and_recovers(
-    respx2_router: respx2.MockRouter,
+async def test_inflight_renew_failing_during_exit_shutdown_still_raises_lease_lost(
+    hold_router: respx2.MockRouter,
 ) -> None:
-    """Stalled renew exceeding `renew_attempt_timeout` retries and recovers on attempt 2."""
-    stall_gate = anyio.Event()
-    calls = 0
+    """In-flight renew raising `RuntimeError` on shutdown cancel raises `LeaseLostError` (A1)."""
+    clock = _FakeHoldClock()
+    renew_started = anyio.Event()
+    shutdown_boom = RuntimeError("hook failed in finally during shutdown")
 
-    async def _renew_stall_then_ok(_request: httpx2.Request) -> httpx2.Response:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            await stall_gate.wait()
-        return _renew_response(EXPIRES_AT + 9_000)
+    async def _renew_side_effect(_request: httpx2.Request) -> httpx2.Response:
+        renew_started.set()
+        try:
+            await anyio.sleep_forever()
+        finally:
+            raise shutdown_boom
+        raise AssertionError  # pragma: no cover
 
-    renew_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").mock(
-        side_effect=_renew_stall_then_ok,
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=_renew_side_effect,
     )
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
         HTTPStatus.OK,
-        json={"pocket": "queued", "lease_id": VALID_UUIDV7},
+        json=_release_json(),
     )
-    fake_sleep = _FakeSleep()
-    # Tiny real renew_attempt_timeout so move_on_after actually fires without slowing tests.
-    policy = LeaseHoldPolicy(
-        renew_attempt_timeout=TINY_TIMEOUT_SECONDS,
-        renew_retry_delays=(1.0,),
-        sleep=fake_sleep,
-    )
+    watchdog = _Watchdog()
 
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[stall_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-        client.hold_lease(
-            VALID_UUIDV7,
-            "consumer-1",
-            task_group=tg,
-            initial_expires_at=EXPIRES_AT,
-            policy=policy,
-        ) as held,
-    ):
-        await fake_sleep.wait_started(0)
-        fake_sleep.release(0)
-        await fake_sleep.wait_started(1)
-        fake_sleep.release(1)
-        await fake_sleep.wait_started(TWO_CALLS)
-        assert held.expires_at == EXPIRES_AT + 9_000
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(renew_started,), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_batch(
+                    client,
+                    hold_router,
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
 
-    assert not wd.fired
-    assert calls == TWO_CALLS
-    assert renew_route.call_count == 1
+                async def _run_shutdown_hold() -> None:
+                    async with batch.hold():
+                        await clock.step(1)
+                        await renew_started.wait()
+                        # Body returns while renew is in flight -> shutdown cancel triggers boom.
+
+                with pytest.raises(LeaseLostError) as exc_info:
+                    await _run_shutdown_hold()
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert exc_info.value.cause is shutdown_boom
+    assert exc_info.value.__cause__ is shutdown_boom
+    assert "(RuntimeError)" in str(exc_info.value)
     assert release_route.call_count == 1
-    assert fake_sleep.delays == [DEFAULT_RENEW_INTERVAL, 1.0, DEFAULT_RENEW_INTERVAL]
 
 
-async def test_renew_attempt_timeout_exhausted_raises_lease_lost_with_no_inner_cause(
-    respx2_cancel_router: respx2.MockRouter,
-) -> None:
-    """Exhausted attempt timeout yields `TransportTimeoutError` with `__cause__ is None`."""
-    stall_gate = anyio.Event()
-    renew_calls = 0
-
-    async def _stalled_renew(_request: httpx2.Request) -> httpx2.Response:
-        nonlocal renew_calls
-        renew_calls += 1
-        await stall_gate.wait()
-        return _renew_response()
-
-    respx2_cancel_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").mock(
-        side_effect=_stalled_renew,
-    )
-    release_route = respx2_cancel_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.OK,
-        json={"pocket": "queued", "lease_id": VALID_UUIDV7},
-    )
-    fake_sleep = _FakeSleep()
-    body_gate = anyio.Event()
-    # Tiny real renew_attempt_timeout so move_on_after expires promptly on both backends.
-    policy = LeaseHoldPolicy(
-        renew_attempt_timeout=TINY_TIMEOUT_SECONDS,
-        renew_retry_delays=(),
-        sleep=fake_sleep,
-    )
-
-    started = time.monotonic()
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[stall_gate, body_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-
-        async def _run() -> None:
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=policy,
-            ):
-                await fake_sleep.wait_started(0)
-                fake_sleep.release(0)
-                await body_gate.wait()
-
-        with pytest.raises(LeaseLostError) as exc_info:
-            await _run()
-
-    elapsed = time.monotonic() - started
-    assert not wd.fired
-    assert elapsed < MAX_BOUNDED_ELAPSED_SECONDS
-    assert renew_calls == 1
-    assert release_route.call_count == 1
-    err = exc_info.value
-    assert isinstance(err.cause, TransportTimeoutError)
-    assert err.cause.__cause__ is None
-    assert err.__cause__ is err.cause
-    assert error_view(err) == snapshot("""\
-raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| TransportTimeoutError('Lease renew attempt exceeded 0.03s deadline.')
-cause| TransportTimeoutError
-""")
+# ---------------------------------------------------------------------------
+# Criterion 7: Exit release failures, timeout, all 8 precedence rows, cancel group
+# ---------------------------------------------------------------------------
 
 
-async def test_renew_scope_cancel_during_inflight_renew_not_treated_as_attempt_timeout(
-    respx2_cancel_router: respx2.MockRouter,
-) -> None:
-    """Cancelling `renew_scope` during an in-flight renew exits cleanly without retrying."""
-    renew_entered = anyio.Event()
-    renew_gate = anyio.Event()
-    renew_calls = 0
-
-    async def _blocked_renew(_request: httpx2.Request) -> httpx2.Response:
-        nonlocal renew_calls
-        renew_calls += 1
-        renew_entered.set()
-        await renew_gate.wait()
-        return _renew_response()
-
-    respx2_cancel_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").mock(
-        side_effect=_blocked_renew,
-    )
-    release_route = respx2_cancel_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.OK,
-        json={"pocket": "idle", "lease_id": VALID_UUIDV7},
-    )
-    fake_sleep = _FakeSleep()
-    policy = LeaseHoldPolicy(
-        renew_attempt_timeout=5.0,
-        renew_retry_delays=(1.0, 2.0),
-        sleep=fake_sleep,
-    )
-
-    started = time.monotonic()
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[renew_entered, renew_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-        client.hold_lease(
-            VALID_UUIDV7,
-            "consumer-1",
-            task_group=tg,
-            policy=policy,
-        ) as held,
-    ):
-        await fake_sleep.wait_started(0)
-        fake_sleep.release(0)
-        await renew_entered.wait()
-        # Return normally while renew is blocked well before its 5.0 s attempt timeout.
-
-    elapsed = time.monotonic() - started
-    assert not wd.fired
-    assert elapsed < MAX_BOUNDED_ELAPSED_SECONDS
-    assert renew_calls == 1
-    assert release_route.call_count == 1
-    assert fake_sleep.delays == [DEFAULT_RENEW_INTERVAL]
-    assert fake_sleep.active == 0
-    assert held.release_result == ReleaseResult(
-        pocket=PocketFate.IDLE,
-        lease_id=LeaseId(VALID_UUIDV7),
-    )
+_EXIT_RELEASE_RESPONSES: dict[str, tuple[HTTPStatus, dict[str, str] | None, bytes | None]] = {
+    "409": (HTTPStatus.CONFLICT, _refusal_json("lease_not_active", "expired"), None),
+    "403": (HTTPStatus.FORBIDDEN, _refusal_json("lease_not_yours", "wrong owner"), None),
+    "408": (HTTPStatus.REQUEST_TIMEOUT, _refusal_json("request_timeout", "timed out"), None),
+    "503": (HTTPStatus.SERVICE_UNAVAILABLE, _refusal_json("not_ready", "draining"), None),
+    "protocol": (HTTPStatus.OK, None, b"bad-json"),
+}
 
 
 @pytest.mark.parametrize(
-    ("renew_reply", "expected_cause_type"),
+    ("case", "expected_cause_type"),
     [
-        pytest.param(
-            httpx2.Response(
-                HTTPStatus.BAD_REQUEST,
-                json={"error": "bad_request", "message": "invalid body"},
-            ),
-            BadRequestError,
-            id="400-bad-request",
-        ),
-        pytest.param(
-            httpx2.Response(
-                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                json={"error": "body_too_large", "message": "too large"},
-            ),
-            BodyTooLargeError,
-            id="413-body-too-large",
-        ),
-        pytest.param(
-            httpx2.Response(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                json={"error": "not_ready", "message": "draining"},
-            ),
-            NotReadyError,
-            id="503-not-ready",
-        ),
-        pytest.param(
-            httpx2.Response(HTTPStatus.OK, json={"expires_at": "wrong-type"}),
-            ProtocolError,
-            id="malformed-200",
-        ),
-        pytest.param(
-            httpx2.Response(HTTPStatus.INTERNAL_SERVER_ERROR, text="boom"),
-            ProtocolError,
-            id="500-protocol-error",
-        ),
-        pytest.param(
-            ValueError("foreign transport error"),
-            ValueError,
-            id="foreign-value-error",
-        ),
+        pytest.param("409", LeaseNotActiveError, id="409-lease-not-active"),
+        pytest.param("403", LeaseNotYoursError, id="403-lease-not-yours"),
+        pytest.param("408", RequestTimeoutError, id="408-request-timeout"),
+        pytest.param("503", NotReadyError, id="503-not-ready"),
+        pytest.param("transport", TransportError, id="transport-error"),
+        pytest.param("protocol", ProtocolError, id="protocol-error"),
+        pytest.param("closed", ClientClosedError, id="client-closed"),
+        pytest.param("foreign", RuntimeError, id="foreign-exception"),
     ],
 )
-async def test_renew_other_fatal_errors_do_not_retry_and_still_run_release(
-    request: pytest.FixtureRequest,
-    respx2_router: respx2.MockRouter,
-    renew_reply: httpx2.Response | Exception,
+async def test_exit_release_failure_raises_plain_lease_release_error(
+    hold_router: respx2.MockRouter,
+    case: str,
     expected_cause_type: type[Exception],
 ) -> None:
-    """Non-retryable renew failures are immediately fatal and still run exit release."""
-    renew_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").mock(
-        side_effect=[renew_reply],
-    )
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.OK,
-        json={"pocket": "queued", "lease_id": VALID_UUIDV7},
-    )
-    fake_sleep = _FakeSleep()
-    body_gate = anyio.Event()
-    held_ref: HeldLease | None = None
+    """Every exit release failure class raises plain `LeaseReleaseError` with original cause."""
+    clock = _FakeHoldClock()
+    foreign_err = RuntimeError("release hook exploded")
 
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[body_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
+    def _release_side_effect(_request: httpx2.Request) -> httpx2.Response:
+        if case in _EXIT_RELEASE_RESPONSES:
+            status, json_body, raw_body = _EXIT_RELEASE_RESPONSES[case]
+            return (
+                httpx2.Response(status, json=json_body)
+                if json_body is not None
+                else httpx2.Response(status, content=raw_body or b"")
+            )
+        if case == "transport":
+            msg = "connection reset"
+            raise httpx2.ConnectError(msg)
+        raise foreign_err
 
-        async def _run() -> None:
-            nonlocal held_ref
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(renew_retry_delays=(1.0, 2.0), sleep=fake_sleep),
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-                fake_sleep.release(0)
-                await body_gate.wait()
-
-        with pytest.raises(LeaseLostError) as exc_info:
-            await _run()
-
-    assert not wd.fired
-    assert renew_route.call_count == 1
-    assert release_route.call_count == 1
-    assert fake_sleep.delays == [DEFAULT_RENEW_INTERVAL]
-    err = exc_info.value
-    assert isinstance(err.cause, expected_cause_type)
-    assert err.__cause__ is err.cause
-    assert held_ref is not None
-    assert held_ref.release_result == ReleaseResult(
-        pocket=PocketFate.QUEUED,
-        lease_id=LeaseId(VALID_UUIDV7),
-    )
-    assert (
-        error_view(err)
-        == snapshot(
-            {
-                "400-bad-request": """\
-raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| BadRequestError('400 bad_request: invalid body')
-cause| BadRequestError
-""",
-                "413-body-too-large": """\
-raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| BodyTooLargeError('413 body_too_large: too large')
-cause| BodyTooLargeError
-""",
-                "503-not-ready": """\
-raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| NotReadyError('503 not_ready: draining')
-cause| NotReadyError
-""",
-                "malformed-200": """\
-raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| ProtocolError("Expected integer field 'expires_at' in HTTP 200 response.")
-cause| ProtocolError
-""",
-                "500-protocol-error": """\
-raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| ProtocolError('Expected JSON object in HTTP 500 response body.')
-cause| ProtocolError
-""",
-                "foreign-value-error": """\
-raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| ValueError('foreign transport error')
-cause| ValueError
-""",
-            }
-        )[case_name(request)]
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").mock(
+        side_effect=_release_side_effect,
     )
 
-
-@pytest.mark.parametrize(
-    "close_timing",
-    [
-        pytest.param("pre-attempt", id="pre-attempt"),
-        pytest.param("in-flight", id="in-flight"),
-    ],
-)
-async def test_renew_client_closed_error_is_fatal_not_retryable(
-    request: pytest.FixtureRequest,
-    respx2_router: respx2.MockRouter,
-    close_timing: str,
-) -> None:
-    """Ruling 2026-12-12 & N6d: `ClientClosedError` (pre-attempt or in-flight) is fatal."""
-    supplied = httpx2.AsyncClient()
-    fake_sleep = _FakeSleep()
-    body_gate = anyio.Event()
-    renew_route: respx2.Route | None = None
-
-    if close_timing == "in-flight":
-
-        async def _close_during_renew(_request: httpx2.Request) -> httpx2.Response:
-            await supplied.aclose()
-            msg = "connection closed while in flight"
-            raise httpx2.ReadError(msg)
-
-        renew_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").mock(
-            side_effect=_close_during_renew,
+    supplied = httpx2.AsyncClient(trust_env=False)
+    async with PachinkoClient(BASE_URL, http_client=supplied) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
         )
 
-    try:
-        async with (
-            _watchdog(fake_sleep=fake_sleep, events=[body_gate]) as wd,
-            PachinkoClient(BASE_URL, http_client=supplied) as client,
-            anyio.create_task_group() as tg,
-        ):
+        async def _run_exit_release_fail() -> None:
+            async with batch.hold():
+                if case == "closed":
+                    await supplied.aclose()
 
-            async def _run() -> None:
-                async with client.hold_lease(
-                    VALID_UUIDV7,
-                    "consumer-1",
-                    task_group=tg,
-                    policy=LeaseHoldPolicy(renew_retry_delays=(1.0, 2.0), sleep=fake_sleep),
-                ):
-                    await fake_sleep.wait_started(0)
-                    if close_timing == "pre-attempt":
-                        await supplied.aclose()
-                    fake_sleep.release(0)
-                    await body_gate.wait()
-
-            with pytest.raises(LeaseLostError) as exc_info:
-                await _run()
-    finally:
-        if not supplied.is_closed:
-            await supplied.aclose()
-
-    assert not wd.fired
-    if renew_route is not None:
-        assert renew_route.call_count == 1
-    assert fake_sleep.delays == [DEFAULT_RENEW_INTERVAL]
-    err = exc_info.value
-    assert isinstance(err.cause, ClientClosedError)
-    assert err.__cause__ is err.cause
-    notes = getattr(err, "__notes__", [])
-    assert len(notes) == 1
-    assert "LeaseReleaseError" in notes[0]
-    assert "failed; see the cause attribute." in notes[0]
-    assert (
-        error_view(err)
-        == snapshot(
-            {
-                "pre-attempt": """\
-raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| ClientClosedError('Supplied httpx2.AsyncClient has been closed.')
-cause| ClientClosedError
-""",
-                "in-flight": """\
-raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| ClientClosedError('Supplied httpx2.AsyncClient has been closed.')
-cause| ClientClosedError
-""",
-            }
-        )[case_name(request)]
-    )
-
-
-@pytest.mark.parametrize(
-    "sleep_mode",
-    [
-        pytest.param("interval-sync", id="interval-sync"),
-        pytest.param("interval-async", id="interval-async"),
-        pytest.param("backoff-async", id="backoff-async"),
-    ],
-)
-async def test_renew_raising_custom_sleep_is_fatal_and_still_runs_release(
-    request: pytest.FixtureRequest,
-    respx2_router: respx2.MockRouter,
-    sleep_mode: str,
-) -> None:
-    """A raising custom `policy.sleep` (sync or async, interval or backoff) is fatal."""
-    sleep_exc = RuntimeError(f"sleep failed ({sleep_mode})")
-    fake_sleep = _FakeSleep()
-    if sleep_mode == "interval-sync":
-        fake_sleep.fail_on(0, sleep_exc, sync=True)
-    elif sleep_mode == "interval-async":
-        fake_sleep.fail_on(0, sleep_exc, sync=False)
-    else:
-        respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").respond(
-            HTTPStatus.REQUEST_TIMEOUT,
-            json={"error": "request_timeout", "message": "slow"},
-        )
-        fake_sleep.fail_on(1, sleep_exc, sync=False)
-
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.OK,
-        json={"pocket": "queued", "lease_id": VALID_UUIDV7},
-    )
-    body_gate = anyio.Event()
-    held_ref: HeldLease | None = None
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[body_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-
-        async def _run() -> None:
-            nonlocal held_ref
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(renew_retry_delays=(1.0,), sleep=fake_sleep),
-            ) as held:
-                held_ref = held
-                if sleep_mode == "interval-async":
-                    await fake_sleep.wait_started(0)
-                    fake_sleep.release(0)
-                elif sleep_mode == "backoff-async":
-                    await fake_sleep.wait_started(0)
-                    fake_sleep.release(0)
-                    await fake_sleep.wait_started(1)
-                    fake_sleep.release(1)
-                await body_gate.wait()
-
-        with pytest.raises(LeaseLostError) as exc_info:
-            await _run()
-
-    assert not wd.fired
-    assert release_route.call_count == 1
-    assert held_ref is not None
-    assert held_ref.release_result == ReleaseResult(
-        pocket=PocketFate.QUEUED,
-        lease_id=LeaseId(VALID_UUIDV7),
-    )
-    err = exc_info.value
-    assert err.cause is sleep_exc
-    assert err.__cause__ is sleep_exc
-    assert (
-        error_view(err)
-        == snapshot(
-            {
-                "interval-sync": """\
-raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| RuntimeError('sleep failed (interval-sync)')
-cause| RuntimeError
-""",
-                "interval-async": """\
-raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| RuntimeError('sleep failed (interval-async)')
-cause| RuntimeError
-""",
-                "backoff-async": """\
-raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| RuntimeError('sleep failed (backoff-async)')
-cause| RuntimeError
-""",
-            }
-        )[case_name(request)]
-    )
-
-
-@pytest.mark.parametrize(
-    ("release_reply", "expected_cause_type"),
-    [
-        pytest.param(
-            httpx2.Response(
-                HTTPStatus.CONFLICT,
-                json={"error": "lease_not_active", "message": "lapsed"},
-            ),
-            LeaseNotActiveError,
-            id="409-lease-not-active",
-        ),
-        pytest.param(
-            httpx2.Response(
-                HTTPStatus.FORBIDDEN,
-                json={"error": "lease_not_yours", "message": "not yours"},
-            ),
-            LeaseNotYoursError,
-            id="403-lease-not-yours",
-        ),
-        pytest.param(
-            httpx2.Response(
-                HTTPStatus.REQUEST_TIMEOUT,
-                json={"error": "request_timeout", "message": "timed out"},
-            ),
-            RequestTimeoutError,
-            id="408-request-timeout",
-        ),
-        pytest.param(
-            httpx2.Response(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                json={"error": "not_ready", "message": "draining"},
-            ),
-            NotReadyError,
-            id="503-not-ready",
-        ),
-        pytest.param(httpx2.ConnectError("down"), TransportError, id="connect-error"),
-        pytest.param(httpx2.ReadTimeout("read timeout"), TransportTimeoutError, id="read-timeout"),
-        pytest.param(
-            httpx2.Response(HTTPStatus.OK, json={"pocket": "queued"}),
-            ProtocolError,
-            id="malformed-200",
-        ),
-        pytest.param("close-supplied-client", ClientClosedError, id="client-closed"),
-        pytest.param(RuntimeError("foreign hook boom"), RuntimeError, id="foreign-runtime-error"),
-    ],
-)
-async def test_exit_release_failure_raises_lease_release_error(
-    request: pytest.FixtureRequest,
-    respx2_router: respx2.MockRouter,
-    release_reply: httpx2.Response | Exception | str,
-    expected_cause_type: type[Exception],
-) -> None:
-    """Precedence row 2 (non-timeout): exit release failures raise `LeaseReleaseError`."""
-    close_in_body = release_reply == "close-supplied-client"
-    supplied = httpx2.AsyncClient() if close_in_body else None
-    if not close_in_body:
-        respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").mock(
-            side_effect=[cast("httpx2.Response | Exception", release_reply)],
-        )
-    fake_sleep = _FakeSleep()
-    held_ref: HeldLease | None = None
-
-    try:
-        async with (
-            PachinkoClient(BASE_URL, http_client=supplied) as client,
-            anyio.create_task_group() as tg,
-        ):
-
-            async def _run() -> None:
-                nonlocal held_ref
-                async with client.hold_lease(
-                    VALID_UUIDV7,
-                    "consumer-1",
-                    task_group=tg,
-                    policy=LeaseHoldPolicy(sleep=fake_sleep),
-                ) as held:
-                    held_ref = held
-                    await fake_sleep.wait_started(0)
-                    if supplied is not None:
-                        await supplied.aclose()
-
-            with pytest.raises(LeaseReleaseError) as exc_info:
-                await _run()
-    finally:
-        if supplied is not None and not supplied.is_closed:
-            await supplied.aclose()
+        with pytest.raises(LeaseReleaseError) as exc_info:
+            await _run_exit_release_fail()
+    await supplied.aclose()
 
     err = exc_info.value
-    assert err.lease_id == LeaseId(VALID_UUIDV7)
-    assert err.consumer_id == "consumer-1"
+    assert type(err) is LeaseReleaseError
+    assert err.lease_id == LeaseId(LEASE_V7)
+    assert err.consumer_id == CONSUMER_ID
     assert err.timed_out is False
     assert isinstance(err.cause, expected_cause_type)
     assert err.__cause__ is err.cause
-    assert held_ref is not None
-    assert held_ref.release_result is None
-    assert (
-        error_view(err)
-        == snapshot(
-            {
-                "409-lease-not-active": """\
+    assert batch.release_result is None
+    if case == "409":
+        assert error_view(err) == snapshot("""\
 raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed; see the cause attribute.
+...|  (consumer 'consumer-1') failed (LeaseNotActiveError); see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
-cause| LeaseNotActiveError('409 lease_not_active: lapsed')
+cause| LeaseNotActiveError('409 lease_not_active: expired')
 timed_out| False
 cause| LeaseNotActiveError
-""",
-                "403-lease-not-yours": """\
-raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| LeaseNotYoursError('403 lease_not_yours: not yours')
-timed_out| False
-cause| LeaseNotYoursError
-""",
-                "408-request-timeout": """\
-raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| RequestTimeoutError('408 request_timeout: timed out')
-timed_out| False
-cause| RequestTimeoutError
-""",
-                "503-not-ready": """\
-raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| NotReadyError('503 not_ready: draining')
-timed_out| False
-cause| NotReadyError
-""",
-                "connect-error": """\
-raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| TransportError('HTTP transport error during POST
-...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release: down')
-timed_out| False
-cause| TransportError
-""",
-                "read-timeout": """\
-raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| TransportTimeoutError('HTTP transport timeout during POST
-...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release: read timeout')
-timed_out| False
-cause| TransportTimeoutError
-""",
-                "malformed-200": """\
-raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| ProtocolError("Expected string field 'lease_id' in HTTP 200 response.")
-timed_out| False
-cause| ProtocolError
-""",
-                "client-closed": """\
-raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| ClientClosedError('Supplied httpx2.AsyncClient has been closed.')
-timed_out| False
-cause| ClientClosedError
-""",
-                "foreign-runtime-error": """\
-raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed; see the cause attribute.
-lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
-consumer_id| 'consumer-1'
-cause| RuntimeError('foreign hook boom')
-timed_out| False
-cause| RuntimeError
-""",
-            }
-        )[case_name(request)]
-    )
+""")
 
 
 async def test_exit_release_timeout_exits_within_bound_and_raises_lease_release_error(
-    respx2_cancel_router: respx2.MockRouter,
+    hold_router: respx2.MockRouter,
 ) -> None:
-    """Precedence row 2 (timeout): stalled exit release exits at `release_timeout`."""
-    stall_gate = anyio.Event()
-    release_calls = 0
+    """A stalled exit release exceeds `release_timeout` and raises plain `LeaseReleaseError`."""
+    clock = _FakeHoldClock()
+    stalled_gate = anyio.Event()
 
     async def _stalled_release(_request: httpx2.Request) -> httpx2.Response:
-        nonlocal release_calls
-        release_calls += 1
-        await stall_gate.wait()
-        return _release_response()
+        await stalled_gate.wait()
+        return httpx2.Response(HTTPStatus.OK, json=_release_json())
 
-    respx2_cancel_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").mock(
-        side_effect=_stalled_release,
-    )
-    fake_sleep = _FakeSleep()
-    # Tiny real release_timeout so move_on_after actually fires promptly on both backends.
-    policy = LeaseHoldPolicy(release_timeout=TINY_TIMEOUT_SECONDS, sleep=fake_sleep)
-    held_ref: HeldLease | None = None
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").mock(side_effect=_stalled_release)
+    watchdog = _Watchdog()
 
-    started = time.monotonic()
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[stall_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(stalled_gate,), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                # Tiny real release_timeout because move_on_after must fire.
+                configure_hold_timing(client, clock.timing(release_timeout=TINY_TIMEOUT_S))
+                batch = await _acquire_live_object(
+                    client,
+                    hold_router,
+                    kind="batch",
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+                start = anyio.current_time()
+                with pytest.raises(LeaseReleaseError) as exc_info:
+                    async with batch.hold():
+                        pass
+                elapsed = anyio.current_time() - start
+        finally:
+            watchdog.stop()
 
-        async def _run() -> None:
-            nonlocal held_ref
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=policy,
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-
-        with pytest.raises(LeaseReleaseError) as exc_info:
-            await _run()
-
-    elapsed = time.monotonic() - started
-    assert not wd.fired
-    assert elapsed < MAX_BOUNDED_ELAPSED_SECONDS
-    assert release_calls == 1
-    assert held_ref is not None
-    assert held_ref.release_result is None
+    assert not watchdog.fired
+    assert elapsed < 1.0
     err = exc_info.value
     assert err.timed_out is True
     assert err.cause is None
     assert err.__cause__ is None
+    assert batch.release_result is None
     assert error_view(err) == snapshot("""\
 raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
 ...|  (consumer 'consumer-1') timed out.
@@ -3326,1083 +3163,1812 @@ cause| None
 """)
 
 
-async def test_outer_cancellation_bounded_when_release_stalls(
-    respx2_cancel_router: respx2.MockRouter,
+@dataclass(frozen=True, slots=True)
+class _HoldDriver:
+    """Shared test harness objects passed to multi-path `hold()` helpers."""
+
+    batch: Batch
+    clock: _FakeHoldClock
+    tg: anyio.abc.TaskGroup
+    body_gate: anyio.Event
+
+
+async def _run_precedence_rows_1_to_4(
+    row: str,
+    driver: _HoldDriver,
+    release_route: respx2.Route,
 ) -> None:
-    """Row 8 (during body, stalled release): exits within `release_timeout` and propagates."""
-    stall_gate = anyio.Event()
-    release_calls = 0
-
-    async def _stalled_release(_request: httpx2.Request) -> httpx2.Response:
-        nonlocal release_calls
-        release_calls += 1
-        await stall_gate.wait()
-        return _release_response()
-
-    respx2_cancel_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").mock(
-        side_effect=_stalled_release,
-    )
-    fake_sleep = _FakeSleep()
-    # Tiny real release_timeout so move_on_after actually fires promptly on both backends.
-    policy = LeaseHoldPolicy(release_timeout=TINY_TIMEOUT_SECONDS, sleep=fake_sleep)
-    held_ref: HeldLease | None = None
-
-    started = time.monotonic()
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[stall_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-        with anyio.CancelScope() as outer:
-            wd.watch_scope(outer)
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=policy,
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-                outer.cancel()
-                await anyio.lowlevel.checkpoint()
-
-    elapsed = time.monotonic() - started
-    assert not wd.fired
-    assert elapsed < MAX_BOUNDED_ELAPSED_SECONDS
-    assert outer.cancelled_caught is True
-    assert release_calls == 1
-    assert held_ref is not None
-    assert held_ref.release_result is None
-
-
-@pytest.mark.parametrize(
-    "release_failure",
-    [
-        pytest.param(httpx2.ConnectError("down"), id="transport-error"),
-        pytest.param(
-            httpx2.Response(
-                HTTPStatus.CONFLICT,
-                json={"error": "lease_not_active", "message": "expired"},
-            ),
-            id="lease-not-active",
-        ),
-    ],
-)
-async def test_outer_cancellation_propagates_when_release_fails(
-    respx2_router: respx2.MockRouter,
-    release_failure: Exception | httpx2.Response,
-) -> None:
-    """Row 8 (during body, release fails): outer cancellation wins over `LeaseReleaseError`."""
-    release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").mock(
-        side_effect=[release_failure],
-    )
-    fake_sleep = _FakeSleep()
-    held_ref: HeldLease | None = None
-
-    async with PachinkoClient(BASE_URL) as client, anyio.create_task_group() as tg:
-        with anyio.CancelScope() as outer:
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(sleep=fake_sleep),
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-                outer.cancel()
-                await anyio.lowlevel.checkpoint()
-
-    assert outer.cancelled_caught is True
-    assert release_route.call_count == 1
-    assert held_ref is not None
-    assert held_ref.release_result is None
-
-
-@pytest.mark.parametrize(
-    "skip_release",
-    [
-        pytest.param(True, id="release-skipped"),
-        pytest.param(False, id="release-failed"),
-    ],
-)
-async def test_outer_cancellation_propagates_when_renew_also_failed(
-    respx2_router: respx2.MockRouter,
-    skip_release: bool,  # noqa: FBT001 -- pytest parametrize boolean flag.
-) -> None:
-    """Row 8 (during body with `renew_error`): outer cancellation wins over `LeaseLostError`."""
-    renew_done_signal = anyio.Event()
-
-    async def _renew_fail(_request: httpx2.Request) -> httpx2.Response:
-        renew_done_signal.set()
-        if skip_release:
-            return httpx2.Response(
-                HTTPStatus.CONFLICT,
-                json={"error": "lease_not_active", "message": "expired"},
-            )
-        return httpx2.Response(
-            HTTPStatus.SERVICE_UNAVAILABLE,
-            json={"error": "not_ready", "message": "draining"},
-        )
-
-    respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").mock(side_effect=_renew_fail)
-    release_route: respx2.Route | None = None
-    if not skip_release:
-        release_route = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-            HTTPStatus.SERVICE_UNAVAILABLE,
-            json={"error": "not_ready", "message": "still draining"},
-        )
-    fake_sleep = _FakeSleep()
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[renew_done_signal]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-        with anyio.CancelScope() as outer:
-            wd.watch_scope(outer)
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(sleep=fake_sleep),
-            ):
-                await fake_sleep.wait_started(0)
-                with anyio.CancelScope(shield=True):
-                    fake_sleep.release(0)
-                    await renew_done_signal.wait()
-                    await anyio.lowlevel.checkpoint()
-                    outer.cancel()
-                await anyio.lowlevel.checkpoint()
-
-    assert not wd.fired
-    assert outer.cancelled_caught is True
-    if skip_release:
-        assert respx2_router.calls.call_count == 1
-    else:
-        assert release_route is not None
+    """Run rows 1 through 4 of the Decision 0018 Section 8 precedence table."""
+    batch = driver.batch
+    if row == "row1-normal-released":
+        async with batch.hold():
+            pass
+        assert batch.release_result is not None
         assert release_route.call_count == 1
+        return
+    if row == "row1-normal-observed-end-skipped":
+        async with batch.hold():
+            with pytest.raises(LeaseNotActiveError):
+                await batch.ack(batch.records[0])
+        assert batch.release_result is None
+        assert release_route.call_count == 0
+        return
+    if row == "row2-normal-release-failed":
+        with pytest.raises(LeaseReleaseError) as rel_exc:
+            async with batch.hold():
+                pass
+        assert isinstance(rel_exc.value.cause, NotReadyError)
+        return
+    if row == "row3-lost-late-outer-cancel-checkpoint":
+        # N4: body catches body_scope cancel, cancels outer_scope synchronously,
+        # and returns normally -> checkpoint_if_cancelled() delivers outer cancel.
+        with anyio.CancelScope() as outer_scope:
+            driver.tg.start_soon(driver.clock.step, 1)
+            async with batch.hold():
+                try:
+                    await driver.body_gate.wait()
+                except anyio.get_cancelled_exc_class():
+                    outer_scope.cancel()
+        assert outer_scope.cancelled_caught
+        assert release_route.call_count == 0
+        return
 
-
-def _stub_signalling_renew(
-    router: respx2.MockRouter,
-    *,
-    signal: anyio.Event,
-    lease_not_active: bool,
-) -> respx2.Route:
-    """Stub renew to set `signal` and return 409 `lease_not_active` or 503 `not_ready`."""
-
-    async def _reply(_request: httpx2.Request) -> httpx2.Response:
-        signal.set()
-        if lease_not_active:
-            return httpx2.Response(
-                HTTPStatus.CONFLICT,
-                json={"error": "lease_not_active", "message": "expired"},
-            )
-        return httpx2.Response(
-            HTTPStatus.SERVICE_UNAVAILABLE,
-            json={"error": "not_ready", "message": "draining"},
-        )
-
-    return router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").mock(side_effect=_reply)
-
-
-def _stub_precedence_release(
-    router: respx2.MockRouter,
-    mode: str,
-    *,
-    stall_gate: anyio.Event,
-    stalled_counter: list[int],
-) -> respx2.Route | None:
-    """Stub exit release for ok, fail-409, fail-503, timeout, or skip modes."""
-    url = f"{BASE_URL}/leases/{VALID_UUIDV7}/release"
-    if mode == "skip":
-        return None
-    if mode == "ok":
-        return router.post(url).respond(
-            HTTPStatus.OK,
-            json={"pocket": "queued", "lease_id": VALID_UUIDV7},
-        )
-    if mode == "timeout":
-
-        async def _stalled(_request: httpx2.Request) -> httpx2.Response:
-            stalled_counter[0] += 1
-            await stall_gate.wait()
-            return _release_response()
-
-        router.post(url).mock(side_effect=_stalled)
-        return None
-    if mode == "fail-409":
-        return router.post(url).respond(
-            HTTPStatus.CONFLICT,
-            json={"error": "lease_not_active", "message": "expired"},
-        )
-    return router.post(url).respond(
-        HTTPStatus.SERVICE_UNAVAILABLE,
-        json={"error": "not_ready", "message": "still draining"},
-    )
-
-
-@pytest.mark.parametrize(
-    ("case", "release_mode"),
-    [
-        pytest.param("3c-helper-cancel-release-ok", "ok", id="3c-helper-cancel-release-ok"),
-        pytest.param("3d-normal-return-release-ok", "ok", id="3d-normal-return-release-ok"),
-        pytest.param(
-            "4a-helper-cancel-release-fail", "fail-409", id="4a-helper-cancel-release-fail"
-        ),
-        pytest.param(
-            "4b-helper-cancel-release-timeout",
-            "timeout",
-            id="4b-helper-cancel-release-timeout",
-        ),
-        pytest.param(
-            "4c-normal-return-release-fail", "fail-409", id="4c-normal-return-release-fail"
-        ),
-    ],
-)
-async def test_precedence_row_3_and_4_normal_and_helper_cancel_with_release_outcomes(
-    respx2_cancel_router: respx2.MockRouter,
-    case: str,
-    release_mode: str,
-) -> None:
-    """Precedence rows 3 & 4: `LeaseLostError` wins, attaching `release_error` via `add_note`."""
-    renew_done_signal = anyio.Event()
-    stall_gate = anyio.Event()
-    stalled_counter = [0]
-    renew_route = _stub_signalling_renew(
-        respx2_cancel_router,
-        signal=renew_done_signal,
-        lease_not_active=False,
-    )
-    release_route = _stub_precedence_release(
-        respx2_cancel_router,
-        release_mode,
-        stall_gate=stall_gate,
-        stalled_counter=stalled_counter,
-    )
-    fake_sleep = _FakeSleep()
-    body_gate = anyio.Event()
-    # Tiny real release_timeout for 4b so move_on_after expires promptly on both backends.
-    policy = LeaseHoldPolicy(
-        release_timeout=TINY_TIMEOUT_SECONDS if release_mode == "timeout" else 5.0,
-        sleep=fake_sleep,
-    )
-    held_ref: HeldLease | None = None
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[renew_done_signal, stall_gate, body_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-
-        async def _run() -> None:
-            nonlocal held_ref
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=policy,
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-                if "normal-return" in case:
-                    with anyio.CancelScope(shield=True):
-                        fake_sleep.release(0)
-                        await renew_done_signal.wait()
-                        await anyio.lowlevel.checkpoint()
-                else:
-                    fake_sleep.release(0)
-                    await body_gate.wait()
-
-        with pytest.raises(LeaseLostError) as exc_info:
-            await _run()
-
-    assert not wd.fired
-    assert renew_route.call_count == 1
-    err = exc_info.value
-    assert isinstance(err.cause, NotReadyError)
-    assert err.__cause__ is err.cause
-    notes = getattr(err, "__notes__", [])
-    assert held_ref is not None
-    if release_mode == "ok":
-        assert release_route is not None
-        assert release_route.call_count == 1
-        assert notes == []
-        assert held_ref.release_result == ReleaseResult(
-            pocket=PocketFate.QUEUED,
-            lease_id=LeaseId(VALID_UUIDV7),
-        )
-    else:
-        assert held_ref.release_result is None
+    driver.tg.start_soon(driver.clock.step, 1)
+    with pytest.raises(LeaseLostError) as lost_exc:
+        async with batch.hold():
+            await driver.body_gate.wait()
+    if row == "row4-lost-and-release-failed":
+        notes = getattr(lost_exc.value, "__notes__", [])
         assert len(notes) == 1
         assert "LeaseReleaseError" in notes[0]
-        if release_mode == "timeout":
-            assert stalled_counter[0] == 1
-            assert "timed out" in notes[0]
+        assert "(NotReadyError)" in notes[0]
+    else:
+        assert not hasattr(lost_exc.value, "__notes__")
+        expected_rel = 0 if row == "row3-lost-release-skipped" else 1
+        assert release_route.call_count == expected_rel
+
+
+async def _run_precedence_rows_5_to_8(
+    row: str,
+    driver: _HoldDriver,
+    release_route: respx2.Route,
+) -> None:
+    """Run rows 5 through 8 of the Decision 0018 Section 8 precedence table."""
+    batch = driver.batch
+    body_err = RuntimeError(f"body-error-{row}")
+    if row in {"row5-body-exc-release-ok", "row6-body-exc-and-release-failed"}:
+        with pytest.raises(RuntimeError) as caught:
+            async with batch.hold():
+                raise body_err
+        assert caught.value is body_err
+        if row == "row5-body-exc-release-ok":
+            assert not hasattr(caught.value, "__notes__")
+            assert release_route.call_count == 1
         else:
-            assert release_route is not None
+            notes = getattr(caught.value, "__notes__", [])
+            assert len(notes) == 1
+            assert "LeaseReleaseError" in notes[0]
+            assert "(NotReadyError)" in notes[0]
+        return
+
+    if row == "row7-body-exc-lost-and-release-failed":
+        driver.tg.start_soon(driver.clock.step, 1)
+
+        async def _run_row7() -> None:
+            async with batch.hold():
+                try:
+                    await driver.body_gate.wait()
+                finally:
+                    raise body_err
+
+        with pytest.raises(RuntimeError) as caught:
+            await _run_row7()
+        assert caught.value is body_err
+        notes = getattr(caught.value, "__notes__", [])
+        assert len(notes) == TWO_NOTES
+        assert any("LeaseLostError" in n and "(BadRequestError)" in n for n in notes)
+        assert any("LeaseReleaseError" in n and "(NotReadyError)" in n for n in notes)
+        return
+
+    # row8: outer cancel wins over release failure with no notes.
+    with anyio.CancelScope() as outer_scope:
+        async with batch.hold():
+            outer_scope.cancel()
+            await anyio.lowlevel.checkpoint()
+    assert outer_scope.cancelled_caught
+    assert release_route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "row1-normal-released",
+        "row1-normal-observed-end-skipped",
+        "row2-normal-release-failed",
+        "row3-lost-release-ok",
+        "row3-lost-release-skipped",
+        "row3-lost-late-outer-cancel-checkpoint",
+        "row4-lost-and-release-failed",
+        "row5-body-exc-release-ok",
+        "row6-body-exc-and-release-failed",
+        "row7-body-exc-lost-and-release-failed",
+        "row8-outer-cancel-and-release-failed",
+    ],
+)
+async def test_precedence_all_eight_rows_and_checkpoint_if_cancelled(
+    hold_router: respx2.MockRouter,
+    row: str,
+) -> None:
+    """Every Decision 0018 Section 8 precedence row, `add_note`, and `checkpoint_if_cancelled`."""
+    clock = _FakeHoldClock()
+    renew_status = (
+        HTTPStatus.CONFLICT
+        if row in {"row3-lost-release-skipped", "row3-lost-late-outer-cancel-checkpoint"}
+        else HTTPStatus.BAD_REQUEST
+    )
+    renew_code = "lease_not_active" if renew_status == HTTPStatus.CONFLICT else "bad_request"
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").respond(
+        renew_status,
+        json=_refusal_json(renew_code, "renew failed"),
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/ack").respond(
+        HTTPStatus.CONFLICT,
+        json=_refusal_json("lease_not_active", "ack observed end"),
+    )
+    release_fails = row in {
+        "row2-normal-release-failed",
+        "row4-lost-and-release-failed",
+        "row6-body-exc-and-release-failed",
+        "row7-body-exc-lost-and-release-failed",
+        "row8-outer-cancel-and-release-failed",
+    }
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.SERVICE_UNAVAILABLE if release_fails else HTTPStatus.OK,
+        json=_refusal_json("not_ready", "release failed") if release_fails else _release_json(),
+    )
+    watchdog = _Watchdog()
+    body_gate = anyio.Event()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(body_gate,), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_batch(
+                    client,
+                    hold_router,
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+                driver = _HoldDriver(batch=batch, clock=clock, tg=tg, body_gate=body_gate)
+                if row.startswith(("row1", "row2", "row3", "row4")):
+                    await _run_precedence_rows_1_to_4(row, driver, release_route)
+                else:
+                    await _run_precedence_rows_5_to_8(row, driver, release_route)
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+
+
+async def test_cancellation_only_base_exception_group_treated_as_outer_cancellation(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """A cancellation-only `BaseExceptionGroup` follows row 8: release runs, no notes added."""
+    clock = _FakeHoldClock()
+    cancelled_cls = anyio.get_cancelled_exc_class()
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        json=_refusal_json("not_ready", "release failed"),
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        with anyio.CancelScope() as outer_scope:
+            async with batch.hold():
+                outer_scope.cancel()
+                try:
+                    await anyio.lowlevel.checkpoint()
+                except cancelled_cls as cancel_exc:
+                    msg = "cancel-only-group"
+                    raise BaseExceptionGroup(msg, [cancel_exc]) from None
+
+    assert outer_scope.cancelled_caught
+    assert release_route.call_count == 1
+    assert get_held_lease_ids(client) == frozenset()
+
+
+# ---------------------------------------------------------------------------
+# Criterion 8: Startup cancel, tg.start abort rollback, BaseException rollback, no leaked tasks
+# ---------------------------------------------------------------------------
+
+
+async def test_startup_cancellation_leaks_nothing_and_sends_no_release(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Entering `hold()` under an already-cancelled scope aborts cleanly with 0 releases/tasks."""
+    clock = _FakeHoldClock()
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").respond(
+        HTTPStatus.OK,
+        json={"expires_at": _ms(BASE_WALL_S + 600.0)},
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    body_ran = False
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        tasks_before = len(anyio.get_running_tasks())
+        with anyio.CancelScope() as outer_scope:
+            outer_scope.cancel()
+            async with batch.hold():
+                body_ran = True
+        tasks_after = len(anyio.get_running_tasks())
+
+        assert outer_scope.cancelled_caught
+        assert not body_ran
+        assert renew_route.call_count == 0
+        assert release_route.call_count == 0
+        assert tasks_after == tasks_before
+        assert get_held_lease_ids(client) == frozenset()
+
+        # Because tracking rolled back cleanly, a subsequent hold() succeeds!
+        async with batch.hold():
+            pass
+        assert release_route.call_count == 1
+
+
+async def test_startup_abort_during_tg_start_rolls_back_tracking_and_tg(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Cancel during `tg.start` rolls back `tg`, `is_held`, and `_held_lease_ids`."""
+    clock = _FakeHoldClock()
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    body_ran = False
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        tasks_before = len(anyio.get_running_tasks())
+        with anyio.CancelScope() as outer_scope:
+            # Cancel inside sibling right as hold() enters tg.start (zero checkpoint before).
+            async with anyio.create_task_group() as driver_tg:
+
+                async def _cancel_soon() -> None:
+                    outer_scope.cancel()
+
+                driver_tg.start_soon(_cancel_soon)
+                async with batch.hold():
+                    body_ran = True
+                    await anyio.lowlevel.checkpoint()
+
+        tasks_after = len(anyio.get_running_tasks())
+        assert tasks_after == tasks_before
+        assert get_held_lease_ids(client) == frozenset()
+
+        # Whether cancellation hit before or during tg.start, no release ran if body never ran,
+        # and if body did run before cancel hit, release ran once; either way tracking is clean.
+        if not body_ran:
+            assert release_route.call_count == 0
+            # Subsequent hold() must succeed after startup rollback!
+            async with batch.hold():
+                pass
+            assert release_route.call_count == 1
+        else:
             assert release_route.call_count == 1
 
 
-@pytest.mark.parametrize(
-    "release_timeout_case",
-    [
-        pytest.param(False, id="release-error"),
-        pytest.param(True, id="release-timeout"),
-    ],
-)
-async def test_precedence_row_6_body_exception_attaches_release_error_note(
-    respx2_cancel_router: respx2.MockRouter,
-    release_timeout_case: bool,  # noqa: FBT001 -- pytest parametrize boolean flag.
+class _AbortBaseException(BaseException):
+    """Non-Exception BaseException used to prove tracking rollback runs in `finally`."""
+
+
+async def test_tracking_rollback_runs_in_finally_even_on_base_exception_in_release(
+    hold_router: respx2.MockRouter,
 ) -> None:
-    """Precedence row 6: `body_exc` propagates unchanged with `release_error` in `__notes__`."""
-    stall_gate = anyio.Event()
-    stalled_counter = [0]
-    release_route = _stub_precedence_release(
-        respx2_cancel_router,
-        "timeout" if release_timeout_case else "fail-503",
-        stall_gate=stall_gate,
-        stalled_counter=stalled_counter,
-    )
-    fake_sleep = _FakeSleep()
-    # Tiny real release_timeout when testing timeout note so move_on_after fires promptly.
-    policy = LeaseHoldPolicy(
-        release_timeout=TINY_TIMEOUT_SECONDS if release_timeout_case else 5.0,
-        sleep=fake_sleep,
-    )
-    sentinel = ValueError("body failed")
-    held_ref: HeldLease | None = None
+    """Single tracking-rollback `finally` clears `is_held` & `_held_lease_ids` on BaseException."""
+    clock = _FakeHoldClock()
+    first = True
 
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[stall_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
+    def _release_side_effect(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal first
+        if first:
+            first = False
+            msg = "fatal base exception during release"
+            raise _AbortBaseException(msg)
+        return httpx2.Response(HTTPStatus.OK, json=_release_json())
 
-        async def _run() -> None:
-            nonlocal held_ref
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=policy,
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-                raise sentinel
-
-        with pytest.raises(ValueError, match="body failed") as exc_info:
-            await _run()
-
-    assert not wd.fired
-    assert exc_info.value is sentinel
-    assert held_ref is not None
-    assert held_ref.release_result is None
-    notes = getattr(sentinel, "__notes__", [])
-    assert len(notes) == 1
-    assert "LeaseReleaseError" in notes[0]
-    if release_timeout_case:
-        assert stalled_counter[0] == 1
-        assert "timed out" in notes[0]
-    else:
-        assert release_route is not None
-        assert release_route.call_count == 1
-
-
-@pytest.mark.parametrize(
-    ("case", "release_mode"),
-    [
-        pytest.param("7a-release-skipped", "skip", id="7a-release-skipped"),
-        pytest.param("7b-release-ok", "ok", id="7b-release-ok"),
-        pytest.param("7c-release-fail", "fail-503", id="7c-release-fail"),
-        pytest.param("7c-release-timeout", "timeout", id="7c-release-timeout"),
-    ],
-)
-async def test_precedence_row_7_body_exception_attaches_renew_and_release_notes(
-    respx2_cancel_router: respx2.MockRouter,
-    case: str,
-    release_mode: str,
-) -> None:
-    """Precedence row 7: `body_exc` propagates unchanged with `renew_error` (+ `release_error`)."""
-    renew_done_signal = anyio.Event()
-    stall_gate = anyio.Event()
-    stalled_counter = [0]
-    renew_route = _stub_signalling_renew(
-        respx2_cancel_router,
-        signal=renew_done_signal,
-        lease_not_active=(release_mode == "skip"),
-    )
-    release_route = _stub_precedence_release(
-        respx2_cancel_router,
-        release_mode,
-        stall_gate=stall_gate,
-        stalled_counter=stalled_counter,
-    )
-    fake_sleep = _FakeSleep()
-    # Tiny real release_timeout for 7c-release-timeout so move_on_after fires promptly.
-    policy = LeaseHoldPolicy(
-        release_timeout=TINY_TIMEOUT_SECONDS if release_mode == "timeout" else 5.0,
-        sleep=fake_sleep,
-    )
-    sentinel = ValueError(f"body boom on {case}")
-    held_ref: HeldLease | None = None
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[renew_done_signal, stall_gate]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-
-        async def _run() -> None:
-            nonlocal held_ref
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=policy,
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-                with anyio.CancelScope(shield=True):
-                    fake_sleep.release(0)
-                    await renew_done_signal.wait()
-                    await anyio.lowlevel.checkpoint()
-                raise sentinel
-
-        with pytest.raises(ValueError, match="body boom") as exc_info:
-            await _run()
-
-    assert not wd.fired
-    assert renew_route.call_count == 1
-    assert exc_info.value is sentinel
-    notes = getattr(sentinel, "__notes__", [])
-    assert any("LeaseLostError" in note for note in notes)
-    assert held_ref is not None
-    if release_mode == "skip":
-        assert respx2_cancel_router.calls.call_count == 1
-        assert len(notes) == 1
-        assert held_ref.release_result is None
-    elif release_mode == "ok":
-        assert release_route is not None
-        assert release_route.call_count == 1
-        assert len(notes) == 1
-        assert held_ref.release_result == ReleaseResult(
-            pocket=PocketFate.QUEUED,
-            lease_id=LeaseId(VALID_UUIDV7),
-        )
-    else:
-        assert len(notes) == TWO_NOTES
-        assert any("LeaseReleaseError" in note for note in notes)
-        assert held_ref.release_result is None
-        expected_calls = (
-            stalled_counter[0]
-            if release_mode == "timeout"
-            else (release_route.call_count if release_route is not None else 0)
-        )
-        assert expected_calls == 1
-
-
-@pytest.mark.parametrize(
-    ("case", "has_renew_error", "skip_release", "release_ok"),
-    [
-        pytest.param("row-1-normal-release-ok", False, False, True, id="row-1-normal-release-ok"),
-        pytest.param(
-            "row-2-normal-release-fail",
-            False,
-            False,
-            False,
-            id="row-2-normal-release-fail",
-        ),
-        pytest.param(
-            "row-3a-renew-fatal-release-ok",
-            True,
-            False,
-            True,
-            id="row-3a-renew-fatal-release-ok",
-        ),
-        pytest.param(
-            "row-3b-renew-409-skip-release-n4",
-            True,
-            True,
-            False,
-            id="row-3b-renew-409-skip-release-n4",
-        ),
-        pytest.param(
-            "row-4-renew-fatal-release-fail",
-            True,
-            False,
-            False,
-            id="row-4-renew-fatal-release-fail",
-        ),
-    ],
-)
-async def test_precedence_checkpoint_if_cancelled_delivers_late_outer_cancel_on_rows_1_to_4(
-    respx2_router: respx2.MockRouter,
-    case: str,
-    has_renew_error: bool,  # noqa: FBT001 -- pytest parametrize boolean flag.
-    skip_release: bool,  # noqa: FBT001 -- pytest parametrize boolean flag.
-    release_ok: bool,  # noqa: FBT001 -- pytest parametrize boolean flag.
-) -> None:
-    """`checkpoint_if_cancelled()` delivers late outer cancel on rows 1-4 (including N4 3b)."""
-    del case
-    renew_done_signal = anyio.Event()
-    outer_box: list[anyio.CancelScope] = []
-    if has_renew_error:
-        _stub_signalling_renew(
-            respx2_router,
-            signal=renew_done_signal,
-            lease_not_active=skip_release,
-        )
-    if not skip_release:
-
-        async def _release_cancels_outer(_request: httpx2.Request) -> httpx2.Response:
-            outer_box[0].cancel()
-            await anyio.lowlevel.checkpoint()
-            if release_ok:
-                return _release_response(VALID_UUIDV7, "queued")
-            return httpx2.Response(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                json={"error": "not_ready", "message": "draining"},
-            )
-
-        respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").mock(
-            side_effect=_release_cancels_outer,
-        )
-
-    fake_sleep = _FakeSleep()
-    held_ref: HeldLease | None = None
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[renew_done_signal]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-        with anyio.CancelScope() as outer:
-            outer_box.append(outer)
-            wd.watch_scope(outer)
-            async with client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=tg,
-                policy=LeaseHoldPolicy(sleep=fake_sleep),
-            ) as held:
-                held_ref = held
-                await fake_sleep.wait_started(0)
-                if has_renew_error:
-                    with anyio.CancelScope(shield=True):
-                        fake_sleep.release(0)
-                        await renew_done_signal.wait()
-                        await anyio.lowlevel.checkpoint()
-                        if skip_release:
-                            # N4: cancel outer while shielded, then return with zero checkpoints.
-                            outer.cancel()
-            pytest.fail("checkpoint_if_cancelled() must deliver late outer cancellation")
-
-    assert not wd.fired
-    assert outer.cancelled_caught is True
-    assert held_ref is not None
-    expected_result = (
-        ReleaseResult(pocket=PocketFate.QUEUED, lease_id=LeaseId(VALID_UUIDV7))
-        if release_ok
-        else None
-    )
-    assert held_ref.release_result == expected_result
-    if skip_release:
-        assert respx2_router.calls.call_count == 1
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        pytest.param("row-5", id="row-5"),
-        pytest.param("row-6", id="row-6"),
-        pytest.param("row-7", id="row-7"),
-    ],
-)
-async def test_precedence_body_exception_skips_checkpoint_if_cancelled_on_rows_5_to_7(
-    respx2_router: respx2.MockRouter,
-    case: str,
-) -> None:
-    """Precedence rows 5-7: late outer cancel during cleanup never replaces `body_exc`."""
-    renew_done_signal = anyio.Event()
-    outer_box: list[anyio.CancelScope] = []
-    if case == "row-7":
-
-        async def _renew_503(_request: httpx2.Request) -> httpx2.Response:
-            renew_done_signal.set()
-            return httpx2.Response(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                json={"error": "not_ready", "message": "draining"},
-            )
-
-        respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").mock(side_effect=_renew_503)
-
-    async def _release_cancels_outer(_request: httpx2.Request) -> httpx2.Response:
-        outer_box[0].cancel()
-        await anyio.lowlevel.checkpoint()
-        if case == "row-5":
-            return _release_response(VALID_UUIDV7, "queued")
-        return httpx2.Response(
-            HTTPStatus.SERVICE_UNAVAILABLE,
-            json={"error": "not_ready", "message": "still draining"},
-        )
-
-    respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").mock(
-        side_effect=_release_cancels_outer,
-    )
-    fake_sleep = _FakeSleep()
-    sentinel = ValueError(f"must survive {case}")
-
-    async with (
-        _watchdog(fake_sleep=fake_sleep, events=[renew_done_signal]) as wd,
-        PachinkoClient(BASE_URL) as client,
-        anyio.create_task_group() as tg,
-    ):
-        with anyio.CancelScope() as outer:
-            outer_box.append(outer)
-
-            async def _run() -> None:
-                async with client.hold_lease(
-                    VALID_UUIDV7,
-                    "consumer-1",
-                    task_group=tg,
-                    policy=LeaseHoldPolicy(sleep=fake_sleep),
-                ):
-                    await fake_sleep.wait_started(0)
-                    if case == "row-7":
-                        with anyio.CancelScope(shield=True):
-                            fake_sleep.release(0)
-                            await renew_done_signal.wait()
-                            await anyio.lowlevel.checkpoint()
-                    raise sentinel
-
-            with pytest.raises(ValueError, match="must survive") as exc_info:
-                await _run()
-
-    assert not wd.fired
-    assert exc_info.value is sentinel
-    assert outer.cancel_called is True
-    assert outer.cancelled_caught is False
-    notes = getattr(sentinel, "__notes__", [])
-    if case == "row-5":
-        assert notes == []
-    elif case == "row-6":
-        assert len(notes) == 1
-        assert "LeaseReleaseError" in notes[0]
-    else:
-        assert len(notes) == TWO_NOTES
-        assert any("LeaseLostError" in note for note in notes)
-        assert any("LeaseReleaseError" in note for note in notes)
-
-
-def test_hold_lease_and_pull_docstrings_carry_lost_batch_recovery_and_clock_guidance() -> None:
-    """`hold_lease`, `pull`, and `HeldLease` document lost-batch recovery and clock semantics."""
-    hold_doc = inspect.getdoc(PachinkoClient.hold_lease) or ""
-    pull_doc = inspect.getdoc(PachinkoClient.acquire_lease) or ""
-    held_doc = inspect.getdoc(HeldLease) or ""
-    expires_doc = inspect.getdoc(HeldLease.expires_at) or ""
-
-    for token in (
-        "get_lease",
-        "renew",
-        "hold_lease",
-        "ClientClosedError",
-        "LeaseNotActiveError",
-        "LeaseLostError",
-        "LeaseReleaseError",
-        "anchored monotonic",
-    ):
-        assert token in hold_doc, f"missing {token!r} in PachinkoClient.hold_lease docstring"
-        assert token in pull_doc, f"missing {token!r} in PachinkoClient.acquire_lease docstring"
-
-    for name, raw_doc in (
-        ("PachinkoClient.hold_lease", hold_doc),
-        ("PachinkoClient.acquire_lease", pull_doc),
-        ("HeldLease", held_doc),
-        ("HeldLease.expires_at", expires_doc),
-    ):
-        normalized = " ".join(raw_doc.split())
-        assert "anchored monotonic" in normalized, (
-            f"missing 'anchored monotonic' in {name} docstring"
-        )
-        assert "not comparable with the local wall clock" in normalized, (
-            f"missing local wall clock warning in {name} docstring"
-        )
-        assert "host suspend" in normalized, f"missing 'host suspend' in {name} docstring"
-
-    assert "limit=0" in pull_doc
-    assert "T46" in pull_doc
-    assert "client.release" in hold_doc
-    assert "client.release" in held_doc
-
-
-async def test_lost_batch_recovery_workflow_get_lease_renew_hold_lease(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """Runnable test of Decision 0018 Section 8's `get_lease -> renew -> hold_lease` recovery."""
-    # (a) Active lease recovered -> renewed -> held -> renewed in background -> released.
-    respx2_router.get(f"{BASE_URL}/consumers/consumer-a/lease").respond(
-        HTTPStatus.OK,
-        json={
-            "lease_id": VALID_UUIDV7,
-            "pocket_key": "pocket-1",
-            "expires_at": EXPIRES_AT,
-            "records": [],
-        },
-    )
-    renew_a = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/renew").mock(
-        side_effect=[
-            _renew_response(EXPIRES_AT + 30_000),
-            _renew_response(EXPIRES_AT + 60_000),
-        ],
-    )
-    release_a = respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
-        HTTPStatus.OK,
-        json={"pocket": "idle", "lease_id": VALID_UUIDV7},
-    )
-    fake_sleep_a = _FakeSleep()
-
-    async with PachinkoClient(BASE_URL) as client, anyio.create_task_group() as tg:
-        lease = await client.get_lease("consumer-a")
-        assert lease is not None
-        renewed = await client.renew(lease.lease_id, "consumer-a")
-        async with client.hold_lease(
-            lease.lease_id,
-            "consumer-a",
-            task_group=tg,
-            initial_expires_at=renewed.expires_at,
-            policy=LeaseHoldPolicy(sleep=fake_sleep_a),
-        ) as held:
-            assert held.expires_at == EXPIRES_AT + 30_000
-            await fake_sleep_a.wait_started(0)
-            fake_sleep_a.release(0)
-            await fake_sleep_a.wait_started(1)
-            assert held.expires_at == EXPIRES_AT + 60_000
-
-    assert renew_a.call_count == TWO_CALLS
-    assert release_a.call_count == 1
-    assert held.release_result == ReleaseResult(
-        pocket=PocketFate.IDLE,
-        lease_id=LeaseId(VALID_UUIDV7),
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").mock(
+        side_effect=_release_side_effect,
     )
 
-    # (b) Lease lapses between get_lease and renew -> caught inside tg, sibling unaffected.
-    respx2_router.get(f"{BASE_URL}/consumers/consumer-b/lease").respond(
-        HTTPStatus.OK,
-        json={
-            "lease_id": OTHER_UUIDV7,
-            "pocket_key": "pocket-2",
-            "expires_at": EXPIRES_AT,
-            "records": [],
-        },
-    )
-    respx2_router.post(f"{BASE_URL}/leases/{OTHER_UUIDV7}/renew").respond(
-        HTTPStatus.CONFLICT,
-        json={"error": "lease_not_active", "message": "lapsed"},
-    )
-    sibling_done = False
-
-    async with PachinkoClient(BASE_URL) as client, anyio.create_task_group() as tg:
-        sibling_gate = anyio.Event()
-
-        async def _sibling() -> None:
-            nonlocal sibling_done
-            await sibling_gate.wait()
-            sibling_done = True
-
-        tg.start_soon(_sibling)
-        lease_b = await client.get_lease("consumer-b")
-        assert lease_b is not None
-        with pytest.raises(LeaseNotActiveError):
-            await client.renew(lease_b.lease_id, "consumer-b")
-        sibling_gate.set()
-
-    assert sibling_done is True
-
-    # (c) get_lease returns None (204) -> hold_lease is not entered.
-    respx2_router.get(f"{BASE_URL}/consumers/consumer-c/lease").respond(HTTPStatus.NO_CONTENT)
     async with PachinkoClient(BASE_URL) as client:
-        assert await client.get_lease("consumer-c") is None
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        with pytest.raises(_AbortBaseException):
+            async with batch.hold():
+                assert LeaseId(LEASE_V7) in get_held_lease_ids(client)
+
+        assert get_held_lease_ids(client) == frozenset()
+        # Because `is_held` and `_held_lease_ids` cleared in finally, re-holding works!
+        async with batch.hold():
+            pass
+        assert get_held_lease_ids(client) == frozenset()
+        assert batch.release_result is not None
 
 
-_RENEW_PATH_STUBS: dict[str, httpx2.Response | Exception] = {
-    "renew_lease_not_active": httpx2.Response(
-        HTTPStatus.CONFLICT,
-        json={"error": "lease_not_active", "message": "expired"},
-    ),
-    "mixed_base_exception_group": httpx2.Response(
-        HTTPStatus.CONFLICT,
-        json={"error": "lease_not_active", "message": "expired"},
-    ),
-    "renew_lease_not_yours": httpx2.Response(
-        HTTPStatus.FORBIDDEN,
-        json={"error": "lease_not_yours", "message": "not yours"},
-    ),
-    "renew_retries_exhausted": httpx2.ConnectError("down"),
-    "renew_408_exhausted": httpx2.Response(
-        HTTPStatus.REQUEST_TIMEOUT,
-        json={"error": "request_timeout", "message": "owner busy"},
-    ),
-    "renew_not_ready_fatal": httpx2.Response(
-        HTTPStatus.SERVICE_UNAVAILABLE,
-        json={"error": "not_ready", "message": "draining"},
-    ),
-}
-_RELEASE_OK_PATHS = frozenset(
-    {
-        "normal_return",
-        "normal_exit_cancels_inflight_renew",
-        "body_raises",
-        "outer_cancelled",
-        "renew_retries_exhausted",
-        "renew_408_exhausted",
-        "renew_attempt_timeout_exhausted",
-        "renew_not_ready_fatal",
-        "renew_sleep_raises_fatal",
-    },
-)
-
-
-def _configure_path_routes(
-    router: respx2.MockRouter,
+async def _run_outlives_path(
     path: str,
-    *,
-    stall_gate: anyio.Event,
-    renew_entered: anyio.Event,
+    driver: _HoldDriver,
+    renew_started: anyio.Event,
 ) -> None:
-    """Configure `respx2` routes for one path of the all-paths task-cleanup matrix."""
-    renew_url = f"{BASE_URL}/leases/{VALID_UUIDV7}/renew"
-    release_url = f"{BASE_URL}/leases/{VALID_UUIDV7}/release"
-    renew_stub = _RENEW_PATH_STUBS.get(path)
-    if isinstance(renew_stub, Exception):
-        router.post(renew_url).mock(side_effect=renew_stub)
-    elif renew_stub is not None:
-        router.post(renew_url).mock(return_value=renew_stub)
-    elif path in {"renew_attempt_timeout_exhausted", "normal_exit_cancels_inflight_renew"}:
-
-        async def _stalled_renew(_request: httpx2.Request) -> httpx2.Response:
-            renew_entered.set()
-            await stall_gate.wait()
-            return _renew_response()
-
-        router.post(renew_url).mock(side_effect=_stalled_renew)
-
-    if path in _RELEASE_OK_PATHS:
-        router.post(release_url).respond(
-            HTTPStatus.OK,
-            json={"pocket": "queued", "lease_id": VALID_UUIDV7},
-        )
-    elif path == "release_fails":
-        router.post(release_url).respond(
-            HTTPStatus.SERVICE_UNAVAILABLE,
-            json={"error": "not_ready", "message": "draining"},
-        )
-    elif path == "release_timeout":
-
-        async def _stalled_release(_request: httpx2.Request) -> httpx2.Response:
-            await stall_gate.wait()
-            return _release_response()
-
-        router.post(release_url).mock(side_effect=_stalled_release)
-
-
-@dataclass(frozen=True, slots=True)
-class _CleanupEnv:
-    client: PachinkoClient
-    supplied: httpx2.AsyncClient | None
-    tg: anyio.abc.TaskGroup
-    fake_sleep: _FakeSleep
-    policy: LeaseHoldPolicy
-    body_gate: anyio.Event
-    renew_entered: anyio.Event
-    on_active: Callable[[], None]
-
-
-async def _run_cleanup_body(path: str, env: _CleanupEnv) -> None:
-    """Run the `hold_lease` body for one non-cancellation matrix path."""
-    cancelled_cls = anyio.get_cancelled_exc_class()
-    async with env.client.hold_lease(
-        VALID_UUIDV7,
-        "consumer-1",
-        task_group=env.tg,
-        policy=env.policy,
-    ):
-        await env.fake_sleep.wait_started(0)
-        env.on_active()
-        if path in {"normal_return", "release_fails", "release_timeout"}:
-            return
-        if path == "normal_exit_cancels_inflight_renew":
-            env.fake_sleep.release(0)
-            await env.renew_entered.wait()
-            return
-        if path == "body_raises":
-            msg = "boom"
-            raise ValueError(msg)
-        if path == "mixed_base_exception_group":
-            env.fake_sleep.release(0)
-            try:
-                await env.body_gate.wait()
-            except cancelled_cls as cancelled:
-                group_msg = "mixed"
-                raise BaseExceptionGroup(group_msg, [cancelled, ValueError("boom")]) from None
-            return
-        if path == "renew_client_closed_fatal":
-            assert env.supplied is not None
-            await env.supplied.aclose()
-        env.fake_sleep.release(0)
-        if path in {"renew_retries_exhausted", "renew_408_exhausted"}:
-            await env.fake_sleep.wait_started(1)
-            env.fake_sleep.release(1)
-        await env.body_gate.wait()
-
-
-async def _drive_cleanup_path(path: str, env: _CleanupEnv) -> None:
-    """Execute one path inside `hold_lease`, swallowing its expected terminal outcome."""
-    if path in {"startup_aborted", "outer_cancelled"}:
-        with anyio.CancelScope() as outer:
-            if path == "startup_aborted":
-                outer.cancel()
-            async with env.client.hold_lease(
-                VALID_UUIDV7,
-                "consumer-1",
-                task_group=env.tg,
-                policy=env.policy,
-            ):
-                if path == "startup_aborted":
-                    pytest.fail("body must not run")
-                await env.fake_sleep.wait_started(0)
-                env.on_active()
-                outer.cancel()
-                await anyio.lowlevel.checkpoint()
-        assert outer.cancelled_caught is True
+    """Execute one exit path for the no-helper-task-outlives matrix."""
+    batch = driver.batch
+    if path == "normal":
+        async with batch.hold():
+            await driver.clock.step(1)
+            await driver.clock.wait_started(2)
         return
-
-    expected_exc: type[BaseException] | None = {
-        "normal_return": None,
-        "normal_exit_cancels_inflight_renew": None,
-        "body_raises": ValueError,
-        "mixed_base_exception_group": ExceptionGroup,
-        "release_fails": LeaseReleaseError,
-        "release_timeout": LeaseReleaseError,
-    }.get(path, LeaseLostError)
-
-    if expected_exc is None:
-        await _run_cleanup_body(path, env)
-    else:
-        with pytest.raises(expected_exc):
-            await _run_cleanup_body(path, env)
+    if path == "body-raises":
+        boom = ValueError("boom")
+        with pytest.raises(ValueError, match="boom"):
+            async with batch.hold():
+                raise boom
+        return
+    if path == "outer-cancel":
+        with anyio.CancelScope() as outer_scope:
+            async with batch.hold():
+                outer_scope.cancel()
+                await anyio.lowlevel.checkpoint()
+        return
+    if path == "normal-cancels-inflight-renew":
+        async with batch.hold():
+            await driver.clock.step(1)
+            await renew_started.wait()
+        return
+    if path in {"release-fails", "release-timeout"}:
+        with pytest.raises(LeaseReleaseError):
+            async with batch.hold():
+                pass
+        return
+    if path == "renew-409":
+        driver.tg.start_soon(driver.clock.step, 1)
+    with pytest.raises(LeaseLostError):
+        async with batch.hold():
+            await driver.body_gate.wait()
 
 
 @pytest.mark.parametrize(
     "path",
     [
-        pytest.param("normal_return", id="normal-return"),
-        pytest.param("normal_exit_cancels_inflight_renew", id="normal-exit-cancels-inflight"),
-        pytest.param("body_raises", id="body-raises"),
-        pytest.param("mixed_base_exception_group", id="mixed-base-exception-group"),
-        pytest.param("outer_cancelled", id="outer-cancelled"),
-        pytest.param("renew_lease_not_active", id="renew-lease-not-active"),
-        pytest.param("renew_lease_not_yours", id="renew-lease-not-yours"),
-        pytest.param("renew_retries_exhausted", id="renew-retries-exhausted"),
-        pytest.param("renew_408_exhausted", id="renew-408-exhausted"),
-        pytest.param("renew_attempt_timeout_exhausted", id="renew-attempt-timeout-exhausted"),
-        pytest.param("renew_not_ready_fatal", id="renew-not-ready-fatal"),
-        pytest.param("renew_client_closed_fatal", id="renew-client-closed-fatal"),
-        pytest.param("renew_sleep_raises_fatal", id="renew-sleep-raises-fatal"),
-        pytest.param("release_fails", id="release-fails"),
-        pytest.param("release_timeout", id="release-timeout"),
-        pytest.param("startup_aborted", id="startup-aborted"),
+        "normal",
+        "body-raises",
+        "outer-cancel",
+        "renew-409",
+        "renew-408-exhausted",
+        "renew-attempt-timeout-exhausted",
+        "normal-cancels-inflight-renew",
+        "release-fails",
+        "release-timeout",
     ],
 )
-async def test_no_helper_task_outlives_hold_lease_and_siblings_keep_running_across_all_paths(
-    respx2_cancel_router: respx2.MockRouter,
+async def test_no_helper_task_outlives_hold_across_all_paths(
+    hold_router: respx2.MockRouter,
     path: str,
 ) -> None:
-    """Every path cleans up the helper task before exit while sibling tasks keep running."""
-    stall_gate = anyio.Event()
-    renew_entered = anyio.Event()
+    """No helper task outlives `hold()` and `_held_lease_ids` empties on every exit path."""
+    clock = _FakeHoldClock(
+        auto_advance=path in {"renew-408-exhausted", "renew-attempt-timeout-exhausted"},
+    )
+    renew_started = anyio.Event()
+    stalled_gate = anyio.Event()
+
+    async def _renew_side_effect(_request: httpx2.Request) -> httpx2.Response:
+        if path == "renew-409":
+            return httpx2.Response(
+                HTTPStatus.CONFLICT,
+                json=_refusal_json("lease_not_active", "expired"),
+            )
+        if path == "renew-408-exhausted":
+            return httpx2.Response(
+                HTTPStatus.REQUEST_TIMEOUT,
+                json=_refusal_json("request_timeout", "busy"),
+            )
+        if path in {"renew-attempt-timeout-exhausted", "normal-cancels-inflight-renew"}:
+            renew_started.set()
+            await stalled_gate.wait()
+        return httpx2.Response(
+            HTTPStatus.OK,
+            json={"expires_at": _ms(clock.wall_s + TTL_300_S)},
+        )
+
+    async def _release_side_effect(_request: httpx2.Request) -> httpx2.Response:
+        if path == "release-fails":
+            return httpx2.Response(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                json=_refusal_json("not_ready", "unavailable"),
+            )
+        if path == "release-timeout":
+            await stalled_gate.wait()
+        return httpx2.Response(HTTPStatus.OK, json=_release_json())
+
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(side_effect=_renew_side_effect)
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").mock(
+        side_effect=_release_side_effect,
+    )
+    watchdog = _Watchdog()
     body_gate = anyio.Event()
-    sibling_stop = anyio.Event()
-    _configure_path_routes(
-        respx2_cancel_router,
-        path,
-        stall_gate=stall_gate,
-        renew_entered=renew_entered,
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(body_gate, renew_started, stalled_gate), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                attempt_to = TINY_TIMEOUT_S if path == "renew-attempt-timeout-exhausted" else 10.0
+                release_to = TINY_TIMEOUT_S if path == "release-timeout" else 5.0
+                configure_hold_timing(
+                    client,
+                    clock.timing(
+                        renew_attempt_timeout=attempt_to,
+                        release_timeout=release_to,
+                    ),
+                )
+                initial_ttl = (
+                    -1.0
+                    if path == "renew-attempt-timeout-exhausted"
+                    else (4.0 if path == "renew-408-exhausted" else TTL_300_S)
+                )
+                batch = await _acquire_batch(
+                    client,
+                    hold_router,
+                    expires_at=_ms(BASE_WALL_S + initial_ttl),
+                )
+                tasks_before = len(anyio.get_running_tasks())
+                driver = _HoldDriver(batch=batch, clock=clock, tg=tg, body_gate=body_gate)
+                await _run_outlives_path(path, driver, renew_started)
+                assert len(anyio.get_running_tasks()) == tasks_before
+                assert get_held_lease_ids(client) == frozenset()
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+
+
+# ---------------------------------------------------------------------------
+# Criterion 9: Live pull continuation, unfenced pull workaround, hold() entry checks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["batch", "lease"])
+async def test_live_batch_and_lease_pull_appends_records_and_refreshes_expiry(
+    hold_router: respx2.MockRouter,
+    kind: str,
+) -> None:
+    """`pull(limit)` on live `Batch`/`Lease` appends records, advances `expires_at`, handles 0."""
+    initial_exp = _ms(BASE_WALL_S + 100.0)
+    second_exp = _ms(BASE_WALL_S + 200.0)
+    third_exp = _ms(BASE_WALL_S + 250.0)
+    pull_responses = [
+        httpx2.Response(
+            HTTPStatus.OK,
+            json=_batch_json(
+                expires_at=second_exp,
+                records=[_pulled_record_payload(RECORD_KEY_2, 2)],
+            ),
+        ),
+        httpx2.Response(
+            HTTPStatus.OK,
+            json=_batch_json(expires_at=third_exp, records=[]),
+        ),
+    ]
+    if kind == "batch":
+        pull_responses.insert(
+            0,
+            httpx2.Response(HTTPStatus.OK, json=_batch_json(expires_at=initial_exp)),
+        )
+    else:
+        hold_router.get(f"{BASE_URL}/consumers/{CONSUMER_ID}/lease").respond(
+            HTTPStatus.OK,
+            json=_lease_json(expires_at=initial_exp),
+        )
+    pull_route = hold_router.post(f"{BASE_URL}/consumers/{CONSUMER_ID}/pull").mock(
+        side_effect=pull_responses,
     )
 
-    fake_sleep = _FakeSleep()
-    if path == "renew_sleep_raises_fatal":
-        fake_sleep.fail_on(0, RuntimeError("sleep boom"), sync=False)
+    async with PachinkoClient(BASE_URL) as client:
+        if kind == "batch":
+            obj: Batch | Lease = await client.acquire_lease(CONSUMER_ID, 1)  # type: ignore[assignment]
+            assert isinstance(obj, Batch)
+        else:
+            fetched = await client.get_lease(CONSUMER_ID)
+            assert isinstance(fetched, Lease)
+            obj = fetched
 
-    # Tiny real timeouts only where `move_on_after` must fire promptly in the matrix.
-    policy = LeaseHoldPolicy(
-        renew_attempt_timeout=(
-            TINY_TIMEOUT_SECONDS if path == "renew_attempt_timeout_exhausted" else 10.0
+        more = await obj.pull(5)
+        assert len(more) == 1
+        assert obj.expires_at == second_exp
+        if kind == "batch":
+            assert more == (PulledRecord(record_key=RECORD_KEY_2, rank=2, payload=b"payload"),)
+            assert obj.records == (
+                PulledRecord(record_key=RECORD_KEY_1, rank=1, payload=b"payload"),
+                PulledRecord(record_key=RECORD_KEY_2, rank=2, payload=b"payload"),
+            )
+        else:
+            assert more == (
+                HeldRecord(
+                    record_key=RECORD_KEY_2,
+                    rank=2,
+                    payload=b"payload",
+                    mark=Mark.UNSETTLED,
+                ),
+            )
+            assert obj.records == (
+                HeldRecord(
+                    record_key=RECORD_KEY_1,
+                    rank=1,
+                    payload=b"payload",
+                    mark=Mark.UNSETTLED,
+                ),
+                HeldRecord(
+                    record_key=RECORD_KEY_2,
+                    rank=2,
+                    payload=b"payload",
+                    mark=Mark.UNSETTLED,
+                ),
+            )
+        assert more[0] in obj.records
+
+        # limit=0 continuation returns empty tuple and still advances expires_at.
+        empty_more = await obj.pull(0)
+        assert empty_more == ()
+        assert obj.expires_at == third_exp
+
+    expected_calls = THREE_CALLS if kind == "batch" else TWO_CALLS
+    assert pull_route.call_count == expected_calls
+
+
+def _assert_unwanted_release_notes(err: LeaseLostError, outcome: str) -> None:
+    """Assert `LeaseLostError` attributes and unwanted-lease release notes."""
+    assert err.lease_id == LeaseId(LEASE_V7)
+    assert err.consumer_id == CONSUMER_ID
+    assert isinstance(err.cause, LeaseNotActiveError)
+    assert err.cause.status_code == HTTPStatus.CONFLICT
+    assert err.cause.code == "lease_not_active"
+    assert err.__cause__ is err.cause
+    notes = getattr(err, "__notes__", [])
+    if outcome == "ok":
+        assert notes == []
+    elif outcome == "fails":
+        assert len(notes) == 1
+        assert LEASE_V7_ALT in notes[0]
+        assert "LeaseReleaseError" in notes[0]
+        assert "(NotReadyError)" in notes[0]
+    else:
+        assert len(notes) == 1
+        assert LEASE_V7_ALT in notes[0]
+        assert "timed out" in notes[0]
+
+
+@pytest.mark.parametrize("kind", ["batch", "lease"])
+@pytest.mark.parametrize("unwanted_release_outcome", ["ok", "fails", "times-out"])
+async def test_live_pull_different_lease_id_releases_unwanted_lease_and_raises_lease_lost(
+    hold_router: respx2.MockRouter,
+    kind: str,
+    unwanted_release_outcome: str,
+) -> None:
+    """Different `lease_id` releases unwanted lease (shielded, bounded) -> `LeaseLostError`."""
+    clock = _FakeHoldClock()
+    initial_exp = _ms(BASE_WALL_S + TTL_300_S)
+    stalled_gate = anyio.Event()
+    unwanted_release_attempts = 0
+
+    async def _unwanted_release(_request: httpx2.Request) -> httpx2.Response:
+        nonlocal unwanted_release_attempts
+        unwanted_release_attempts += 1
+        if unwanted_release_outcome == "fails":
+            return httpx2.Response(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                json=_refusal_json("not_ready", "unwanted release refused"),
+            )
+        if unwanted_release_outcome == "times-out":
+            await stalled_gate.wait()
+        return httpx2.Response(HTTPStatus.OK, json=_release_json(lease_id=LEASE_V7_ALT))
+
+    pull_responses = [
+        httpx2.Response(
+            HTTPStatus.OK,
+            json=_batch_json(
+                lease_id=LEASE_V7_ALT,
+                expires_at=_ms(BASE_WALL_S + 900.0),
+                records=[_pulled_record_payload(RECORD_KEY_2, 2)],
+            ),
         ),
-        renew_retry_delays=(
-            (0.0,) if path in {"renew_retries_exhausted", "renew_408_exhausted"} else ()
-        ),
-        release_timeout=TINY_TIMEOUT_SECONDS if path == "release_timeout" else 5.0,
-        sleep=fake_sleep,
+    ]
+    if kind == "batch":
+        pull_responses.insert(
+            0,
+            httpx2.Response(HTTPStatus.OK, json=_batch_json(expires_at=initial_exp)),
+        )
+    else:
+        hold_router.get(f"{BASE_URL}/consumers/{CONSUMER_ID}/lease").respond(
+            HTTPStatus.OK,
+            json=_lease_json(expires_at=initial_exp),
+        )
+    hold_router.post(f"{BASE_URL}/consumers/{CONSUMER_ID}/pull").mock(
+        side_effect=pull_responses,
     )
-    supplied = httpx2.AsyncClient() if path == "renew_client_closed_fatal" else None
-    sibling_ticks = 0
-    during_extra_tasks = 0
+    unwanted_rel_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7_ALT}/release").mock(
+        side_effect=_unwanted_release,
+    )
+    orig_rel_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(lease_id=LEASE_V7),
+    )
+    watchdog = _Watchdog()
 
-    try:
-        async with (
-            _watchdog(
-                fake_sleep=fake_sleep,
-                events=[stall_gate, renew_entered, body_gate, sibling_stop],
-            ) as wd,
-            PachinkoClient(BASE_URL, http_client=supplied) as client,
-            anyio.create_task_group() as tg,
-        ):
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(stalled_gate,), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                release_to = TINY_TIMEOUT_S if unwanted_release_outcome == "times-out" else 5.0
+                configure_hold_timing(client, clock.timing(release_timeout=release_to))
+                raw: object = (
+                    await client.acquire_lease(CONSUMER_ID, 1)
+                    if kind == "batch"
+                    else await client.get_lease(CONSUMER_ID)
+                )
+                assert isinstance(raw, (Batch, Lease))
+                obj = raw
+                orig_records = obj.records
+                with pytest.raises(LeaseLostError) as exc_info:
+                    async with obj.hold():
+                        await obj.pull(5)
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert obj.records == orig_records
+    assert obj.expires_at == initial_exp
+    assert obj.release_result is None
+    assert unwanted_release_attempts == 1
+    if unwanted_release_outcome != "times-out":
+        assert unwanted_rel_route.call_count == 1
+    assert orig_rel_route.call_count == 0
+    _assert_unwanted_release_notes(exc_info.value, unwanted_release_outcome)
+
+
+@pytest.mark.parametrize("kind", ["batch", "lease"])
+async def test_live_pull_no_pocket_marks_ended_and_raises_lease_lost_with_no_release(
+    hold_router: respx2.MockRouter,
+    kind: str,
+) -> None:
+    """`no_pocket` on `lease.pull()` marks ended, sends 0 releases, and raises `LeaseLostError`."""
+    clock = _FakeHoldClock()
+    initial_exp = _ms(BASE_WALL_S + TTL_300_S)
+    pull_responses = [httpx2.Response(HTTPStatus.OK, json={"outcome": "no_pocket"})]
+    if kind == "batch":
+        pull_responses.insert(
+            0,
+            httpx2.Response(HTTPStatus.OK, json=_batch_json(expires_at=initial_exp)),
+        )
+    else:
+        hold_router.get(f"{BASE_URL}/consumers/{CONSUMER_ID}/lease").respond(
+            HTTPStatus.OK,
+            json=_lease_json(expires_at=initial_exp),
+        )
+    hold_router.post(f"{BASE_URL}/consumers/{CONSUMER_ID}/pull").mock(
+        side_effect=pull_responses,
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        if kind == "batch":
+            raw = await client.acquire_lease(CONSUMER_ID, 1)
+            assert isinstance(raw, Batch)
+            obj: Batch | Lease = raw
+        else:
+            raw_lease = await client.get_lease(CONSUMER_ID)
+            assert isinstance(raw_lease, Lease)
+            obj = raw_lease
+
+        orig_records = obj.records
+        with pytest.raises(LeaseLostError) as exc_info:
+            async with obj.hold():
+                await obj.pull(5)
+
+        # Confirmed end blocks subsequent pull/release/hold before hitting the wire.
+        with pytest.raises(InvalidArgumentError):
+            await obj.pull(1)
+        with pytest.raises(InvalidArgumentError):
+            async with obj.hold():
+                pytest.fail("body must not run on ended lease")
+
+    err = exc_info.value
+    assert isinstance(err.cause, LeaseNotActiveError)
+    assert err.cause.status_code == HTTPStatus.CONFLICT
+    assert err.cause.code == "lease_not_active"
+    assert err.__cause__ is err.cause
+    assert obj.records == orig_records
+    assert obj.expires_at == initial_exp
+    assert obj.release_result is None
+    assert release_route.call_count == 0
+
+
+@pytest.mark.parametrize("kind", ["batch", "lease"])
+async def test_live_pull_on_released_or_ended_lease_raises_invalid_argument_before_wire(
+    hold_router: respx2.MockRouter,
+    kind: str,
+) -> None:
+    """`pull()` on a released or proven-ended object raises `InvalidArgumentError` pre-wire."""
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/ack").respond(
+        HTTPStatus.CONFLICT,
+        json=_refusal_json("lease_not_active", "ended"),
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        obj1 = await _acquire_live_object(
+            client,
+            hold_router,
+            kind=kind,
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        await obj1.release()
+        calls_before = len(hold_router.calls)
+        with pytest.raises(InvalidArgumentError):
+            await obj1.pull(5)
+        assert len(hold_router.calls) == calls_before
+
+        obj2 = await _acquire_live_object(
+            client,
+            hold_router,
+            kind=kind,
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        with pytest.raises(LeaseNotActiveError):
+            await obj2.ack(obj2.records[0])  # type: ignore[arg-type]
+        calls_before = len(hold_router.calls)
+        with pytest.raises(InvalidArgumentError):
+            await obj2.pull(5)
+        assert len(hold_router.calls) == calls_before
+
+
+@pytest.mark.parametrize("kind", ["batch", "lease"])
+async def test_live_pull_same_lease_mismatched_pocket_key_raises_protocol_error(
+    hold_router: respx2.MockRouter,
+    kind: str,
+) -> None:
+    """Same `lease_id` with a mismatched `pocket_key` fails closed with `ProtocolError`."""
+    initial_exp = _ms(BASE_WALL_S + TTL_300_S)
+    pull_responses = [
+        httpx2.Response(
+            HTTPStatus.OK,
+            json=_batch_json(
+                lease_id=LEASE_V7,
+                pocket_key="wrong-pocket",
+                expires_at=_ms(BASE_WALL_S + 600.0),
+                records=[_pulled_record_payload(RECORD_KEY_2, 2)],
+            ),
+        ),
+    ]
+    if kind == "batch":
+        pull_responses.insert(
+            0,
+            httpx2.Response(HTTPStatus.OK, json=_batch_json(expires_at=initial_exp)),
+        )
+    else:
+        hold_router.get(f"{BASE_URL}/consumers/{CONSUMER_ID}/lease").respond(
+            HTTPStatus.OK,
+            json=_lease_json(expires_at=initial_exp),
+        )
+    hold_router.post(f"{BASE_URL}/consumers/{CONSUMER_ID}/pull").mock(
+        side_effect=pull_responses,
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        if kind == "batch":
+            raw = await client.acquire_lease(CONSUMER_ID, 1)
+            assert isinstance(raw, Batch)
+            obj: Batch | Lease = raw
+        else:
+            raw_lease = await client.get_lease(CONSUMER_ID)
+            assert isinstance(raw_lease, Lease)
+            obj = raw_lease
+
+        orig_records = obj.records
+        with pytest.raises(ProtocolError) as exc_info:
+            await obj.pull(5)
+
+    assert exc_info.value.status_code == HTTPStatus.OK
+    assert "pocket_key" in str(exc_info.value)
+    assert obj.records == orig_records
+    assert obj.expires_at == initial_exp
+
+
+async def test_hold_rejects_reentry_duplicate_lease_id_already_released_ended_unbound_and_closed(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """`hold()` raises nothing; `__aenter__` rejects unbound, closed, released, ended, dup."""
+    clock = _FakeHoldClock()
+    unbound = Batch(
+        lease_id=LeaseId(LEASE_V7),
+        consumer_id=CONSUMER_ID,
+        pocket_key=POCKET_KEY,
+        expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        records=(),
+    )
+    # Calling hold() itself raises nothing; error comes from __aenter__.
+    unbound_cm = unbound.hold()
+    with pytest.raises(InvalidArgumentError) as unbound_exc:
+        async with unbound_cm:
+            pytest.fail("unbound hold must fail in __aenter__")
+    assert error_view(unbound_exc.value) == snapshot("""\
+raised| InvalidArgumentError: Batch is not bound to a PachinkoClient; obtain one from
+...|  PachinkoClient.acquire_lease() or PachinkoClient.get_lease().
+cause| None
+""")
+
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        second_obj_same_id = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="lease",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+
+        async with batch.hold():
+            # Re-entry on same object raises InvalidArgumentError.
+            reentry_cm = batch.hold()
+            with pytest.raises(InvalidArgumentError) as reentry_exc:
+                async with reentry_cm:
+                    pytest.fail("re-entry must fail")
+            assert error_view(reentry_exc.value) == snapshot("""\
+raised| InvalidArgumentError: Cannot re-enter hold() while this lease is already held.
+cause| None
+""")
+
+            # Second object for same lease_id on same client raises InvalidArgumentError.
+            dup_cm = second_obj_same_id.hold()
+            with pytest.raises(InvalidArgumentError) as dup_exc:
+                async with dup_cm:
+                    pytest.fail("duplicate lease_id must fail")
+            assert error_view(dup_exc.value) == snapshot("""\
+raised| InvalidArgumentError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab is already held on
+...|  this PachinkoClient.
+cause| None
+""")
+
+        # After normal exit release, re-holding released batch raises InvalidArgumentError.
+        released_cm = batch.hold()
+        with pytest.raises(InvalidArgumentError) as released_exc:
+            async with released_cm:
+                pytest.fail("already released must fail")
+        assert error_view(released_exc.value) == snapshot("""\
+raised| InvalidArgumentError: Cannot enter hold() on a lease that has already been released.
+cause| None
+""")
+
+    # After client exit, entering hold() on a live object raises ClientClosedError.
+    closed_cm = second_obj_same_id.hold()
+    with pytest.raises(ClientClosedError) as closed_exc:
+        async with closed_cm:
+            pytest.fail("closed client must fail")
+    assert error_view(closed_exc.value) == snapshot("""\
+raised| ClientClosedError: PachinkoClient must be entered as an async context manager and not
+...|  closed.
+cause| None
+""")
+
+
+# ---------------------------------------------------------------------------
+# Criterion 10: Delegated live methods, explicit 409/403 inside hold(), check order, eq/repr
+# ---------------------------------------------------------------------------
+
+
+class _HostileEqObject:
+    """Object whose `__eq__` explodes if membership is checked before `isinstance`."""
+
+    def __eq__(self, _other: object) -> bool:
+        msg = "__eq__ must not be called before isinstance check"
+        raise AssertionError(msg)
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize("kind", ["batch", "lease"])
+async def test_live_batch_and_lease_delegated_methods_and_expiry_updates(
+    hold_router: respx2.MockRouter,
+    kind: str,
+) -> None:
+    """`ack`/`nack`/`renew`/`release` delegate wire bodies, update `expires_at`, guard type."""
+    exp0 = _ms(BASE_WALL_S + 100.0)
+    exp1 = _ms(BASE_WALL_S + 120.0)
+    exp2 = _ms(BASE_WALL_S + 110.0)  # stale lower expiry -> rising-only keeps exp1
+    exp3 = _ms(BASE_WALL_S + 150.0)
+
+    ack_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/ack").respond(
+        HTTPStatus.OK,
+        json={"expires_at": exp1},
+    )
+    nack_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/nack").respond(
+        HTTPStatus.OK,
+        json={"expires_at": exp2},
+    )
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").respond(
+        HTTPStatus.OK,
+        json={"expires_at": exp3},
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(pocket="queued"),
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        if kind == "batch":
+            hold_router.post(f"{BASE_URL}/consumers/{CONSUMER_ID}/pull").respond(
+                HTTPStatus.OK,
+                json=_batch_json(
+                    expires_at=exp0,
+                    records=[
+                        _pulled_record_payload(RECORD_KEY_1, 1),
+                        _pulled_record_payload(RECORD_KEY_2, 2),
+                    ],
+                ),
+            )
+            raw = await client.acquire_lease(CONSUMER_ID, 2)
+            assert isinstance(raw, Batch)
+            obj: Batch | Lease = raw
+        else:
+            hold_router.get(f"{BASE_URL}/consumers/{CONSUMER_ID}/lease").respond(
+                HTTPStatus.OK,
+                json=_lease_json(
+                    expires_at=exp0,
+                    records=[
+                        _held_record_payload(RECORD_KEY_1, 1, "unsettled"),
+                        _held_record_payload(RECORD_KEY_2, 2, "unsettled"),
+                    ],
+                ),
+            )
+            raw_lease = await client.get_lease(CONSUMER_ID)
+            assert isinstance(raw_lease, Lease)
+            obj = raw_lease
+
+        # isinstance runs BEFORE membership: hostile __eq__ and wrong record type fail cleanly.
+        with pytest.raises(InvalidArgumentError):
+            await obj.ack(_HostileEqObject())  # type: ignore[arg-type]
+        with pytest.raises(InvalidArgumentError):
+            await obj.nack(_HostileEqObject())  # type: ignore[arg-type]
+        foreign_rec = (
+            PulledRecord(record_key="not-held", rank=1, payload=b"x")
+            if kind == "batch"
+            else HeldRecord(
+                record_key="not-held",
+                rank=1,
+                payload=b"x",
+                mark=Mark.UNSETTLED,
+            )
+        )
+        with pytest.raises(InvalidArgumentError):
+            await obj.ack(foreign_rec)  # type: ignore[arg-type]
+
+        ack_res = await obj.ack(obj.records[0])  # type: ignore[arg-type]
+        assert ack_res == MarkResult(expires_at=exp1)
+        assert obj.expires_at == exp1
+        assert json.loads(ack_route.calls[0].request.content) == {
+            "consumer_id": CONSUMER_ID,
+            "record_key": RECORD_KEY_1,
+        }
+
+        nack_res = await obj.nack(obj.records[1])  # type: ignore[arg-type]
+        assert nack_res == MarkResult(expires_at=exp2)
+        assert obj.expires_at == exp1  # rising-only!
+        assert json.loads(nack_route.calls[0].request.content) == {
+            "consumer_id": CONSUMER_ID,
+            "record_key": RECORD_KEY_2,
+        }
+
+        # Existing HeldRecord snapshots in Lease.records are NEVER mutated in place.
+        if isinstance(obj, Lease):
+            assert obj.records[0].mark is Mark.UNSETTLED
+            assert obj.records[1].mark is Mark.UNSETTLED
+
+        renew_res = await obj.renew()
+        assert renew_res == RenewResult(expires_at=exp3)
+        assert obj.expires_at == exp3
+        assert renew_route.call_count == 1
+
+        rel_res = await obj.release()
+        assert rel_res == ReleaseResult(pocket=PocketFate.QUEUED, lease_id=LeaseId(LEASE_V7))
+        assert obj.release_result == rel_res
+        assert release_route.call_count == 1
+
+
+async def _call_explicit_action(batch: Batch, action: str) -> None:
+    """Invoke one explicit live method on `batch`."""
+    if action == "ack":
+        await batch.ack(batch.records[0])
+    elif action == "nack":
+        await batch.nack(batch.records[0])
+    elif action == "renew":
+        await batch.renew()
+    elif action == "release":
+        await batch.release()
+    else:
+        await batch.pull(1)
+
+
+@pytest.mark.parametrize("action", ["ack", "nack", "renew", "release", "pull"])
+@pytest.mark.parametrize(
+    ("status_code", "refusal_code", "expected_cls"),
+    [
+        pytest.param(
+            HTTPStatus.CONFLICT,
+            "lease_not_active",
+            LeaseNotActiveError,
+            id="409-lease-not-active",
+        ),
+        pytest.param(
+            HTTPStatus.FORBIDDEN,
+            "lease_not_yours",
+            LeaseNotYoursError,
+            id="403-lease-not-yours",
+        ),
+    ],
+)
+async def test_explicit_live_actions_409_403_inside_hold_mark_ended_skip_exit_release_and_raise_refusal(  # noqa: E501 -- exact rework test-plan name
+    hold_router: respx2.MockRouter,
+    action: str,
+    status_code: HTTPStatus,
+    refusal_code: str,
+    expected_cls: type[Exception],
+) -> None:
+    """Explicit 409/403 inside `hold()` marks ended, skips exit release, raises refusal."""
+    clock = _FakeHoldClock()
+    refusal_resp = httpx2.Response(status_code, json=_refusal_json(refusal_code, "ended"))
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/ack").respond(
+        status_code,
+        json=_refusal_json(refusal_code, "ended"),
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/nack").respond(
+        status_code,
+        json=_refusal_json(refusal_code, "ended"),
+    )
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").respond(
+        status_code,
+        json=_refusal_json(refusal_code, "ended"),
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        status_code,
+        json=_refusal_json(refusal_code, "ended"),
+    )
+    pull_responses: list[httpx2.Response] = [
+        httpx2.Response(
+            HTTPStatus.OK,
+            json=_batch_json(expires_at=_ms(BASE_WALL_S + TTL_300_S)),
+        ),
+    ]
+    if action == "pull":
+        pull_responses.append(refusal_resp)
+    hold_router.post(f"{BASE_URL}/consumers/{CONSUMER_ID}/pull").mock(
+        side_effect=pull_responses,
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+        raw = await client.acquire_lease(CONSUMER_ID, 1)
+        assert isinstance(raw, Batch)
+
+        # Body catches the refusal and returns normally -> hold() exits normally, release skipped!
+        async with raw.hold():
+            await clock.wait_started(1)
+            with pytest.raises(expected_cls):
+                await _call_explicit_action(raw, action)
+            # Advance virtual clock: background renewal stopped cleanly and never cancels body.
+            clock.advance(500.0)
+            await anyio.lowlevel.checkpoint()
+
+        assert raw.release_result is None
+        expected_rel_calls = 1 if action == "release" else 0
+        expected_renew_calls = 1 if action == "renew" else 0
+        assert release_route.call_count == expected_rel_calls
+        assert renew_route.call_count == expected_renew_calls
+
+        # Subsequent hold(), pull(), and release() are all blocked before wire.
+        calls_before = len(hold_router.calls)
+        with pytest.raises(InvalidArgumentError):
+            async with raw.hold():
+                pytest.fail("must not enter hold on ended batch")
+        with pytest.raises(InvalidArgumentError):
+            await raw.pull(1)
+        with pytest.raises(InvalidArgumentError):
+            await raw.release()
+        assert len(hold_router.calls) == calls_before
+
+
+async def test_live_methods_check_order_unbound_then_closed_then_args_and_state(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Live methods check (1) unbound, (2) closed client, (3) arguments/state in order."""
+    rec = PulledRecord(record_key=RECORD_KEY_1, rank=1, payload=b"x")
+    unbound = Batch(
+        lease_id=LeaseId(LEASE_V7),
+        consumer_id=CONSUMER_ID,
+        pocket_key=POCKET_KEY,
+        expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        records=(rec,),
+    )
+    # 1. Unbound ALWAYS raises InvalidArgumentError first (even with bad args).
+    with pytest.raises(InvalidArgumentError):
+        await unbound.ack("bad")  # type: ignore[arg-type]
+    with pytest.raises(InvalidArgumentError):
+        await unbound.nack("bad")  # type: ignore[arg-type]
+    with pytest.raises(InvalidArgumentError):
+        await unbound.renew()
+    with pytest.raises(InvalidArgumentError):
+        await unbound.release()
+    with pytest.raises(InvalidArgumentError):
+        await unbound.pull(-1)
+    with pytest.raises(InvalidArgumentError):
+        async with unbound.hold():
+            pytest.fail("unbound hold must fail")
+
+    # 2. Bound object on closed client raises ClientClosedError before args or released state.
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    async with PachinkoClient(BASE_URL) as client:
+        batch = await _acquire_live_object(
+            client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        await batch.release()
+
+    with pytest.raises(ClientClosedError):
+        await batch.ack("bad")  # type: ignore[arg-type]
+    with pytest.raises(ClientClosedError):
+        await batch.nack("bad")  # type: ignore[arg-type]
+    with pytest.raises(ClientClosedError):
+        await batch.renew()
+    with pytest.raises(ClientClosedError):
+        await batch.release()
+    with pytest.raises(ClientClosedError):
+        await batch.pull(-1)
+    with pytest.raises(ClientClosedError):
+        async with batch.hold():
+            pytest.fail("closed client must raise ClientClosedError before released state")
+
+    # 3. Bound object on open client checks argument/state errors -> InvalidArgumentError.
+    async with PachinkoClient(BASE_URL) as open_client:
+        open_batch = await _acquire_live_object(
+            open_client,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        with pytest.raises(InvalidArgumentError):
+            await open_batch.pull(-1)
+        bool_limit: int = True
+        with pytest.raises(InvalidArgumentError):
+            await open_batch.pull(bool_limit)
+
+
+async def test_live_batch_and_lease_equality_repr_before_and_after_live_updates(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """Equality and `repr` cover the 6 data fields before & after live updates; unhashable."""
+    exp0 = _ms(BASE_WALL_S + 100.0)
+    exp1 = _ms(BASE_WALL_S + 200.0)
+    exp2 = _ms(BASE_WALL_S + 300.0)
+
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/ack").respond(
+        HTTPStatus.OK,
+        json={"expires_at": exp1},
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(pocket="idle"),
+    )
+    hold_router.post(f"{BASE_URL}/consumers/{CONSUMER_ID}/pull").mock(
+        side_effect=[
+            httpx2.Response(HTTPStatus.OK, json=_batch_json(expires_at=exp0)),
+            httpx2.Response(
+                HTTPStatus.OK,
+                json=_batch_json(
+                    expires_at=exp2,
+                    records=[_pulled_record_payload(RECORD_KEY_2, 2)],
+                ),
+            ),
+        ],
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        raw = await client.acquire_lease(CONSUMER_ID, 1)
+        assert isinstance(raw, Batch)
+
+        # Before updates: live Batch equals an unbound Batch with identical 6 fields.
+        value_before = Batch(
+            lease_id=LeaseId(LEASE_V7),
+            consumer_id=CONSUMER_ID,
+            pocket_key=POCKET_KEY,
+            expires_at=exp0,
+            records=(PulledRecord(record_key=RECORD_KEY_1, rank=1, payload=b"payload"),),
+        )
+        assert raw == value_before
+        assert repr(raw) == repr(value_before)
+        assert "_ops" not in repr(raw)
+        assert "_live" not in repr(raw)
+        assert Batch.__hash__ is None
+        assert Lease.__hash__ is None
+
+        # Batch and Lease are never equal even with identical empty records.
+        empty_batch = Batch(
+            lease_id=LeaseId(LEASE_V7),
+            consumer_id=CONSUMER_ID,
+            pocket_key=POCKET_KEY,
+            expires_at=exp0,
+            records=(),
+        )
+        empty_lease = Lease(
+            lease_id=LeaseId(LEASE_V7),
+            consumer_id=CONSUMER_ID,
+            pocket_key=POCKET_KEY,
+            expires_at=exp0,
+            records=(),
+        )
+        assert empty_batch != empty_lease
+
+        # After live ack(), pull(), and release(): equality & repr reflect the updated data fields.
+        await raw.ack(raw.records[0])
+        assert raw != value_before
+        assert raw.expires_at == exp1
+
+        await raw.pull(1)
+        assert raw.expires_at == exp2
+        assert len(raw.records) == TWO_CALLS
+
+        rel = await raw.release()
+        value_after = Batch(
+            lease_id=LeaseId(LEASE_V7),
+            consumer_id=CONSUMER_ID,
+            pocket_key=POCKET_KEY,
+            expires_at=exp2,
+            records=(
+                PulledRecord(record_key=RECORD_KEY_1, rank=1, payload=b"payload"),
+                PulledRecord(record_key=RECORD_KEY_2, rank=2, payload=b"payload"),
+            ),
+            release_result=rel,
+        )
+        assert raw == value_after
+        assert repr(raw) == repr(value_after)
+
+        def _mutate(target: object, attr: str, val: object) -> None:
+            setattr(target, attr, val)
+
+        with pytest.raises(FrozenInstanceError):
+            _mutate(raw, "expires_at", 0)
+        with pytest.raises(FrozenInstanceError):
+            _mutate(raw, "release_result", None)
+
+
+# ---------------------------------------------------------------------------
+# Criterion 11: Round 5 guarded cause class name, hostile causes, body notes, constructors
+# ---------------------------------------------------------------------------
+
+
+def _build_hostile_causes() -> list[tuple[str, Exception, str]]:
+    """Build every probed hostile cause paired with its expected safe class name."""
+
+    class _RaisingNameMeta(type):
+        @property
+        def __name__(cls) -> str:  # type: ignore[override]
+            msg = "metaclass __name__ exploded"
+            raise RuntimeError(msg)
+
+    class _MetaNameBoomError(Exception, metaclass=_RaisingNameMeta):
+        pass
+
+    class _HostileStrName(str):
+        __slots__ = ()
+
+        def __str__(self) -> str:
+            msg = "hostile __str__"
+            raise ValueError(msg)
+
+        def __format__(self, _spec: str) -> str:
+            msg = "hostile __format__"
+            raise ValueError(msg)
+
+        def __repr__(self) -> str:
+            msg = "hostile __repr__"
+            raise ValueError(msg)
+
+        def __len__(self) -> int:
+            msg = "hostile __len__"
+            raise ValueError(msg)
+
+        def isidentifier(self) -> bool:
+            msg = "hostile isidentifier"
+            raise ValueError(msg)
+
+    class _HostileStrClassNameError(Exception):
+        pass
+
+    _HostileStrClassNameError.__name__ = _HostileStrName("SafeLookingName")
+
+    class _NewlineNameError(Exception):
+        pass
+
+    _NewlineNameError.__name__ = "Bad\nName"
+
+    class _AnsiNameError(Exception):
+        pass
+
+    _AnsiNameError.__name__ = "\x1b[31mRedError\x1b[0m"
+
+    class _HugeNameError(Exception):
+        pass
+
+    _HugeNameError.__name__ = "A" * HUGE_NAME_LEN
+
+    class _BaseExcFormatError(Exception):
+        def __format__(self, _spec: str) -> str:
+            msg = "base exception format"
+            raise _AbortBaseException(msg)
+
+    return [
+        ("huge-int-value-error", ValueError(HUGE_UNPRINTABLE_INT), "ValueError"),
+        ("raising-metaclass-name", _MetaNameBoomError("boom"), "_MetaNameBoomError"),
+        ("hostile-str-subclass-name", _HostileStrClassNameError("boom"), "SafeLookingName"),
+        ("newline-in-name", _NewlineNameError("boom"), "<unnamed exception class>"),
+        ("ansi-escape-in-name", _AnsiNameError("boom"), "<unnamed exception class>"),
+        ("ten-million-char-name", _HugeNameError("boom"), "<unnamed exception class>"),
+        ("base-exc-format", _BaseExcFormatError("boom"), "_BaseExcFormatError"),
+    ]
+
+
+def test_safe_cause_class_name_rejects_hostile_causes_for_both_error_types() -> None:
+    """`_safe_cause_class_name` and both lease error types handle every hostile cause safely."""
+    lease_id = LeaseId(LEASE_V7)
+    for label, cause, expected_name in _build_hostile_causes():
+        safe = _safe_cause_class_name(cause)
+        assert type(safe) is str, label
+        assert safe == expected_name, label
+
+        lost = LeaseLostError(lease_id, CONSUMER_ID, cause)
+        assert lost.cause is cause
+        assert str(lost) == (
+            f"Lease {LEASE_V7} for consumer {CONSUMER_ID!r} was lost ({expected_name}); "
+            "see the cause attribute."
+        ), label
+
+        rel = LeaseReleaseError(lease_id, CONSUMER_ID, cause, timed_out=False)
+        assert rel.cause is cause
+        assert str(rel) == (
+            f"Exit release for lease {LEASE_V7} (consumer {CONSUMER_ID!r}) "
+            f"failed ({expected_name}); see the cause attribute."
+        ), label
+
+
+def test_safe_cause_class_name_rejects_hostile_str_subclass_and_fails_if_simplified_to_str() -> (
+    None
+):
+    """A `str`-subclass `__name__` raising in str/format/isidentifier is safe (Mutation 4)."""
+
+    class _ExplodingStr(str):
+        __slots__ = ()
+
+        def __str__(self) -> str:
+            msg = "simplified str(name) must fail here"
+            raise RuntimeError(msg)
+
+        def __format__(self, _spec: str) -> str:
+            msg = "simplified format must fail here"
+            raise RuntimeError(msg)
+
+        def isidentifier(self) -> bool:
+            msg = "simplified name.isidentifier() must fail here"
+            raise RuntimeError(msg)
+
+    class _CustomCauseError(Exception):
+        pass
+
+    _CustomCauseError.__name__ = _ExplodingStr("ExplodingStrCause")
+    cause = _CustomCauseError("secret")
+
+    # Mutation 4 (replacing `str.__str__(...)` with `str(...)`) raises RuntimeError right here.
+    safe_name = _safe_cause_class_name(cause)
+    assert type(safe_name) is str
+    assert safe_name == "ExplodingStrCause"
+
+    lost = LeaseLostError(LeaseId(LEASE_V7), CONSUMER_ID, cause)
+    assert "(ExplodingStrCause)" in str(lost)
+    rel = LeaseReleaseError(LeaseId(LEASE_V7), CONSUMER_ID, cause, timed_out=False)
+    assert "(ExplodingStrCause)" in str(rel)
+
+
+@pytest.mark.parametrize("case_index", range(7))
+async def test_hostile_cause_in_renew_and_exit_release_never_escapes_or_replaces_body_exc(
+    hold_router: respx2.MockRouter,
+    case_index: int,
+) -> None:
+    """Hostile causes in renew or release never escape into caller tg or replace `body_exc`."""
+    _label, cause, expected_name = _build_hostile_causes()[case_index]
+    clock = _FakeHoldClock()
+    sibling_finished = False
+
+    def _raise_hostile(_request: httpx2.Request) -> httpx2.Response:
+        raise cause
+
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(side_effect=_raise_hostile)
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+    body_gate = anyio.Event()
+
+    # (a) Hostile cause in background renew -> plain LeaseLostError, sibling task keeps running.
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(body_gate,), clock=clock)
+        try:
 
             async def _sibling() -> None:
-                nonlocal sibling_ticks
-                while not sibling_stop.is_set():
-                    sibling_ticks += 1
-                    await anyio.lowlevel.checkpoint()
+                nonlocal sibling_finished
+                await clock.step(1)
+                await anyio.lowlevel.checkpoint()
+                sibling_finished = True
 
             tg.start_soon(_sibling)
-            await anyio.lowlevel.checkpoint()
-            tasks_before = {task.id for task in anyio.get_running_tasks()}
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_live_object(
+                    client,
+                    hold_router,
+                    kind="batch",
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+                with pytest.raises(LeaseLostError) as lost_info:
+                    async with batch.hold():
+                        await body_gate.wait()
+        finally:
+            watchdog.stop()
 
-            def _record_during() -> None:
-                nonlocal during_extra_tasks
-                during_tasks = {task.id for task in anyio.get_running_tasks()}
-                during_extra_tasks = len(during_tasks - tasks_before)
+    assert not watchdog.fired
+    assert sibling_finished
+    assert lost_info.value.cause is cause
+    assert f"({expected_name})" in str(lost_info.value)
 
-            env = _CleanupEnv(
-                client=client,
-                supplied=supplied,
-                tg=tg,
-                fake_sleep=fake_sleep,
-                policy=policy,
-                body_gate=body_gate,
-                renew_entered=renew_entered,
-                on_active=_record_during,
+    # (b) Hostile cause in exit release while body raises RuntimeError -> RuntimeError wins + note.
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").mock(side_effect=_raise_hostile)
+    body_err = RuntimeError("caller body error")
+    async with PachinkoClient(BASE_URL) as client2:
+        configure_hold_timing(client2, _FakeHoldClock().timing())
+        batch2 = await _acquire_live_object(
+            client2,
+            hold_router,
+            kind="batch",
+            expires_at=_ms(BASE_WALL_S + TTL_300_S),
+        )
+        with pytest.raises(RuntimeError, match="caller body error") as body_info:
+            async with batch2.hold():
+                raise body_err
+
+    assert body_info.value is body_err
+    notes = getattr(body_info.value, "__notes__", [])
+    assert len(notes) == 1
+    assert "LeaseReleaseError" in notes[0]
+    assert f"({expected_name})" in notes[0]
+
+
+@pytest.mark.parametrize(
+    ("renew_mode", "expected_cause_name"),
+    [
+        pytest.param("409", "LeaseNotActiveError", id="lease-not-active"),
+        pytest.param("timeout", "TransportTimeoutError", id="transport-timeout"),
+    ],
+)
+async def test_body_exception_note_names_renew_cause_class_when_renewal_lost(
+    hold_router: respx2.MockRouter,
+    renew_mode: str,
+    expected_cause_name: str,
+) -> None:
+    """When body raises and renewal is lost (row 7), `body_exc.__notes__` names the cause class."""
+    clock = _FakeHoldClock(auto_advance=renew_mode == "timeout")
+    stalled_gate = anyio.Event()
+
+    async def _on_renew(_request: httpx2.Request) -> httpx2.Response:
+        if renew_mode == "409":
+            return httpx2.Response(
+                HTTPStatus.CONFLICT,
+                json=_refusal_json("lease_not_active", "expired"),
             )
-            await _drive_cleanup_path(path, env)
+        await stalled_gate.wait()
+        return httpx2.Response(HTTPStatus.OK, json={"expires_at": _ms(BASE_WALL_S + 600.0)})
 
-            # Immediately after hold_lease exits (while tg is still open), helper task is gone.
-            tasks_after = {task.id for task in anyio.get_running_tasks()}
-            calls_at_exit = respx2_cancel_router.calls.call_count
-            ticks_at_exit = sibling_ticks
-            await anyio.lowlevel.checkpoint()
-            await anyio.lowlevel.checkpoint()
-            ticks_after_exit = sibling_ticks
-            calls_after_exit = respx2_cancel_router.calls.call_count
-            sibling_stop.set()
-    finally:
-        if supplied is not None and not supplied.is_closed:
-            await supplied.aclose()
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(side_effect=_on_renew)
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+    body_gate = anyio.Event()
+    body_err = ValueError("body failed during loss")
 
-    assert not wd.fired
-    if path != "startup_aborted":
-        assert during_extra_tasks == 1
-    assert tasks_after == tasks_before
-    assert fake_sleep.active == 0
-    assert calls_after_exit == calls_at_exit
-    assert ticks_after_exit > ticks_at_exit
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(body_gate, stalled_gate), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(
+                    client,
+                    clock.timing(
+                        renew_attempt_timeout=TINY_TIMEOUT_S if renew_mode == "timeout" else 10.0,
+                    ),
+                )
+                initial_ttl = -1.0 if renew_mode == "timeout" else TTL_300_S
+                batch = await _acquire_live_object(
+                    client,
+                    hold_router,
+                    kind="batch",
+                    expires_at=_ms(BASE_WALL_S + initial_ttl),
+                )
+                if renew_mode == "409":
+
+                    async def _drive() -> None:
+                        await clock.step(1)
+
+                    tg.start_soon(_drive)
+
+                async def _run_body_err_during_loss() -> None:
+                    async with batch.hold():
+                        try:
+                            await body_gate.wait()
+                        finally:
+                            raise body_err
+
+                with pytest.raises(ValueError, match="body failed during loss") as exc_info:
+                    await _run_body_err_during_loss()
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert exc_info.value is body_err
+    notes = getattr(exc_info.value, "__notes__", [])
+    assert any("LeaseLostError" in note and f"({expected_cause_name})" in note for note in notes)
+
+
+def test_error_constructors_enforce_invariants_and_snapshots() -> None:
+    """`LeaseLostError` and `LeaseReleaseError` enforce spec invariants and format snapshots."""
+    lid = LeaseId(LEASE_V7)
+    with pytest.raises(InvalidArgumentError) as bad_lid:
+        LeaseLostError(LEASE_V7, CONSUMER_ID, RuntimeError("x"))  # type: ignore[arg-type]
+    assert error_view(bad_lid.value) == snapshot("""\
+raised| InvalidArgumentError: lease_id must be a LeaseId instance.
+cause| None
+""")
+
+    with pytest.raises(InvalidArgumentError):
+        LeaseLostError(lid, "", RuntimeError("x"))
+    with pytest.raises(InvalidArgumentError):
+        LeaseLostError(lid, CONSUMER_ID, "not-an-exception")  # type: ignore[arg-type]
+    with pytest.raises(InvalidArgumentError):
+        LeaseLostError(lid, CONSUMER_ID, _AbortBaseException("x"))  # type: ignore[arg-type]
+
+    with pytest.raises(InvalidArgumentError) as bad_timed_out_cause:
+        LeaseReleaseError(lid, CONSUMER_ID, RuntimeError("x"), timed_out=True)
+    assert error_view(bad_timed_out_cause.value) == snapshot("""\
+raised| InvalidArgumentError: cause must be None when timed_out is True.
+cause| None
+""")
+
+    with pytest.raises(InvalidArgumentError) as bad_non_timeout:
+        LeaseReleaseError(lid, CONSUMER_ID, None, timed_out=False)
+    assert error_view(bad_non_timeout.value) == snapshot("""\
+raised| InvalidArgumentError: cause must be an Exception instance when timed_out is False.
+cause| None
+""")
+
+    with pytest.raises(InvalidArgumentError):
+        LeaseReleaseError(lid, CONSUMER_ID, None, timed_out=1)  # type: ignore[arg-type]
+    with pytest.raises(InvalidArgumentError):
+        LeaseReleaseError(LEASE_V7, CONSUMER_ID, None, timed_out=True)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# Criterion 12: README target API example, CLI unchanged, docstrings
+# ---------------------------------------------------------------------------
+
+
+async def test_readme_target_api_example_runs_against_respx2(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """The exact Target API / README snippet runs verbatim against `respx2` on both backends."""
+    clock = _FakeHoldClock()
+    exp0 = _ms(BASE_WALL_S + TTL_300_S)
+    exp1 = _ms(BASE_WALL_S + 320.0)
+    exp2 = _ms(BASE_WALL_S + 340.0)
+    exp3 = _ms(BASE_WALL_S + 360.0)
+
+    hold_router.post(f"{BASE_URL}/consumers/c1/pull").mock(
+        side_effect=[
+            httpx2.Response(
+                HTTPStatus.OK,
+                json=_batch_json(
+                    expires_at=exp0,
+                    records=[_pulled_record_payload(RECORD_KEY_1, 1)],
+                ),
+            ),
+            httpx2.Response(
+                HTTPStatus.OK,
+                json=_batch_json(
+                    expires_at=exp2,
+                    records=[_pulled_record_payload(RECORD_KEY_2, 2)],
+                ),
+            ),
+        ],
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/ack").respond(
+        HTTPStatus.OK,
+        json={"expires_at": exp1},
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(pocket="idle"),
+    )
+    hold_router.get(f"{BASE_URL}/consumers/c1/lease").respond(
+        HTTPStatus.OK,
+        json=_lease_json(
+            lease_id=LEASE_V7_ALT,
+            expires_at=_ms(BASE_WALL_S + 0.5),
+        ),
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7_ALT}/renew").respond(
+        HTTPStatus.OK,
+        json={"expires_at": exp3},
+    )
+    hold_router.post(f"{BASE_URL}/leases/{LEASE_V7_ALT}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(lease_id=LEASE_V7_ALT, pocket="queued"),
+    )
+
+    fate: ReleaseResult | None = None
+    more: tuple[PulledRecord, ...] = ()
+    recovered_fate: ReleaseResult | None = None
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(client, clock.timing())
+
+        # Exact Target API flow 1: acquire_lease -> hold() -> ack -> pull(10) -> release_result.
+        result = await client.acquire_lease("c1", limit=10)
+        if isinstance(result, Batch):
+            try:
+                async with result.hold():
+                    for record in result.records:
+                        await result.ack(record)
+                    more = await result.pull(10)
+            except LeaseLostError:
+                pytest.fail("unexpected LeaseLostError")
+            except LeaseReleaseError:
+                pytest.fail("unexpected LeaseReleaseError")
+            else:
+                fate = result.release_result
+
+        # Exact Target API flow 2: get_lease -> hold() directly with no renew first.
+        lease = await client.get_lease("c1")
+        if lease is not None:
+            async with lease.hold():
+                await clock.wait_started(2)
+            recovered_fate = lease.release_result
+
+    assert len(more) == 1
+    assert fate == ReleaseResult(pocket=PocketFate.IDLE, lease_id=LeaseId(LEASE_V7))
+    assert recovered_fate == ReleaseResult(
+        pocket=PocketFate.QUEUED,
+        lease_id=LeaseId(LEASE_V7_ALT),
+    )
+
+
+def test_cli_pull_unchanged_and_no_hold_command() -> None:
+    """CLI keeps `pull` command (calling `acquire_lease`) and adds no `hold` command."""
+    runner = CliRunner()
+    help_result = runner.invoke(cli_app, ["--help"])
+    assert help_result.exit_code == 0
+    assert "pull" in help_result.stdout
+    assert "hold" not in help_result.stdout
+
+    bad = runner.invoke(cli_app, ["hold"])
+    assert bad.exit_code != 0
+
+
+def test_hold_and_acquire_lease_docstrings_document_clock_skew_and_recovery() -> None:
+    """Public docstrings document clock-skew limits, host suspend, and recovery guidance."""
+    acquire_doc = inspect.getdoc(PachinkoClient.acquire_lease) or ""
+    get_lease_doc = inspect.getdoc(PachinkoClient.get_lease) or ""
+    batch_doc = inspect.getdoc(Batch) or ""
+    lease_doc = inspect.getdoc(Lease) or ""
+    hold_doc = inspect.getdoc(Batch.hold) or ""
+    mark_doc = inspect.getdoc(MarkResult) or ""
+    renew_doc = inspect.getdoc(RenewResult) or ""
+
+    for token in (
+        "get_lease",
+        "hold()",
+        "ClientClosedError",
+        "LeaseLostError",
+        "LeaseReleaseError",
+        "anchored monotonic",
+        "host suspend",
+        "limit=0",
+        "T46",
+    ):
+        assert token in acquire_doc, f"missing {token!r} in acquire_lease docstring"
+    assert "hold_lease" not in acquire_doc
+
+    for name, raw_doc in (
+        ("Batch", batch_doc),
+        ("Lease", lease_doc),
+        ("Batch.hold", hold_doc),
+        ("PachinkoClient.acquire_lease", acquire_doc),
+    ):
+        normalized = " ".join(raw_doc.split())
+        assert "more than one TTL ahead" in normalized, f"missing ahead limit in {name}"
+        assert "more than one TTL behind" in normalized, f"missing behind limit in {name}"
+        assert "zero retries" in normalized, f"missing zero-retries caveat in {name}"
+
+    for name, raw_doc in (
+        ("Batch", batch_doc),
+        ("Lease", lease_doc),
+        ("PachinkoClient.acquire_lease", acquire_doc),
+        ("PachinkoClient.get_lease", get_lease_doc),
+        ("MarkResult", mark_doc),
+        ("RenewResult", renew_doc),
+    ):
+        normalized = " ".join(raw_doc.split())
+        assert "anchored monotonic" in normalized, f"missing anchored monotonic in {name}"
+        assert "host suspend" in normalized, f"missing host suspend in {name}"
+        assert "startup wall-clock error" in normalized, f"missing startup error in {name}"

@@ -3,10 +3,13 @@
 """Public timeout, probe, publish, pull, and lease result types for pachinko_client."""
 
 import math
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from http import HTTPStatus
-from typing import ClassVar, Generic, Literal, Protocol, TypeAlias, TypeVar
+from types import TracebackType
+from typing import ClassVar, Generic, Literal, NoReturn, Protocol, Self, TypeAlias, TypeVar
 
 import anyio
 
@@ -223,6 +226,47 @@ class RawPullReply:
     body_excerpt: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class LeaseHoldTarget:
+    """Internal bridge passed by `_LiveLeaseBase.hold()` to `_hold_lease.py`."""
+
+    lease_id: LeaseId
+    consumer_id: str
+    live: LeaseLiveState
+    get_expires_at: Callable[[], int]
+    update_expires_at: Callable[[int], None]
+    get_release_result: Callable[[], ReleaseResult | None]
+    store_release_result: Callable[[ReleaseResult], None]
+    mark_ended_on_service: Callable[[], None]
+
+
+_LiveLeaseT = TypeVar("_LiveLeaseT")
+
+
+class _UnboundHoldContextManager(AbstractAsyncContextManager[_LiveLeaseT]):
+    """Context manager returned by `hold()` on an unbound `Batch` or `Lease`."""
+
+    __slots__ = ("_type_name",)
+
+    def __init__(self, type_name: str) -> None:
+        self._type_name = type_name
+
+    async def __aenter__(self) -> NoReturn:
+        msg = (
+            f"{self._type_name} is not bound to a PachinkoClient; obtain one from "
+            "PachinkoClient.acquire_lease() or PachinkoClient.get_lease()."
+        )
+        raise InvalidArgumentError(msg)
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc_val, exc_tb
+
+
 class LeaseOperations(Protocol):
     """Private client operations bound to live `Batch` and `Lease` instances."""
 
@@ -274,6 +318,13 @@ class LeaseOperations(Protocol):
         unwanted_lease_id: LeaseId | None,
     ) -> tuple[PachinkoError, Exception]:
         """Release any unwanted lease (shielded, bounded) and build `LeaseLostError`."""
+
+    def hold(
+        self,
+        lease: _LiveLeaseT,
+        target: LeaseHoldTarget,
+    ) -> AbstractAsyncContextManager[_LiveLeaseT]:
+        """Return an async context manager holding `lease`."""
 
 
 _RecordT = TypeVar("_RecordT", PulledRecord, HeldRecord)
@@ -478,6 +529,40 @@ class _LiveLeaseBase(Generic[_RecordT]):
             unwanted_lease_id=unwanted_lease_id,
         )
         raise lost_error from cause
+
+    def _get_expires_at(self) -> int:
+        return self.expires_at
+
+    def _get_release_result(self) -> ReleaseResult | None:
+        return self.release_result
+
+    def hold(self) -> AbstractAsyncContextManager[Self]:
+        """Hold this lease with background renewal and shielded bounded exit release.
+
+        Calling `hold()` itself performs no I/O and raises nothing; all entry checks run in
+        `__aenter__`. Yields `self`.
+
+        `hold()` owns a scoped `anyio` task group so no helper task outlives the `async with`
+        block. It derives renewal timing from `expires_at` against the local wall clock
+        (renewing immediately when near or past expiry, so a recovered `Lease` from
+        `get_lease()` needs no manual `renew()` first). Two clock-skew limits apply: a service
+        clock more than one TTL ahead loses the lease, and one more than one TTL behind renews
+        once per second with zero retries.
+        """
+        ops = self._ops
+        if ops is None:
+            return _UnboundHoldContextManager(type(self).__name__)
+        target = LeaseHoldTarget(
+            lease_id=self.lease_id,
+            consumer_id=self.consumer_id,
+            live=self._live,
+            get_expires_at=self._get_expires_at,
+            update_expires_at=self._update_expires_at,
+            get_release_result=self._get_release_result,
+            store_release_result=self._store_release_result,
+            mark_ended_on_service=self._mark_ended_on_service,
+        )
+        return ops.hold(self, target)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
