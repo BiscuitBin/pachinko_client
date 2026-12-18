@@ -4,7 +4,7 @@
 
 import inspect
 import json
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import FrozenInstanceError, dataclass, field
 from http import HTTPStatus
 
@@ -4609,6 +4609,267 @@ async def test_live_pull_different_lease_id_unwanted_release_runs_shielded_under
         assert not probe.completed
         assert probe.cancelled
         _assert_unwanted_release_notes(raised_lost, "times-out")
+
+
+@dataclass(frozen=True, slots=True)
+class _HeldDifferentLeaseRoutes:
+    """Route handles for the CR1 two-live-objects different-lease pull test."""
+
+    pull_route: respx2.Route
+    first_release_route: respx2.Route
+    second_renew_route: respx2.Route
+    second_release_route: respx2.Route
+
+
+async def _setup_two_live_objects_for_held_pull(
+    client: PachinkoClient,
+    hold_router: respx2.MockRouter,
+    *,
+    kind: str,
+) -> tuple[Batch | Lease, Batch, _HeldDifferentLeaseRoutes]:
+    """Acquire `LEASE_V7` and `LEASE_V7_ALT` and stub continuation `pull()` -> `LEASE_V7_ALT`."""
+    initial_exp = _ms(BASE_WALL_S + TTL_300_S)
+    second_renewed_exp = _ms(BASE_WALL_S + 450.0)
+    pull_responses = [
+        httpx2.Response(
+            HTTPStatus.OK,
+            json=_batch_json(
+                lease_id=LEASE_V7_ALT,
+                expires_at=initial_exp,
+                records=[_pulled_record_payload(RECORD_KEY_2, 2)],
+            ),
+        ),
+        httpx2.Response(
+            HTTPStatus.OK,
+            json=_batch_json(
+                lease_id=LEASE_V7_ALT,
+                expires_at=_ms(BASE_WALL_S + 400.0),
+                records=[_pulled_record_payload("rec-3", 3)],
+            ),
+        ),
+    ]
+    if kind == "batch":
+        pull_responses.insert(
+            0,
+            httpx2.Response(HTTPStatus.OK, json=_batch_json(expires_at=initial_exp)),
+        )
+    else:
+        hold_router.get(f"{BASE_URL}/consumers/{CONSUMER_ID}/lease").respond(
+            HTTPStatus.OK,
+            json=_lease_json(expires_at=initial_exp),
+        )
+    pull_route = hold_router.post(f"{BASE_URL}/consumers/{CONSUMER_ID}/pull").mock(
+        side_effect=pull_responses,
+    )
+    first_release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(lease_id=LEASE_V7),
+    )
+    second_renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7_ALT}/renew").respond(
+        HTTPStatus.OK,
+        json={"expires_at": second_renewed_exp},
+    )
+    second_release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7_ALT}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(lease_id=LEASE_V7_ALT),
+    )
+    if kind == "batch":
+        first_raw = await client.acquire_lease(CONSUMER_ID, 1)
+        assert isinstance(first_raw, Batch)
+        first: Batch | Lease = first_raw
+    else:
+        fetched = await client.get_lease(CONSUMER_ID)
+        assert isinstance(fetched, Lease)
+        first = fetched
+    second = await client.acquire_lease(CONSUMER_ID, 1)
+    assert isinstance(second, Batch)
+    routes = _HeldDifferentLeaseRoutes(
+        pull_route=pull_route,
+        first_release_route=first_release_route,
+        second_renew_route=second_renew_route,
+        second_release_route=second_release_route,
+    )
+    return first, second, routes
+
+
+async def _assert_ended_live_object_rejects_actions(obj: Batch | Lease) -> None:
+    """Verify an ended live object rejects `pull()`, `release()`, and `hold()` pre-wire."""
+    with pytest.raises(InvalidArgumentError):
+        await obj.pull(1)
+    with pytest.raises(InvalidArgumentError):
+        await obj.release()
+    with pytest.raises(InvalidArgumentError):
+        async with obj.hold():
+            pytest.fail("ended object must not enter hold()")
+
+
+async def _pull_first_expecting_lease_lost(
+    first: Batch | Lease,
+    clock_first: _FakeHoldClock,
+    *,
+    first_held: bool,
+) -> LeaseLostError:
+    """Call `first.pull(5)` (inside or outside `first.hold()`) and return `LeaseLostError`."""
+
+    async def _run() -> None:
+        if first_held:
+            async with first.hold():
+                await clock_first.wait_started(1)
+                await first.pull(5)
+        else:
+            await first.pull(5)
+
+    with pytest.raises(LeaseLostError) as exc_info:
+        await _run()
+    return exc_info.value
+
+
+def _assert_held_by_client_pull_lost(err: LeaseLostError) -> None:
+    """Assert `LeaseLostError` fields and skip-release note when this client holds the reply id."""
+    assert err.lease_id == LeaseId(LEASE_V7)
+    assert err.consumer_id == CONSUMER_ID
+    assert isinstance(err.cause, LeaseNotActiveError)
+    assert err.cause.status_code == HTTPStatus.CONFLICT
+    assert err.cause.code == "lease_not_active"
+    assert LEASE_V7_ALT in err.cause.message
+    assert err.__cause__ is err.cause
+    notes = getattr(err, "__notes__", [])
+    assert len(notes) == 1
+    assert LEASE_V7_ALT in notes[0]
+    assert "not released" in notes[0]
+    assert "this client holds it" in notes[0]
+
+
+def _make_two_timing_factory(
+    first_timing: HoldTiming,
+    second_timing: HoldTiming,
+) -> Callable[[], HoldTiming]:
+    """Return `first_timing` on call 1 and `second_timing` thereafter."""
+    timings = (first_timing, second_timing)
+    calls = 0
+
+    def _next() -> HoldTiming:
+        nonlocal calls
+        timing = timings[min(calls, len(timings) - 1)]
+        calls += 1
+        return timing
+
+    return _next
+
+
+async def _hold_until_allowed(
+    obj: Batch,
+    scope: anyio.CancelScope,
+    entered: anyio.Event,
+    allow_exit: anyio.Event,
+    exited: anyio.Event,
+) -> None:
+    """Enter `obj.hold()`, signal `entered`, wait for `allow_exit`, and always signal `exited`."""
+    with scope:
+        try:
+            async with obj.hold():
+                entered.set()
+                await allow_exit.wait()
+        finally:
+            exited.set()
+
+
+@pytest.mark.parametrize("kind", ["batch", "lease"])
+@pytest.mark.parametrize("first_held", [False, True])
+async def test_live_pull_different_lease_id_skips_release_when_held_by_same_client(
+    hold_router: respx2.MockRouter,
+    kind: str,
+    *,
+    first_held: bool,
+) -> None:
+    """Different `lease_id` held on the same client skips release and notes why (CR1)."""
+    clock_second, clock_first = _FakeHoldClock(), _FakeHoldClock()
+    second_entered, allow_second_exit, second_exited = (
+        anyio.Event(),
+        anyio.Event(),
+        anyio.Event(),
+    )
+    second_scope, main_scope = anyio.CancelScope(), anyio.CancelScope()
+    watchdog = _Watchdog()
+    raised_lost: LeaseLostError | None = None
+
+    async with PachinkoClient(BASE_URL) as client:
+        configure_hold_timing(
+            client,
+            _make_two_timing_factory(clock_second.timing(), clock_first.timing()),
+        )
+        first, second, routes = await _setup_two_live_objects_for_held_pull(
+            client,
+            hold_router,
+            kind=kind,
+        )
+        orig_records, orig_exp = first.records, first.expires_at
+        async with anyio.create_task_group() as tg:
+            watchdog.spawn(
+                tg,
+                gates=(second_entered, allow_second_exit, second_exited),
+                clock=clock_second,
+                cancel_scopes=(second_scope, main_scope),
+            )
+            try:
+                tg.start_soon(
+                    _hold_until_allowed,
+                    second,
+                    second_scope,
+                    second_entered,
+                    allow_second_exit,
+                    second_exited,
+                )
+                with main_scope:
+                    await second_entered.wait()
+                    await clock_second.wait_started(1)
+                    assert get_held_lease_ids(client) == frozenset({LeaseId(LEASE_V7_ALT)})
+
+                    raised_lost = await _pull_first_expecting_lease_lost(
+                        first,
+                        clock_first,
+                        first_held=first_held,
+                    )
+                    assert routes.second_release_route.call_count == 0
+                    assert routes.first_release_route.call_count == 0
+                    assert get_held_lease_ids(client) == frozenset({LeaseId(LEASE_V7_ALT)})
+
+                    await clock_second.step(1)
+                    await clock_second.wait_started(2)
+                    assert routes.second_renew_route.call_count == 1
+                    assert second.expires_at == _ms(BASE_WALL_S + 450.0)
+                    assert routes.second_release_route.call_count == 0
+
+                    await _assert_ended_live_object_rejects_actions(first)
+                    allow_second_exit.set()
+                    await second_exited.wait()
+            finally:
+                watchdog.stop()
+        assert get_held_lease_ids(client) == frozenset()
+
+    assert not watchdog.fired
+    assert raised_lost is not None
+    _assert_held_by_client_pull_lost(raised_lost)
+    assert error_view(raised_lost) == snapshot("""\
+raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
+...|  was lost (LeaseNotActiveError); see the cause attribute.
+lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
+consumer_id| 'consumer-1'
+cause| LeaseNotActiveError('409 lease_not_active: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab is
+...|  no longer active (pull returned different lease 01960c90-7c4e-7b2a-9a1b-abcdef012345).')
+cause| LeaseNotActiveError
+""")
+    assert first.records == orig_records
+    assert first.expires_at == orig_exp
+    assert first.release_result is None
+    assert routes.first_release_route.call_count == 0
+    assert routes.second_release_route.call_count == 1
+    expected_pulls = THREE_CALLS if kind == "batch" else TWO_CALLS
+    assert routes.pull_route.call_count == expected_pulls
+    assert second.release_result == ReleaseResult(
+        pocket=PocketFate.IDLE,
+        lease_id=LeaseId(LEASE_V7_ALT),
+    )
 
 
 @pytest.mark.parametrize("kind", ["batch", "lease"])

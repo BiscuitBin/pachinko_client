@@ -382,22 +382,26 @@ async def _run_bounded_release_call(
 
 async def build_pull_lease_lost(
     *,
-    release: Callable[[LeaseId | str, str], Awaitable[ReleaseResult]],
-    release_deadline_seconds: float,
+    bindings: LiveHoldBindings,
     lease_id: LeaseId,
     consumer_id: str,
     unwanted_lease_id: LeaseId | None,
 ) -> tuple[LeaseLostError, LeaseNotActiveError]:
-    """Release an unwanted lease from unfenced pull best effort and build `LeaseLostError`."""
+    """Release an unheld unwanted lease from unfenced pull and build `LeaseLostError`."""
     unwanted_release_error: LeaseReleaseError | None = None
+    unwanted_held_by_client = False
     if unwanted_lease_id is not None:
-        with anyio.CancelScope(shield=True):
-            _, unwanted_release_error = await _run_bounded_release_call(
-                release=release,
-                lease_id=unwanted_lease_id,
-                consumer_id=consumer_id,
-                deadline_seconds=release_deadline_seconds,
-            )
+        if unwanted_lease_id in bindings.held_lease_ids:
+            unwanted_held_by_client = True
+        else:
+            timing = bindings.get_timing()
+            with anyio.CancelScope(shield=True):
+                _, unwanted_release_error = await _run_bounded_release_call(
+                    release=bindings.release,
+                    lease_id=unwanted_lease_id,
+                    consumer_id=consumer_id,
+                    deadline_seconds=timing.release_timeout,
+                )
         cause_msg = (
             f"Lease {lease_id.value} is no longer active "
             f"(pull returned different lease {unwanted_lease_id.value})."
@@ -411,11 +415,16 @@ async def build_pull_lease_lost(
         message=cause_msg,
     )
     lost = LeaseLostError(lease_id, consumer_id, cause)
-    if unwanted_release_error is not None and unwanted_lease_id is not None:
-        lost.add_note(
-            f"Releasing unwanted lease {unwanted_lease_id.value} also failed "
-            f"({type(unwanted_release_error).__name__}: {unwanted_release_error})",
-        )
+    if unwanted_lease_id is not None:
+        if unwanted_held_by_client:
+            lost.add_note(
+                f"Lease {unwanted_lease_id.value} was not released because this client holds it.",
+            )
+        elif unwanted_release_error is not None:
+            lost.add_note(
+                f"Releasing unwanted lease {unwanted_lease_id.value} also failed "
+                f"({type(unwanted_release_error).__name__}: {unwanted_release_error})",
+            )
     return lost, cause
 
 

@@ -404,6 +404,15 @@ class _ClientLeaseOperations:
     ) -> RawPullReply:
         return await self.pull_raw_fn(consumer_id, limit)
 
+    def _hold_bindings(self) -> LiveHoldBindings:
+        return LiveHoldBindings(
+            ensure_open=self.ensure_open_fn,
+            renew=self.renew_fn,
+            release=self.release_fn,
+            held_lease_ids=self.held_lease_ids,
+            get_timing=self.get_timing_fn,
+        )
+
     async def build_pull_lease_lost(
         self,
         lease_id: LeaseId,
@@ -411,10 +420,8 @@ class _ClientLeaseOperations:
         *,
         unwanted_lease_id: LeaseId | None,
     ) -> tuple[PachinkoError, Exception]:
-        timing = self.get_timing_fn()
         return await build_pull_lease_lost(
-            release=self.release_fn,
-            release_deadline_seconds=timing.release_timeout,
+            bindings=self._hold_bindings(),
             lease_id=lease_id,
             consumer_id=consumer_id,
             unwanted_lease_id=unwanted_lease_id,
@@ -425,17 +432,7 @@ class _ClientLeaseOperations:
         lease: _LiveLeaseT,
         target: LeaseHoldTarget,
     ) -> AbstractAsyncContextManager[_LiveLeaseT]:
-        return create_live_hold_context(
-            lease,
-            target,
-            LiveHoldBindings(
-                ensure_open=self.ensure_open_fn,
-                renew=self.renew_fn,
-                release=self.release_fn,
-                held_lease_ids=self.held_lease_ids,
-                get_timing=self.get_timing_fn,
-            ),
-        )
+        return create_live_hold_context(lease, target, self._hold_bindings())
 
 
 _CLIENT_HOLD_TIMING: WeakKeyDictionary[

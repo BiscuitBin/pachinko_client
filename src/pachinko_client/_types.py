@@ -317,7 +317,7 @@ class LeaseOperations(Protocol):
         *,
         unwanted_lease_id: LeaseId | None,
     ) -> tuple[PachinkoError, Exception]:
-        """Release any unwanted lease (shielded, bounded) and build `LeaseLostError`."""
+        """Release any unheld unwanted lease (shielded, bounded) and build `LeaseLostError`."""
 
     def hold(
         self,
@@ -489,7 +489,15 @@ class _LiveLeaseBase(Generic[_RecordT]):
             return result
 
     async def pull(self, limit: int) -> tuple[_RecordT, ...]:
-        """Pull more records under this same lease, appending them and refreshing `expires_at`."""
+        """Pull more records under this same lease, appending them and refreshing `expires_at`.
+
+        Because `POST /consumers/{consumer_id}/pull` is unfenced on the service, if the reply
+        carries a different `lease_id` this object is marked ended and `LeaseLostError` is
+        raised. The returned lease is released best effort only when this client does not
+        already hold it via `hold()`; if this client already holds it, release is skipped and
+        an explanatory note is attached. A lease shared across separate clients or processes
+        (or an unheld live object on this client) cannot be detected here.
+        """
         ops = self._require_open_ops()
         validated_limit = validate_pull_limit(limit)
         self._require_active_for_action("pull")

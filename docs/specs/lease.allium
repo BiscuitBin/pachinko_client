@@ -326,6 +326,10 @@ surface LiveBatchSurface {
             when batch.session != null and batch.session.state = open
                 and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
                 and batch.release_result = null and not batch.ended_on_service
+        PullMoreOnBatchDifferentHeldLease(caller, batch, limit, new_lease_id, lost_cause)
+            when batch.session != null and batch.session.state = open
+                and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
+                and batch.release_result = null and not batch.ended_on_service
         PullMoreOnBatchNoPocket(caller, batch, limit, lost_cause)
             when batch.session != null and batch.session.state = open
                 and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
@@ -411,19 +415,29 @@ surface LiveBatchSurface {
         -- to `HeldRecord(..., mark=Mark.UNSETTLED)` on `Lease`), advances
         -- `self.expires_at` monotonically (restarting any active `hold()`
         -- countdown), and returns only the newly pulled records.
-        -- Different `lease_id` (maintainer ruling 2026-12-18; no new error
-        -- class): leaves `self.records` and `self.expires_at` untouched, marks
-        -- `self` ended (`ended_on_service = True`, stopping any active
+        -- Different `lease_id` (maintainer ruling 2026-12-18 + CR1; no new
+        -- error class): leaves `self.records` and `self.expires_at` untouched,
+        -- marks `self` ended (`ended_on_service = True`, stopping any active
         -- `hold()` renewal cleanly and skipping exit release for `self`),
-        -- releases the per-object lock, immediately releases the unwanted new
-        -- lease best effort inside a shielded cancel scope bounded by the
-        -- private exit-release timeout (`5.0` s), and raises
+        -- releases the per-object lock, and raises
         -- `LeaseLostError(self.lease_id, self.consumer_id, cause)` chained
         -- `from cause` where `cause` is `LeaseNotActiveError(status_code=409,
         -- code="lease_not_active", message=...)` matching the refusal
-        -- decoder's `409 lease_not_active` shape; if releasing the unwanted
-        -- lease fails or times out, attaches the resulting `LeaseReleaseError`
-        -- text to `LeaseLostError` via `add_note(...)`.
+        -- decoder's `409 lease_not_active` shape. If `reply.lease_id` is
+        -- already in `session.held_lease_ids`, do NOT release it: attach a
+        -- note via `add_note(...)` naming `reply.lease_id` and stating that
+        -- it was not released because this client holds it. Otherwise (when
+        -- `reply.lease_id` is not in `session.held_lease_ids`), immediately
+        -- release the unwanted lease best effort inside a shielded cancel
+        -- scope bounded by the private exit-release timeout (`5.0` s); if
+        -- releasing the unwanted lease fails or times out, attach the
+        -- resulting `LeaseReleaseError` text to `LeaseLostError` via
+        -- `add_note(...)`. Known limit: only leases currently held via
+        -- `hold()` on this same `PachinkoClient` (`held_lease_ids`) are
+        -- detected here; a lease shared across separate clients or processes
+        -- (or an unheld live object on the same client) cannot be detected
+        -- until fenced pull (`BiscuitBin/pachinko#115`) or client-side
+        -- consumer tracking lands.
         -- `no_pocket`: leaves `self.records` and `self.expires_at` untouched,
         -- marks `self` ended (`ended_on_service = True`, stopping any active
         -- `hold()` renewal cleanly and skipping exit release), and raises the
@@ -468,6 +482,10 @@ surface LiveLeaseSurface {
                 and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
                 and active_lease.release_result = null and not active_lease.ended_on_service
         PullMoreOnLeaseDifferentLease(caller, active_lease, limit, new_lease_id, lost_cause, unwanted_release_failed, unwanted_release_timed_out, unwanted_release_cause?)
+            when active_lease.session != null and active_lease.session.state = open
+                and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
+                and active_lease.release_result = null and not active_lease.ended_on_service
+        PullMoreOnLeaseDifferentHeldLease(caller, active_lease, limit, new_lease_id, lost_cause)
             when active_lease.session != null and active_lease.session.state = open
                 and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
                 and active_lease.release_result = null and not active_lease.ended_on_service
@@ -792,10 +810,10 @@ rule PullMoreOnBatchSameLease {
 }
 
 -- Unfenced pull workaround (`BiscuitBin/pachinko#115`): different `lease_id`
--- releases the unwanted lease best effort (constructing a `LeaseReleaseError`
--- note if that release fails or times out), marks `batch.ended_on_service =
--- true`, and raises `LeaseLostError` with `LeaseNotActiveError` (`409
--- lease_not_active`) cause.
+-- not held by this client releases the unwanted lease best effort
+-- (constructing a `LeaseReleaseError` note if that release fails or times
+-- out), marks `batch.ended_on_service = true`, and raises `LeaseLostError`
+-- with `LeaseNotActiveError` (`409 lease_not_active`) cause.
 rule PullMoreOnBatchDifferentLease {
     when: PullMoreOnBatchDifferentLease(caller, batch, limit, new_lease_id, lost_cause, unwanted_release_failed, unwanted_release_timed_out, unwanted_release_cause?)
     requires: batch.session != null and batch.session.state = open
@@ -803,6 +821,7 @@ rule PullMoreOnBatchDifferentLease {
     requires: batch.release_result = null and not batch.ended_on_service
     requires: limit >= 0
     requires: new_lease_id != batch.lease_id
+    requires: not (new_lease_id in batch.session.held_lease_ids)
     requires: lost_cause.cause_kind = from_refusal_error
         and lost_cause.refusal_error.kind = LeaseNotActiveError
     requires: unwanted_release_failed implies (unwanted_release_timed_out implies unwanted_release_cause = null)
@@ -816,6 +835,29 @@ rule PullMoreOnBatchDifferentLease {
                 cause: unwanted_release_cause,
                 timed_out: unwanted_release_timed_out
             )
+    ensures: wire/LeaseLostError.created(
+        lease_id: batch.lease_id,
+        consumer_id: batch.consumer_id,
+        cause: lost_cause
+    )
+}
+
+-- Unfenced pull workaround (`BiscuitBin/pachinko#115`, CR1): when the
+-- returned different `lease_id` is already held on this `PachinkoClient`, do
+-- NOT release it; mark `batch.ended_on_service = true` and raise the same
+-- `LeaseLostError` with a note naming `new_lease_id` and explaining that it
+-- was not released because this client holds it.
+rule PullMoreOnBatchDifferentHeldLease {
+    when: PullMoreOnBatchDifferentHeldLease(caller, batch, limit, new_lease_id, lost_cause)
+    requires: batch.session != null and batch.session.state = open
+    requires: batch.session.owns_http_client or not batch.session.supplied_client_closed
+    requires: batch.release_result = null and not batch.ended_on_service
+    requires: limit >= 0
+    requires: new_lease_id != batch.lease_id
+    requires: new_lease_id in batch.session.held_lease_ids
+    requires: lost_cause.cause_kind = from_refusal_error
+        and lost_cause.refusal_error.kind = LeaseNotActiveError
+    ensures: batch.ended_on_service = true
     ensures: wire/LeaseLostError.created(
         lease_id: batch.lease_id,
         consumer_id: batch.consumer_id,
@@ -930,6 +972,7 @@ rule PullMoreOnLeaseDifferentLease {
     requires: active_lease.release_result = null and not active_lease.ended_on_service
     requires: limit >= 0
     requires: new_lease_id != active_lease.lease_id
+    requires: not (new_lease_id in active_lease.session.held_lease_ids)
     requires: lost_cause.cause_kind = from_refusal_error
         and lost_cause.refusal_error.kind = LeaseNotActiveError
     requires: unwanted_release_failed implies (unwanted_release_timed_out implies unwanted_release_cause = null)
@@ -943,6 +986,24 @@ rule PullMoreOnLeaseDifferentLease {
                 cause: unwanted_release_cause,
                 timed_out: unwanted_release_timed_out
             )
+    ensures: wire/LeaseLostError.created(
+        lease_id: active_lease.lease_id,
+        consumer_id: active_lease.consumer_id,
+        cause: lost_cause
+    )
+}
+
+rule PullMoreOnLeaseDifferentHeldLease {
+    when: PullMoreOnLeaseDifferentHeldLease(caller, active_lease, limit, new_lease_id, lost_cause)
+    requires: active_lease.session != null and active_lease.session.state = open
+    requires: active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed
+    requires: active_lease.release_result = null and not active_lease.ended_on_service
+    requires: limit >= 0
+    requires: new_lease_id != active_lease.lease_id
+    requires: new_lease_id in active_lease.session.held_lease_ids
+    requires: lost_cause.cause_kind = from_refusal_error
+        and lost_cause.refusal_error.kind = LeaseNotActiveError
+    ensures: active_lease.ended_on_service = true
     ensures: wire/LeaseLostError.created(
         lease_id: active_lease.lease_id,
         consumer_id: active_lease.consumer_id,
