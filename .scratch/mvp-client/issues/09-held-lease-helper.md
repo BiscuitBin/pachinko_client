@@ -33,7 +33,7 @@ One fact about the server's clock comes from upstream decision 0026 ("Open point
 
 **Blocked by:** 07 (Renew and release). If decision 0018 has the helper offer ack or nack on what it yields, ticket 06 blocks this ticket too. Ticket 01's hand-back flags that, and the maintainer adds the edge here and in the README.
 
-**Status:** done (rework). It was implemented test-first, design-reviewed three times and hand-back-reviewed five times. At `c697732`, the manager's gates pass and all eight fail-then-pass mutations are killed. PR #25 waits for the maintainer's merge, which is the sign-off. The sections after "Rework" record the first design, which PR #25 first implemented and which the rework replaces. Keep them as history; the rework criteria below are what count now.
+**Status:** rework code-review fix in progress (CR1). It was implemented test-first, design-reviewed three times and hand-back-reviewed five times. At `c697732`, the manager's gates pass and all eight fail-then-pass mutations are killed. PR #25 waits for the maintainer's merge, which is the sign-off. The sections after "Rework" record the first design, which PR #25 first implemented and which the rework replaces. Keep them as history; the rework criteria below are what count now.
 
 ## Rework (maintainer ruling 2026-12-17)
 
@@ -465,6 +465,22 @@ At `aba7e65`, `just snapshots` made no change and `just check` passed with 2936 
   - Add a test: a 48-hour lease whose first renew, at half the remaining time, fails once with `408` keeps retrying and succeeds. Keep the enormous-expiry tests.
 - **N1 (minor, test), `test_hold_lease.py:3941-3990`: the startup-abort test cannot prove the rollback ran.** Make the test show that the cancellation arrived after `is_held` was set and `tg.__aenter__()` ran, for example by recording `get_held_lease_ids(client)` at the injection point. Assert that `_renew_loop` never reached its first anchor (`clock.delays == []`). Both of Neon's mutations must fail the test: deleting `checkpoint_if_cancelled()` in `_renew_loop`, and moving the entry checkpoint below `get_timing()`.
 - **N2 (minor, spec drift).** Record the integer-millisecond arithmetic, the expiry guard cap and the one-day bound per sleep in `helper.allium` (its private `config` and `ExpiresAtDrivenCadenceAndClockSkewLimits`) and in 0021 §4, so the formula there matches the code.
+
+#### Rework code-review triage (`/code-review high main...HEAD` at `5000659`)
+
+The `/implement` code review found one important issue. It is accepted.
+
+- **CR1 (important, code), `_types.py:509`: `lease.pull()` can release a lease that another live object on the same client holds.** When the pull reply carries a different `lease_id`, `build_pull_lease_lost` assumes this pull claimed it and releases it. The pull route is unfenced, so the reply can be the consumer's current lease that another task on this client already acquired and holds. Example:
+  1. Lease L1 lapses.
+  2. Another task calls `acquire_lease("c1")`, gets L2 and enters `L2.hold()`.
+  3. The first task's `L1.pull(10)` gets L2 back and releases it under the other worker. That worker's next action gets 409, its body is cancelled, and its records are requeued.
+
+  The 2026-12-18 ruling assumed the pull itself claimed the new lease. When this client already holds that lease id, the premise fails. Fix:
+  - If `reply.lease_id` is in this client's held-lease ids, do not release it. Raise the same `LeaseLostError`, with a note saying lease `<id>` was not released because this client holds it.
+  - Only a lease this client does not hold is released as the ruling says.
+  - A lease shared across clients or processes cannot be detected here. That belongs to the proposed consumer-tracking follow-up ticket; record it in the Known limits.
+
+  Add a test on both backends: two live objects on one client, the first's `pull()` answered with the second's held `lease_id`. No release is sent, the first gets `LeaseLostError` with the note, and the second's `hold()` keeps renewing and exits normally. Update `lease.allium` and 0021 §2 to match.
 
 #### Rework gate and fail-then-pass evidence
 
