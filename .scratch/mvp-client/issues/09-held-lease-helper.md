@@ -33,7 +33,7 @@ One fact about the server's clock comes from upstream decision 0026 ("Open point
 
 **Blocked by:** 07 (Renew and release). If decision 0018 has the helper offer ack or nack on what it yields, ticket 06 blocks this ticket too. Ticket 01's hand-back flags that, and the maintainer adds the edge here and in the README.
 
-**Status:** rework in progress (maintainer ruling 2026-12-17). The sections after "Rework" record the first design, which PR #25 implemented and which the rework replaces. Keep them as history; the rework criteria below are what count now.
+**Status:** rework implemented and verified offline; ready for rework hand-back review and manager gates (`just check`, `just snapshots`, `just spec-gate`, and four fail-then-pass mutations). The sections after "Rework" record the first design, which PR #25 implemented and which the rework replaces. Keep them as history; the rework criteria below are what count now.
 
 ## Rework (maintainer ruling 2026-12-17)
 
@@ -169,22 +169,22 @@ With an outer cancel instead, the body's own mixed group passes through unchange
 
 Each criterion is a test on both backends.
 
-- [ ] Entering `hold()` with an `expires_at` far off sends no request. With one near or past, it renews at once.
-- [ ] Every renew is sent at half the measured remaining time. An ack or nack reply pushes the next renew out. Renews never come closer together than the minimum gap.
-- [ ] A body that returns normally is released exactly once. A body that called `lease.release()` gets no second release.
-- [ ] A body that raises gives the caller the same exception object, never an `ExceptionGroup` the helper made. A group the body raised comes back as the same object.
-- [ ] Outer cancellation and `fail_after`, outside and inside the block, still deliver. The release still runs, shielded and bounded.
-- [ ] A fatal renew error and retry exhaustion each cancel the body and give the caller a plain `LeaseLostError`, and the release is skipped or sent per 0018 §8. Retries stop at the estimated expiry.
-- [ ] An exit release that fails or times out gives a plain `LeaseReleaseError` within its bound. Each of the eight 0018 §8 precedence rows is still covered.
-- [ ] No task outlives the `async with` on any path, and a scope cancelled on entry leaks nothing.
-- [ ] `lease.pull` appends the new records and refreshes `expires_at`. A reply with a different `lease_id` or `no_pocket` gives the outcome the spec defines, and the new lease is never dropped. `hold()` on a second object for a lease already held raises `InvalidArgumentError`.
-- [ ] `lease.ack`, `nack`, `renew` and `release` delegate to the route methods and update `expires_at`. `consumer_id` is set by `acquire_lease` and `get_lease`.
-- [ ] The guarded cause class name holds against every hostile cause above, for both error types. A test fails if the helper becomes `str(name)`. The body exception's note names the renew cause class when the body raises and renewal is lost.
-- [ ] The README example above runs as a test against `respx2`.
+- [x] Entering `hold()` with an `expires_at` far off sends no request. With one near or past, it renews at once.
+- [x] Every renew is sent at half the measured remaining time. An ack or nack reply pushes the next renew out. Renews never come closer together than the minimum gap.
+- [x] A body that returns normally is released exactly once. A body that called `lease.release()` gets no second release.
+- [x] A body that raises gives the caller the same exception object, never an `ExceptionGroup` the helper made. A group the body raised comes back as the same object.
+- [x] Outer cancellation and `fail_after`, outside and inside the block, still deliver. The release still runs, shielded and bounded.
+- [x] A fatal renew error and retry exhaustion each cancel the body and give the caller a plain `LeaseLostError`, and the release is skipped or sent per 0018 §8. Retries stop at the estimated expiry.
+- [x] An exit release that fails or times out gives a plain `LeaseReleaseError` within its bound. Each of the eight 0018 §8 precedence rows is still covered.
+- [x] No task outlives the `async with` on any path, and a scope cancelled on entry leaks nothing.
+- [x] `lease.pull` appends the new records and refreshes `expires_at`. A reply with a different `lease_id` or `no_pocket` gives the outcome the spec defines, and the new lease is never dropped. `hold()` on a second object for a lease already held raises `InvalidArgumentError`.
+- [x] `lease.ack`, `nack`, `renew` and `release` delegate to the route methods and update `expires_at`. `consumer_id` is set by `acquire_lease` and `get_lease`.
+- [x] The guarded cause class name holds against every hostile cause above, for both error types. A test fails if the helper becomes `str(name)`. The body exception's note names the renew cause class when the body raises and renewal is lost.
+- [x] The README example above runs as a test against `respx2`.
 
 ### Rework surface and decisions
 
-- [ ] New decision `docs/decisions/0021-live-leases-and-hold.md` (Accepted, 2026-12-17). It amends 0012 to allow a library-owned task group scoped to one `async with`. It supersedes these parts of 0018:
+- [x] New decision `docs/decisions/0021-live-leases-and-hold.md` (Accepted, 2026-12-17). It amends 0012 to allow a library-owned task group scoped to one `async with`. It supersedes these parts of 0018:
   - §8 on `hold_lease`, the yielded handle and the policy rows;
   - the `hold_lease` validation rows;
   - the `hold_lease` lines in the client lifecycle;
@@ -192,12 +192,12 @@ Each criterion is a test on both backends.
   - the frozen-dataclass rows for `Batch` and `Lease`;
   - the `pull` method name;
   - the statement that `expires_at` is not comparable with the local wall clock. 0021 keeps the 0026 caveats about wall-clock error at start and suspends, and adds the skew limits above. Do not edit 0018 or 0019. Update the decisions index, the `AGENTS.md` concurrency rule and implemented list, and `README.md`.
-- [ ] Spec first: rewrite `docs/specs/helper.allium` for `hold()`, and add `consumer_id` and the lease methods to the client spec. `just spec-gate` stays green.
-- [ ] `__all__`, `tests/test_api.py`, `scripts/wheel_smoke.py`, the `tests/test_refusals.py` allow-list and `tach.toml` all match the new surface, and ticket 08's names stay.
-- [ ] `tests/test_structured_concurrency.py`: narrow the `create_task_group` rule to allow exactly the `hold()` site, with positive and negative controls. Leave `tests/conftest.py`'s both-backends audit alone.
-- [ ] Update snapshots only with `just snapshots`. `just check` passes.
-- [ ] In the hand-back, propose a follow-up ticket: client-side tracking of consumers and outstanding leases. It would warn about or refuse a second `acquire_lease` for a consumer that already holds a live lease in this process, because another task pulling for the same consumer can lose or delay work. The maintainer asked for this, as a follow-up.
-- [ ] Commit the spec, the decision and a rework test plan (`### Rework test plan` below this section) first, then stop for the manager's `design` review.
+- [x] Spec first: rewrite `docs/specs/helper.allium` for `hold()`, and add `consumer_id` and the lease methods to the client spec. `just spec-gate` stays green (`scripts/spec_gate.py` passed locally; `just spec-gate`: `MANAGER TO RUN`).
+- [x] `__all__`, `tests/test_api.py`, `scripts/wheel_smoke.py`, the `tests/test_refusals.py` allow-list and `tach.toml` all match the new surface, and ticket 08's names stay.
+- [x] `tests/test_structured_concurrency.py`: narrow the `create_task_group` rule to allow exactly the `hold()` site, with positive and negative controls. Leave `tests/conftest.py`'s both-backends audit alone.
+- [ ] Update snapshots only with `just snapshots`. `just check` passes. (`MANAGER TO RUN` — builder ran the recipe's two snapshot commands and all offline checks; manager runs `just snapshots` and `just check`.)
+- [x] In the hand-back, propose a follow-up ticket: client-side tracking of consumers and outstanding leases. It would warn about or refuse a second `acquire_lease` for a consumer that already holds a live lease in this process, because another task pulling for the same consumer can lose or delay work. The maintainer asked for this, as a follow-up.
+- [x] Commit the spec, the decision and a rework test plan (`### Rework test plan` below this section) first, then stop for the manager's `design` review.
 
 ### Rework test plan
 
@@ -369,6 +369,102 @@ Each design round has found narrower faults, and they can now be pinned by tests
   - `lease.release()` on an object that is already released or proven ended raises `InvalidArgumentError` before sending.
   - A failed `release()` never changes an existing `release_result`.
 - **N7 (minor): test-plan gaps.** Add the tests named above. Rename "both reply orders" to "both lock-acquisition orders".
+
+### Rework hand-back
+
+#### Rework summary and commits
+
+Rework of PR #25 per the 2026-12-17 and 2026-12-18 maintainer rulings, [decision 0021](../../../docs/decisions/0021-live-leases-and-hold.md), and the updated Allium specs:
+
+- **Phase 1 (Decision 0021, live-lease specs, rework test plan, and three design-review rounds):**
+  - `0f883dd4ba44b8c80a26ee7fef1cb26918deaf8f`: added `docs/decisions/0021-live-leases-and-hold.md`, registered it in `docs/decisions/README.md`, rewrote `docs/specs/helper.allium`, updated `docs/specs/{wire,lease,client,settle,renew_release}.allium`, and added `### Rework test plan`.
+  - `c3b4f28e84fdf4dd3559305b65692fedb38451e7`: applied Round 1 design-review fixes (`M1=A1=N1`, `A2=N2`, `A3=N5`, `N3`, `N4`, `N6`, `N7`, `N8`, `N9`) and the 2026-12-18 maintainer ruling dropping `LeaseEndedError` in favour of immediate shielded bounded unwanted-lease release + `LeaseLostError` citing [BiscuitBin/pachinko#115](https://github.com/BiscuitBin/pachinko/issues/115).
+  - `ae426be18941ac58b873701d596387e52f603f7b`: applied Round 2 design-review fixes (`M2=N1`, `N2`, `N3`, `A1=N4`, `A2=N5`, `N6`, `N7`).
+  - `2a60ca7484ffc1cf1499e6a2b4163b6aada40f1d`: applied Round 3 design-review fixes (`M3=A1=N1`, `N4`, `N2`, `N3`, `N5`, `N6`, `N7`).
+- **Phase 2 (Test-first implementation, narrowed AST gate, docs, and hand-back):**
+  - `5490cf1b1bce70d43257f656efb97af6546dc8cc` (Milestone 1): renamed `PachinkoClient.pull` -> `PachinkoClient.acquire_lease` (CLI command stays `pull` with unchanged JSON output and `--help` snapshot), added shared `validate_pull_limit` in `src/pachinko_client/_codecs.py`, built live `Batch`/`Lease` base (`_LiveLeaseBase`, `LeaseLiveState`, `LeaseOperations`, `RawPullReply`) in `src/pachinko_client/_types.py` with `consumer_id`, rising-only `expires_at`, `release_result`, unhashable (`__hash__ = None`), 6-field equality/`repr`, and `ack`/`nack`/`pull`/`renew`/`release`, and updated `src/pachinko_client/cli.py` and route/Pact tests (`tests/test_pull.py`, `tests/test_lease.py`, `tests/test_pact_lease.py`, `tests/test_ack_nack.py`, `tests/test_renew_release.py`).
+  - `52ede797d596704efd1ed3540d0352370c51fb40` (Milestone 2): rewrote `src/pachinko_client/_hold_lease.py` for `Batch.hold()` / `Lease.hold()` (single `anyio.create_task_group()` site, M1/M2/M3/N2/N3/N4/N6 exit and lock protocol, Round 5 verbatim `_safe_cause_class_name`), removed `PachinkoClient.hold_lease`, `HeldLease`, `LeaseHoldPolicy`, and `DEFAULT_LEASE_HOLD_POLICY` (`__all__` = 45 exports; zero new error classes; `tach.toml` `expose` unchanged at 25), updated `tests/test_api.py` and `scripts/wheel_smoke.py`, narrowed `tests/test_structured_concurrency.py`'s `create_task_group` AST rule strictly to the single site in `_hold_lease.py` with N9(4) positive/negative controls, and implemented all 72 named rework tests in `tests/test_hold_lease.py` (328 collected cases across `asyncio` and `trio`) with inline snapshots generated via the snapshot recipe's commands.
+  - Milestone 3 (this commit): updated `AGENTS.md` (implemented list, decision 0021 concurrency amendment, and Codex review focus), `README.md` (status and runnable Target API snippet), and this rework hand-back.
+
+#### Rework review table
+
+| Round | ID | Reviewer / Source | Severity | Summary | Disposition & commit |
+| --- | --- | --- | --- | --- | --- |
+| Rework design 1 (`0f883dd4ba44b8c80a26ee7fef1cb26918deaf8f`) | `M1=A1=N1` | Manager, Astra, Neon | Blocker | Exit `tg` unshielded between Shielded block 1 and Shielded block 2; wrap Shielded block 2 + tracking rollback in `finally`; cover `__aenter__` failures | Fixed in `c3b4f28e84fdf4dd3559305b65692fedb38451e7` and implemented in `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 1 | `A2=N2` | Astra, Neon | Major | One per-object `anyio.Lock` serialising `release()`, `pull()`, and background renew attempts (not `ack`/`nack`, not across backoff) | Fixed in `c3b4f28e84fdf4dd3559305b65692fedb38451e7`; implemented in `5490cf1b1bce70d43257f656efb97af6546dc8cc` & `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 1 | `A3=N5` | Astra, Neon | Major | Persist confirmed `409`/`403` `ended_on_service` in both body and shutdown windows so second `hold()`/`pull()`/`release()` fail before wire | Fixed in `c3b4f28e84fdf4dd3559305b65692fedb38451e7`; implemented in `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 1 | `N3` | Neon | Major | Pre-wire `InvalidArgumentError` for `pull()` on released or ended object | Fixed in `c3b4f28e84fdf4dd3559305b65692fedb38451e7`; implemented in `5490cf1b1bce70d43257f656efb97af6546dc8cc` |
+| Rework design 1 | Flagged 1 | Maintainer ruling (2026-12-18) | Product | Drop `LeaseEndedError`; on different `lease_id` release unwanted lease (shielded, bounded) and raise `LeaseLostError(cause=LeaseNotActiveError(409, "lease_not_active", ...))`; cite `BiscuitBin/pachinko#115` | Fixed in `c3b4f28e84fdf4dd3559305b65692fedb38451e7`; implemented in `5490cf1b1bce70d43257f656efb97af6546dc8cc` & `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 1 | `N4` | Neon | Major | Recompute schedule after every successful background renew even when `expires_at` equals stored value | Fixed in `c3b4f28e84fdf4dd3559305b65692fedb38451e7`; implemented in `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 1 | `N6` | Neon | Major | Uniform check order on every live method: (1) unbound -> `InvalidArgumentError`, (2) closed -> `ClientClosedError`, (3) args/state -> `InvalidArgumentError` | Fixed in `c3b4f28e84fdf4dd3559305b65692fedb38451e7`; implemented in `5490cf1b1bce70d43257f656efb97af6546dc8cc` & `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 1 | `N7` | Neon | Major | Retry edge cases: use current `expires_at`, re-check post-backoff, never pass `<= 0` to `move_on_after`, keep last real exception as cause | Fixed in `c3b4f28e84fdf4dd3559305b65692fedb38451e7`; implemented in `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 1 | `N8`, `N9` | Neon | Minor | Spec drift (`release_result = null`, unmutated `HeldRecord`, `isinstance` before membership, zero-retry limit) and test-plan gaps (including N9(4) negative AST control) | Fixed in `c3b4f28e84fdf4dd3559305b65692fedb38451e7`; implemented in `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 2 (`c3b4f28e84fdf4dd3559305b65692fedb38451e7`) | `M2=N1` | Manager, Neon | Blocker | Drop cancellation-class children before task-group unwrap check; preserve `body_exc` on pending outer cancellation; add M2(a) and M2(b) tests | Fixed in `ae426be18941ac58b873701d596387e52f603f7b`; refined by `M3` in `2a60ca7484ffc1cf1499e6a2b4163b6aada40f1d`; implemented in `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 2 | `N2` | Neon | Blocker | Run Step 4 precedence resolution AFTER the outer `try`/`finally` so stripped `body_scope` remainders are never discarded | Fixed in `ae426be18941ac58b873701d596387e52f603f7b`; implemented in `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 2 | `N3` | Neon | Major | Roll back `is_held` and `_held_lease_ids` in `finally` in both `__aenter__` and `__aexit__` even on `BaseException` | Fixed in `ae426be18941ac58b873701d596387e52f603f7b`; implemented in `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 2 | `A1=N4` | Astra, Neon | Major | Acquire per-object lock outside `move_on_after(attempt_bound)`; re-check after lock on both initial due attempt and retries | Fixed in `ae426be18941ac58b873701d596387e52f603f7b`; refined by `N2` in `2a60ca7484ffc1cf1499e6a2b4163b6aada40f1d`; implemented in `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 2 | `A2=N5` | Astra, Neon | Major | Guard `RejectInvalidBatchAction` / `RejectInvalidLeaseAction` in `lease.allium` on bound + open client | Fixed in `ae426be18941ac58b873701d596387e52f603f7b`; implemented in `5490cf1b1bce70d43257f656efb97af6546dc8cc` |
+| Rework design 2 | `N6`, `N7` | Neon | Major / Minor | Explicit `renew()` takes per-object lock; explicit `409`/`403` on any of the 5 live actions marks ended, skips exit release, and raises refusal with no `LeaseLostError`; fill test-plan gaps | Fixed in `ae426be18941ac58b873701d596387e52f603f7b`; implemented in `5490cf1b1bce70d43257f656efb97af6546dc8cc` & `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 3 (`ae426be18941ac58b873701d596387e52f603f7b`) | `M3=A1=N1` | Manager, Astra, Neon | Blocker | Drop only top-level cancellation children (`[c for c in tg_exc.exceptions if not isinstance(c, cancelled_cls)]`), never `split`; add body-own-mixed-group under outer cancel test | Fixed in `2a60ca7484ffc1cf1499e6a2b4163b6aada40f1d`; implemented in `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 3 | `N4` | Neon | Major | Call `tg.__aexit__(None, None, None)` whenever `body_exc is None` (including outer cancel and cancellation-only groups) | Fixed in `2a60ca7484ffc1cf1499e6a2b4163b6aada40f1d`; implemented in `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 3 | `N2` | Neon | Blocker | Never reschedule a due renew while `expires_at` is unchanged; only return to waiting if `expires_at > anchor.expires_at` | Fixed in `2a60ca7484ffc1cf1499e6a2b4163b6aada40f1d`; implemented in `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 3 | `N3` | Neon | Major | Re-check `ended_on_service` and `release_result` after every background attempt before recording a loss (handles unlocked `ack()` + in-flight renew `409` race) | Fixed in `2a60ca7484ffc1cf1499e6a2b4163b6aada40f1d`; implemented in `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework design 3 | `N5`, `N6`, `N7` | Neon | Minor | Guard `Observe*ActionConfirmedEnded` for `pull` on active/unreleased objects; single tracking-rollback `finally` across all 3 stages; pre-wire guard on second/ended `release()`; fill test-plan gaps | Fixed in `2a60ca7484ffc1cf1499e6a2b4163b6aada40f1d`; implemented in `5490cf1b1bce70d43257f656efb97af6546dc8cc` & `52ede797d596704efd1ed3540d0352370c51fb40` |
+| Rework hand-back | — | Astra, Neon, code-review | — | Rework hand-back review after Phase 2 | `MANAGER TO RUN` |
+
+#### Rework gate and fail-then-pass evidence
+
+- **Builder offline checks (sandbox lacks `just` and `lychee`):**
+  - `uv run --frozen ruff format --check src/ tests/ scripts/`: `63 files already formatted`
+  - `uv run --frozen ruff check src/ tests/ scripts/`: `All checks passed!`
+  - `uv run --frozen mypy`: `Success: no issues found in 63 source files`
+  - `uv run --frozen tach check && uv run --frozen tach check-external`: `All modules validated!` and `All external dependencies validated!`
+  - `uv run --frozen python scripts/check_py_lint.py && uv run --frozen python scripts/check_py_typecheck.py && uv run --frozen python scripts/check_boundaries.py && uv run --frozen python scripts/check_toml.py && uv run --frozen python scripts/secret_scan.py && uv run --frozen python scripts/check_lockfile.py && uv lock --check --offline`: all passed (`0` violations)
+  - `uv run --frozen python scripts/spec_gate.py`: `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`
+  - `uv run --frozen python scripts/wheel_smoke.py`: sdist, clean API import (without `typer`/`click`/`rich`), and CLI console script + `python -m` all passed
+  - `uv run --frozen prek run typos --all-files && uv run --frozen prek run markdownlint-cli2 --all-files && uv run --frozen prek run editorconfig-checker --all-files`: all passed
+  - `uv run --frozen pytest --inline-snapshot=disable` across all 33 non-`just` test files (including `tests/test_hold_lease.py`, `tests/test_api.py`, `tests/test_refusals.py`, `tests/test_structured_concurrency.py`, all route/CLI/Pact/wheel-smoke suites): `2779 passed, 4 skipped` (and `10 passed` non-`just` cases in `tests/test_specs.py`; 72/72 planned rework test names present verbatim; `git diff origin/main -- tests/test_cli.py` empty)
+  - Offline combined line + branch coverage over `src/pachinko_client` (`coverage run` + `coverage report --rcfile=.coveragerc`, 95% floor, across the 33 non-`just` test files): `TOTAL 1616 stmts, 23 miss, 406 branches, 17 brpart -> 97.92%` (`_types.py` 98.98%, `_client.py` 98.27%, `_hold_lease.py` 94.71%, `_codecs.py`/`_errors.py`/`_refusals.py`/`__init__.py` 100.00%, `cli.py` 99.70%)
+- **Manager gates (`MANAGER TO RUN`):**
+  - `just snapshots`: `MANAGER TO RUN`
+  - `just spec-gate`: `MANAGER TO RUN`
+  - `just check`: `MANAGER TO RUN`
+
+##### Rework fail-then-pass mutations (`MANAGER TO RUN`)
+
+1. **Rework Mutation 1 — unshield only Shielded block 2 (`src/pachinko_client/_hold_lease.py:835`):**
+   - Change `with anyio.CancelScope(shield=True):` on line 835 to `with anyio.CancelScope(shield=False):` (leaving Shielded block 1 on line 808 shielded).
+   - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_outer_cancellation_runs_shielded_release_and_propagates` (fails on both `asyncio` and `trio` because `_checkpointing_release` awaits `anyio.lowlevel.checkpoint()`; passes on revert).
+   - Output: `MANAGER TO RUN`
+2. **Rework Mutation 2 — swallow fatal renew error (`src/pachinko_client/_hold_lease.py:463-474`):**
+   - Replace the body of `_LeaseHoldContextManager._record_renew_loss` (lines 465–474) with `del cause` / `return`.
+   - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_renew_fatal_lease_not_active_cancels_body_skips_release_and_raises_lease_lost` (fails on both `asyncio` and `trio` via the 2 s watchdog without hanging; passes on revert).
+   - Output: `MANAGER TO RUN`
+3. **Rework Mutation 3 — remove delayed shield (`src/pachinko_client/_hold_lease.py:762`):**
+   - Replace `self._renew_scope.shield = True` on line 762 with `pass`.
+   - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_delayed_shield_keeps_renewing_while_body_drains_under_outer_cancellation` (fails on both `asyncio` and `trio` via the 2 s watchdog without hanging; passes on revert).
+   - Output: `MANAGER TO RUN`
+4. **Rework Mutation 4 — simplify `_safe_cause_class_name` to `str(...)` (`src/pachinko_client/_hold_lease.py:44`):**
+   - Replace `name = str.__str__(_TYPE_NAME_DESCRIPTOR.__get__(type(cause)))` on line 44 with `name = str(_TYPE_NAME_DESCRIPTOR.__get__(type(cause)))`.
+   - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_safe_cause_class_name_rejects_hostile_str_subclass_and_fails_if_simplified_to_str` (fails with `RuntimeError: simplified str(name) must fail here`; passes on revert).
+   - Output: `MANAGER TO RUN`
+
+#### Rework wire facts, spec amendments, and known limits
+
+- **Authoritative upstream references:** `BiscuitBin/pachinko`, branch `quint-spec`, commit `2df967e4149c31a71b515d55093835d84905494e` (`docs/reference/http-api.md`, "Routes", "Errors", "Request timeout", "Shutdown"), `docs/decisions/0026-clock-model.md` ("Open point 7: the source"), and [BiscuitBin/pachinko#115](https://github.com/BiscuitBin/pachinko/issues/115) (unfenced `POST /consumers/{consumer_id}/pull` workaround).
+- **Decisions and specs:** New [decision 0021](../../../docs/decisions/0021-live-leases-and-hold.md) amends [decision 0012](../../../docs/decisions/0012-structured-concurrency.md) and supersedes the seven parts of [decision 0018](../../../docs/decisions/0018-mvp-client-scope.md) listed in `### Rework surface and decisions`; decisions `0012`, `0018`, `0019`, and `0020` remain untouched. Specs updated spec-first in `docs/specs/{wire,helper,lease,client,settle,renew_release}.allium`.
+- **Known limits documented on public docstrings (`acquire_lease`, `get_lease`, `Batch`, `Lease`, `Batch.hold`, `MarkResult`, `RenewResult`):**
+  - `expires_at` comes from the service's anchored monotonic clock (startup wall-clock error and lag behind wall time across host suspends per upstream decision 0026).
+  - If the service clock is more than one TTL ahead of the client's local wall clock, `hold()` waits past the true lapse time and loses the lease (`LeaseLostError`).
+  - If the service clock is more than one TTL behind the client's local wall clock, `hold()` renews at the 1 s minimum gap and transient renew failures drop to zero retries because `now_mono >= expiry_mono`.
+  - Caller-supplied `consumer_id` passed as a hostile `str` subclass remains caller misuse, consistent with the 2026-12-12 maintainer ruling for self-shielding transports/sleeps.
+
+#### Proposed follow-up ticket: client-side consumer and outstanding-lease tracking
+
+As requested by the maintainer on 2026-12-17, follow up with a dedicated ticket (suggested `.scratch/mvp-client/issues/10-client-consumer-lease-tracking.md`) for **client-side tracking of consumers and outstanding live leases** on `PachinkoClient`:
+
+- **Problem:** Today `PachinkoClient` tracks only `held_lease_ids` (preventing two concurrent `hold()` blocks on the same `lease_id`). Because `POST /consumers/{consumer_id}/pull` is not fenced by `lease_id` ([BiscuitBin/pachinko#115](https://github.com/BiscuitBin/pachinko/issues/115)), two caller tasks calling `client.acquire_lease(consumer_id, ...)` concurrently for the same `consumer_id` on one client can split records from the same lease, race over release, or lose/delay work.
+- **Proposed scope:** Track active live `Batch`/`Lease` instances per `consumer_id` inside `PachinkoClient` (clearing entries on successful `release()`, confirmed `409 lease_not_active` / `403 lease_not_yours`, or `LeaseLostError` from continuation `pull()`). Decide in the follow-up ticket's design review whether a second `acquire_lease(consumer_id, ...)` while that consumer already has an active live lease on the same client should raise a typed refusal/argument error or emit a warning (and whether an opt-out is needed for recovery paths such as `get_lease()` or `limit=0`).
 
 ## Behaviour
 
