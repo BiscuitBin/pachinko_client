@@ -893,8 +893,10 @@ class PachinkoClient:
         `TransportTimeoutError`, `ProtocolError`, or `ClientClosedError` is safe because
         the route is fenced to `lease_id`; however, `LeaseNotActiveError` (HTTP 409) after
         the lease ended does not prove whether the first mark applied. `MarkResult.expires_at`
-        is milliseconds since the Unix epoch on the service's anchored monotonic clock and is
-        not comparable with local wall time.
+        is milliseconds since the Unix epoch on the service's anchored monotonic clock; it is
+        not comparable with the local wall clock as an exact timestamp (it carries startup
+        wall-clock error and falls behind wall time across a host suspend; `hold()` estimates
+        remaining time from it within documented skew limits).
         """
         return await self._settle("ack", lease_id, consumer_id, record_key)
 
@@ -917,8 +919,10 @@ class PachinkoClient:
         `TransportTimeoutError`, `ProtocolError`, or `ClientClosedError` is safe because
         the route is fenced to `lease_id`; however, `LeaseNotActiveError` (HTTP 409) after
         the lease ended does not prove whether the first mark applied. `MarkResult.expires_at`
-        is milliseconds since the Unix epoch on the service's anchored monotonic clock and is
-        not comparable with local wall time.
+        is milliseconds since the Unix epoch on the service's anchored monotonic clock; it is
+        not comparable with the local wall clock as an exact timestamp (it carries startup
+        wall-clock error and falls behind wall time across a host suspend; `hold()` estimates
+        remaining time from it within documented skew limits).
         """
         return await self._settle("nack", lease_id, consumer_id, record_key)
 
@@ -926,8 +930,9 @@ class PachinkoClient:
         """Call `POST /leases/{lease_id}/renew` and return `RenewResult`.
 
         `RenewResult.expires_at` is milliseconds since the Unix epoch on the service's anchored
-        monotonic clock; it is not comparable with the local wall clock and falls behind wall
-        time across a host suspend.
+        monotonic clock; it is not comparable with the local wall clock as an exact timestamp
+        (it carries startup wall-clock error and falls behind wall time across a host suspend;
+        `hold()` estimates remaining time from it within documented skew limits).
 
         `renew` is never retried automatically. Retrying after `RequestTimeoutError` (`408`) or a
         transport failure is safe because `renew` is fenced to `lease_id` (extending the same

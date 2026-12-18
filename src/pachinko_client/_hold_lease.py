@@ -557,8 +557,10 @@ class _LeaseHoldContextManager(AbstractAsyncContextManager[_LiveLeaseT]):
 
         now_mono = self._timing.monotonic()
         delay = min(backoff, self._timing.renew_retry_max_delay)
-        if now_mono >= anchor.expiry_mono or (now_mono + delay) >= anchor.expiry_mono:
-            self._record_renew_loss(last_error)
+        exhausted = now_mono >= anchor.expiry_mono or (now_mono + delay) >= anchor.expiry_mono
+        if exhausted or self._renew_scope.cancel_called:
+            if exhausted:
+                self._record_renew_loss(last_error)
             return _CycleOutcome.STOP, anchor, backoff
 
         next_backoff = min(backoff * 2.0, self._timing.renew_retry_max_delay)
@@ -585,6 +587,7 @@ class _LeaseHoldContextManager(AbstractAsyncContextManager[_LiveLeaseT]):
         attempt = 0
         backoff = self._timing.renew_retry_base_delay
         last_error: Exception | None = None
+        last_attempt_mono: float | None = None
 
         while not self._renew_scope.cancel_called and not self._is_lease_stopped():
             step_outcome, next_anchor, attempt_error = await self._run_locked_renew_attempt(
@@ -593,13 +596,17 @@ class _LeaseHoldContextManager(AbstractAsyncContextManager[_LiveLeaseT]):
                 last_error=last_error,
             )
             if step_outcome is not None:
-                return step_outcome, next_anchor, None
-            if self._renew_scope.cancel_called or self._is_lease_stopped():
-                return _CycleOutcome.STOP, anchor, None
+                return step_outcome, next_anchor, last_attempt_mono
+
+            last_attempt_mono = self._timing.monotonic()
+            if self._is_lease_stopped():
+                return _CycleOutcome.STOP, anchor, last_attempt_mono
             if attempt_error is None:
-                now_mono = self._timing.monotonic()
-                new_anchor = self._anchor_now(self._target.get_expires_at(), mono_s=now_mono)
-                return _CycleOutcome.CONTINUE, new_anchor, now_mono
+                new_anchor = self._anchor_now(
+                    self._target.get_expires_at(),
+                    mono_s=last_attempt_mono,
+                )
+                return _CycleOutcome.CONTINUE, new_anchor, last_attempt_mono
 
             last_error = attempt_error
             retry_outcome, next_anchor, backoff = await self._wait_retry_backoff(
@@ -608,10 +615,10 @@ class _LeaseHoldContextManager(AbstractAsyncContextManager[_LiveLeaseT]):
                 last_error=last_error,
             )
             if retry_outcome is not None:
-                return retry_outcome, next_anchor, None
+                return retry_outcome, next_anchor, last_attempt_mono
             attempt += 1
 
-        return _CycleOutcome.STOP, anchor, None
+        return _CycleOutcome.STOP, anchor, last_attempt_mono
 
     async def _renew_loop(
         self,
@@ -621,15 +628,16 @@ class _LeaseHoldContextManager(AbstractAsyncContextManager[_LiveLeaseT]):
         """Renew the lease at half remaining time inside `renew_scope` until stopped or lost."""
         try:
             with self._renew_scope:
-                task_status.started()
                 anchor = self._anchor_now(self._target.get_expires_at())
-                last_renew_mono: float | None = None
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                task_status.started()
+                last_attempt_mono: float | None = None
                 while not self._renew_scope.cancel_called and not self._is_lease_stopped():
                     target_mono = anchor.desired_mono
-                    if last_renew_mono is not None:
+                    if last_attempt_mono is not None:
                         target_mono = max(
                             target_mono,
-                            last_renew_mono + self._timing.min_renew_gap,
+                            last_attempt_mono + self._timing.min_renew_gap,
                         )
                     wait_delay = target_mono - self._timing.monotonic()
                     if wait_delay > 0.0:
@@ -641,9 +649,9 @@ class _LeaseHoldContextManager(AbstractAsyncContextManager[_LiveLeaseT]):
                             anchor = self._anchor_now(current_expires_at)
                             continue
 
-                    outcome, anchor, renewed_mono = await self._run_renew_cycle(anchor)
-                    if renewed_mono is not None:
-                        last_renew_mono = renewed_mono
+                    outcome, anchor, cycle_attempt_mono = await self._run_renew_cycle(anchor)
+                    if cycle_attempt_mono is not None:
+                        last_attempt_mono = cycle_attempt_mono
                     if outcome is _CycleOutcome.STOP:
                         return
         except Exception as exc:  # noqa: BLE001 -- renew loop never raises an Exception into the task group (decisions 0018 and 0021).

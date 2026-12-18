@@ -410,7 +410,16 @@ Rework of PR #25 per the 2026-12-17 and 2026-12-18 maintainer rulings, [decision
 | Rework design 3 | `N2` | Neon | Blocker | Never reschedule a due renew while `expires_at` is unchanged; only return to waiting if `expires_at > anchor.expires_at` | Fixed in `2a60ca7484ffc1cf1499e6a2b4163b6aada40f1d`; implemented in `52ede797d596704efd1ed3540d0352370c51fb40` |
 | Rework design 3 | `N3` | Neon | Major | Re-check `ended_on_service` and `release_result` after every background attempt before recording a loss (handles unlocked `ack()` + in-flight renew `409` race) | Fixed in `2a60ca7484ffc1cf1499e6a2b4163b6aada40f1d`; implemented in `52ede797d596704efd1ed3540d0352370c51fb40` |
 | Rework design 3 | `N5`, `N6`, `N7` | Neon | Minor | Guard `Observe*ActionConfirmedEnded` for `pull` on active/unreleased objects; single tracking-rollback `finally` across all 3 stages; pre-wire guard on second/ended `release()`; fill test-plan gaps | Fixed in `2a60ca7484ffc1cf1499e6a2b4163b6aada40f1d`; implemented in `5490cf1b1bce70d43257f656efb97af6546dc8cc` & `52ede797d596704efd1ed3540d0352370c51fb40` |
-| Rework hand-back | — | Astra, Neon, code-review | — | Rework hand-back review after Phase 2 | `MANAGER TO RUN` |
+| Rework hand-back (`a46d488eccef084fa23b6fe31b9b06d1e7162496`) | `A1` | Astra | Major | Failed renew followed by expiry extension could skip the 1 s minimum renew gap | Fixed in this hand-back fix commit (test-first): `_run_renew_cycle` records `last_attempt_mono` after every completed attempt (success or failure) and preserves it on retry resets; added `test_failed_renew_then_short_ack_extension_still_enforces_one_second_minimum_gap` (red before fix, green after on both backends) |
+| Rework hand-back | `A2=N4` | Astra, Neon | Major | Shutdown dropped a retryable renew failure instead of delivering `DeliverShutdownRenewExhausted` | Fixed in this hand-back fix commit (test-first): `_run_renew_cycle` and `_wait_retry_backoff` evaluate exhaustion in the shutdown window (`now_mono >= expiry_mono` or `now_mono + delay >= expiry_mono`), recording `LeaseLostError` with `skip_exit_release = False` while still exiting cleanly when retries remain; added `test_inflight_retryable_renew_during_exit_shutdown_follows_exhaustion_spec` across `TransportError`, `TransportTimeoutError`, `RequestTimeoutError`, and non-exhausted shutdown (red before fix, green after on both backends) |
+| Rework hand-back | `A3=N2` | Astra, Neon | Major | Unwanted-lease release in `build_pull_lease_lost` was untested under outer cancellation | Fixed in this hand-back fix commit: added `test_live_pull_different_lease_id_unwanted_release_runs_shielded_under_outer_cancel` (`batch`/`lease` x `completes`/`times-out`); verified removing `shield=True` at `_hold_lease.py:386` fails all 8 cases across both backends |
+| Rework hand-back | `A4=N1` | Astra, Neon | Major | Startup-abort test raced an unsynchronised cancel and accepted `body_ran = True` | Fixed in this hand-back fix commit: `_renew_loop` anchors and runs `checkpoint_if_cancelled()` before `task_status.started()`; rewrote `test_startup_abort_during_tg_start_rolls_back_tracking_and_tg` to cancel deterministically on the first `wall_time()` call inside `_renew_loop` and unconditionally assert `not body_ran`, `outer_scope.cancelled_caught`, zero releases, empty `_held_lease_ids`, rolled-back `is_held`, and zero leaked tasks |
+| Rework hand-back | `N3` | Neon | Major | Late outer cancellation during Shielded block 2 (`checkpoint_if_cancelled()`) was untested | Fixed in this hand-back fix commit: added `test_late_outer_cancel_during_shielded_release_delivers_cancel_across_rows_1_to_4` across precedence rows 1–4; verified removing `checkpoint_if_cancelled()` at `_hold_lease.py:694` fails all 8 cases across both backends |
+| Rework hand-back | `N5` | Neon | Major | README test flow 2 did not wait for `LEASE_V7_ALT`'s immediate renew | Fixed in this hand-back fix commit: `test_readme_target_api_example_runs_against_respx2` now configures a fresh `flow2_clock` with watchdog, waits on `flow2_clock.wait_started(1)`, and asserts `alt_renew_route.call_count == 1` and `recovered_lease.expires_at == exp3` |
+| Rework hand-back | `N6` | Neon | Minor | `ClientClosedError` before an attempt (closing client while renew sleeps) was untested | Fixed in this hand-back fix commit: added `test_renew_client_closed_before_attempt_is_fatal_with_no_request_or_retry` (`supplied-http-client` and `pachinko-client`), asserting `0` renew requests, `0` retries, `LeaseLostError(cause=ClientClosedError)`, `0` release wire calls, and the `LeaseReleaseError` note naming `(ClientClosedError)` |
+| Rework hand-back | `N7` | Neon | Minor | Six needless `# type: ignore` comments in `tests/test_hold_lease.py` | Fixed in this hand-back fix commit: removed all six (`1018`, `3704`, `3960`, `4195`, `4197`, `4205`) using `isinstance` narrowing and `_ack_record`/`_nack_record` helpers |
+| Rework hand-back | `N8` | Neon | Minor | Stale `expires_at` wording on `PachinkoClient.ack`, `nack`, and `renew` docstrings | Fixed in this hand-back fix commit: updated `src/pachinko_client/_client.py` `ack`, `nack`, and `renew` docstrings to Decision 0021 wording matching `MarkResult`/`RenewResult`, and extended `test_hold_and_acquire_lease_docstrings_document_clock_skew_and_recovery` |
+| Rework hand-back 2 | — | Astra, Neon | — | Scoped re-review of hand-back fix round and final mutations | `MANAGER TO RUN` |
 
 #### Rework hand-back review triage (Astra and Neon at `a46d488`)
 
@@ -431,14 +440,15 @@ The review read `git diff main...HEAD`. Both reviewers exited 0 and wrote a revi
 - **Builder offline checks (sandbox lacks `just` and `lychee`):**
   - `uv run --frozen ruff format --check src/ tests/ scripts/`: `63 files already formatted`
   - `uv run --frozen ruff check src/ tests/ scripts/`: `All checks passed!`
-  - `uv run --frozen mypy`: `Success: no issues found in 63 source files`
+  - `uv run --frozen mypy src/ tests/ scripts/`: `Success: no issues found in 63 source files`
   - `uv run --frozen tach check && uv run --frozen tach check-external`: `All modules validated!` and `All external dependencies validated!`
   - `uv run --frozen python scripts/check_py_lint.py && uv run --frozen python scripts/check_py_typecheck.py && uv run --frozen python scripts/check_boundaries.py && uv run --frozen python scripts/check_toml.py && uv run --frozen python scripts/secret_scan.py && uv run --frozen python scripts/check_lockfile.py && uv lock --check --offline`: all passed (`0` violations)
   - `uv run --frozen python scripts/spec_gate.py`: `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`
   - `uv run --frozen python scripts/wheel_smoke.py`: sdist, clean API import (without `typer`/`click`/`rich`), and CLI console script + `python -m` all passed
   - `uv run --frozen prek run typos --all-files && uv run --frozen prek run markdownlint-cli2 --all-files && uv run --frozen prek run editorconfig-checker --all-files`: all passed
-  - `uv run --frozen pytest --inline-snapshot=disable` across all 33 non-`just` test files (including `tests/test_hold_lease.py`, `tests/test_api.py`, `tests/test_refusals.py`, `tests/test_structured_concurrency.py`, all route/CLI/Pact/wheel-smoke suites): `2779 passed, 4 skipped` (and `10 passed` non-`just` cases in `tests/test_specs.py`; 72/72 planned rework test names present verbatim; `git diff origin/main -- tests/test_cli.py` empty)
-  - Offline combined line + branch coverage over `src/pachinko_client` (`coverage run` + `coverage report --rcfile=.coveragerc`, 95% floor, across the 33 non-`just` test files): `TOTAL 1616 stmts, 23 miss, 406 branches, 17 brpart -> 97.92%` (`_types.py` 98.98%, `_client.py` 98.27%, `_hold_lease.py` 94.71%, `_codecs.py`/`_errors.py`/`_refusals.py`/`__init__.py` 100.00%, `cli.py` 99.70%)
+  - `uv run --frozen pytest tests/test_hold_lease.py` (with `inline-snapshot` enabled): `345 passed` (0 snapshot diffs)
+  - `uv run --frozen pytest --inline-snapshot=disable` across all 33 non-`just` test files (including `tests/test_hold_lease.py`, `tests/test_api.py`, `tests/test_refusals.py`, `tests/test_structured_concurrency.py`, all route/CLI/Pact/wheel-smoke suites): `2809 passed, 4 skipped` (and `10 passed` non-`just` cases in `tests/test_specs.py`; 72/72 planned rework test names present verbatim plus hand-back regression tests; `git diff origin/main -- tests/test_cli.py` empty)
+  - Offline combined line + branch coverage over `src/pachinko_client` (`coverage run` + `coverage report --rcfile=.coveragerc`, 95% floor, across the 33 non-`just` test files): `TOTAL 1620 stmts, 21 miss, 408 branches, 17 brpart -> 98.03%` (`_types.py` 98.98%, `_client.py` 98.27%, `_hold_lease.py` 95.13%, `_codecs.py`/`_errors.py`/`_refusals.py`/`__init__.py` 100.00%, `cli.py` 99.70%)
 - **Manager gates (`MANAGER TO RUN`):**
   - `just snapshots`: `MANAGER TO RUN`
   - `just spec-gate`: `MANAGER TO RUN`
@@ -446,28 +456,36 @@ The review read `git diff main...HEAD`. Both reviewers exited 0 and wrote a revi
 
 ##### Rework fail-then-pass mutations (`MANAGER TO RUN`)
 
-1. **Rework Mutation 1 — unshield only Shielded block 2 (`src/pachinko_client/_hold_lease.py:835`):**
-   - Change `with anyio.CancelScope(shield=True):` on line 835 to `with anyio.CancelScope(shield=False):` (leaving Shielded block 1 on line 808 shielded).
+1. **Rework Mutation 1 — unshield only Shielded block 2 (`src/pachinko_client/_hold_lease.py:843`):**
+   - Change `with anyio.CancelScope(shield=True):` on line 843 to `with anyio.CancelScope(shield=False):` (leaving Shielded block 1 on line 816 shielded).
    - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_outer_cancellation_runs_shielded_release_and_propagates` (fails on both `asyncio` and `trio` because `_checkpointing_release` awaits `anyio.lowlevel.checkpoint()`; passes on revert).
    - Output: `MANAGER TO RUN`
 2. **Rework Mutation 2 — swallow fatal renew error (`src/pachinko_client/_hold_lease.py:463-474`):**
    - Replace the body of `_LeaseHoldContextManager._record_renew_loss` (lines 465–474) with `del cause` / `return`.
    - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_renew_fatal_lease_not_active_cancels_body_skips_release_and_raises_lease_lost` (fails on both `asyncio` and `trio` via the 2 s watchdog without hanging; passes on revert).
    - Output: `MANAGER TO RUN`
-3. **Rework Mutation 3 — remove delayed shield (`src/pachinko_client/_hold_lease.py:762`):**
-   - Replace `self._renew_scope.shield = True` on line 762 with `pass`.
+3. **Rework Mutation 3 — remove delayed shield (`src/pachinko_client/_hold_lease.py:770`):**
+   - Replace `self._renew_scope.shield = True` on line 770 with `pass`.
    - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_delayed_shield_keeps_renewing_while_body_drains_under_outer_cancellation` (fails on both `asyncio` and `trio` via the 2 s watchdog without hanging; passes on revert).
    - Output: `MANAGER TO RUN`
 4. **Rework Mutation 4 — simplify `_safe_cause_class_name` to `str(...)` (`src/pachinko_client/_hold_lease.py:44`):**
    - Replace `name = str.__str__(_TYPE_NAME_DESCRIPTOR.__get__(type(cause)))` on line 44 with `name = str(_TYPE_NAME_DESCRIPTOR.__get__(type(cause)))`.
    - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_safe_cause_class_name_rejects_hostile_str_subclass_and_fails_if_simplified_to_str` (fails with `RuntimeError: simplified str(name) must fail here`; passes on revert).
    - Output: `MANAGER TO RUN`
+5. **Rework Mutation 5 (A3=N2) — unshield unwanted-lease release (`src/pachinko_client/_hold_lease.py:386`):**
+   - Change `with anyio.CancelScope(shield=True):` on line 386 to `with anyio.CancelScope(shield=False):`.
+   - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_live_pull_different_lease_id_unwanted_release_runs_shielded_under_outer_cancel` (fails all 8 cases across `asyncio`/`trio` x `batch`/`lease` x `completes`/`times-out`; passes on revert).
+   - Output: `MANAGER TO RUN`
+6. **Rework Mutation 6 (N3) — remove late-cancellation `checkpoint_if_cancelled()` (`src/pachinko_client/_hold_lease.py:694`):**
+   - Replace `await anyio.lowlevel.checkpoint_if_cancelled()` on line 694 with `pass`.
+   - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_late_outer_cancel_during_shielded_release_delivers_cancel_across_rows_1_to_4` (fails all 8 cases across `asyncio`/`trio` x rows 1–4; passes on revert).
+   - Output: `MANAGER TO RUN`
 
 #### Rework wire facts, spec amendments, and known limits
 
 - **Authoritative upstream references:** `BiscuitBin/pachinko`, branch `quint-spec`, commit `2df967e4149c31a71b515d55093835d84905494e` (`docs/reference/http-api.md`, "Routes", "Errors", "Request timeout", "Shutdown"), `docs/decisions/0026-clock-model.md` ("Open point 7: the source"), and [BiscuitBin/pachinko#115](https://github.com/BiscuitBin/pachinko/issues/115) (unfenced `POST /consumers/{consumer_id}/pull` workaround).
 - **Decisions and specs:** New [decision 0021](../../../docs/decisions/0021-live-leases-and-hold.md) amends [decision 0012](../../../docs/decisions/0012-structured-concurrency.md) and supersedes the seven parts of [decision 0018](../../../docs/decisions/0018-mvp-client-scope.md) listed in `### Rework surface and decisions`; decisions `0012`, `0018`, `0019`, and `0020` remain untouched. Specs updated spec-first in `docs/specs/{wire,helper,lease,client,settle,renew_release}.allium`.
-- **Known limits documented on public docstrings (`acquire_lease`, `get_lease`, `Batch`, `Lease`, `Batch.hold`, `MarkResult`, `RenewResult`):**
+- **Known limits documented on public docstrings (`acquire_lease`, `get_lease`, `ack`, `nack`, `renew`, `Batch`, `Lease`, `Batch.hold`, `MarkResult`, `RenewResult`):**
   - `expires_at` comes from the service's anchored monotonic clock (startup wall-clock error and lag behind wall time across host suspends per upstream decision 0026).
   - If the service clock is more than one TTL ahead of the client's local wall clock, `hold()` waits past the true lapse time and loses the lease (`LeaseLostError`).
   - If the service clock is more than one TTL behind the client's local wall clock, `hold()` renews at the 1 s minimum gap and transient renew failures drop to zero retries because `now_mono >= expiry_mono`.
