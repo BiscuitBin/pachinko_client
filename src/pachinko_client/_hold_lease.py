@@ -6,7 +6,6 @@ import math
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from enum import Enum
 from types import TracebackType
 
 import anyio
@@ -299,11 +298,6 @@ class HoldLeaseRequest:
     policy: LeaseHoldPolicy
 
 
-class _RenewAttemptOutcome(Enum):
-    SUCCEEDED = "succeeded"
-    CANCELLED = "cancelled"
-
-
 @dataclass(frozen=True, slots=True)
 class _BodyExitInfo:
     """Classified result of exiting `body_scope` at the start of `__aexit__`."""
@@ -337,39 +331,28 @@ def _classify_body_exit(
     cancelled_cls: type[BaseException],
 ) -> _BodyExitInfo:
     """Classify the body exit after `body_scope.__exit__`."""
-    if raised_remainder is not None:
-        if _is_pure_cancellation(raised_remainder, cancelled_cls):
-            return _BodyExitInfo(
-                suppressed=suppressed,
-                raised_remainder=raised_remainder,
-                outer_cancelled=True,
-                body_exc=None,
-            )
-        return _BodyExitInfo(
-            suppressed=suppressed,
-            raised_remainder=raised_remainder,
-            outer_cancelled=False,
-            body_exc=raised_remainder,
-        )
-    if exc_val is None or suppressed:
+    effective_exc = (
+        raised_remainder if raised_remainder is not None else (None if suppressed else exc_val)
+    )
+    if effective_exc is None:
         return _BodyExitInfo(
             suppressed=suppressed,
             raised_remainder=None,
             outer_cancelled=False,
             body_exc=None,
         )
-    if _is_pure_cancellation(exc_val, cancelled_cls):
+    if _is_pure_cancellation(effective_exc, cancelled_cls):
         return _BodyExitInfo(
-            suppressed=False,
-            raised_remainder=None,
+            suppressed=suppressed,
+            raised_remainder=raised_remainder,
             outer_cancelled=True,
             body_exc=None,
         )
     return _BodyExitInfo(
-        suppressed=False,
-        raised_remainder=None,
+        suppressed=suppressed,
+        raised_remainder=raised_remainder,
         outer_cancelled=False,
-        body_exc=exc_val,
+        body_exc=effective_exc,
     )
 
 
@@ -426,8 +409,8 @@ class _HoldLeaseContextManager(AbstractAsyncContextManager[HeldLease]):
         )
         self._body_scope.cancel()
 
-    async def _attempt_single_renew(self) -> _RenewAttemptOutcome | Exception:
-        """Run one bounded `renew` attempt and classify success, cancellation, or error."""
+    async def _attempt_single_renew(self) -> Exception | None:
+        """Run one bounded `renew` attempt; return `None` on success or the failing `Exception`."""
         caught: Exception | None = None
         with anyio.move_on_after(self._policy.renew_attempt_timeout):
             try:
@@ -439,12 +422,10 @@ class _HoldLeaseContextManager(AbstractAsyncContextManager[HeldLease]):
                 caught = exc
             else:
                 self._state.expires_at = renewed.expires_at
-                return _RenewAttemptOutcome.SUCCEEDED
+                return None
 
         if caught is not None:
             return caught
-        if self._renew_scope.cancel_called:
-            return _RenewAttemptOutcome.CANCELLED
         msg = f"Lease renew attempt exceeded {self._policy.renew_attempt_timeout}s deadline."
         return TransportTimeoutError(msg)
 
@@ -453,13 +434,11 @@ class _HoldLeaseContextManager(AbstractAsyncContextManager[HeldLease]):
         retry_delays = self._policy.renew_retry_delays
         attempt = 0
         while True:
-            outcome = await self._attempt_single_renew()
-            if outcome is _RenewAttemptOutcome.SUCCEEDED:
+            error = await self._attempt_single_renew()
+            if error is None:
                 return True
-            if outcome is _RenewAttemptOutcome.CANCELLED:
-                return False
-            if not _is_retryable_renew_error(outcome) or attempt >= len(retry_delays):
-                self._record_renew_loss(outcome)
+            if not _is_retryable_renew_error(error) or attempt >= len(retry_delays):
+                self._record_renew_loss(error)
                 return False
             if self._renew_scope.cancel_called:
                 return False
@@ -535,19 +514,15 @@ class _HoldLeaseContextManager(AbstractAsyncContextManager[HeldLease]):
         release_error: LeaseReleaseError | None,
     ) -> bool:
         """Apply Decision 0018 Section 8 exception precedence and pending cancellation."""
-        if exit_info.outer_cancelled:
+        if exit_info.outer_cancelled or exit_info.body_exc is not None:
+            if exit_info.body_exc is not None:
+                _attach_secondary_notes(
+                    exit_info.body_exc,
+                    renew_error=renew_error,
+                    release_error=release_error,
+                )
             if exit_info.raised_remainder is not None:
                 raise exit_info.raised_remainder
-            return False
-
-        if exit_info.body_exc is not None:
-            _attach_secondary_notes(
-                exit_info.body_exc,
-                renew_error=renew_error,
-                release_error=release_error,
-            )
-            if exit_info.raised_remainder is not None:
-                raise exit_info.body_exc
             return False
 
         await anyio.lowlevel.checkpoint_if_cancelled()
@@ -594,6 +569,7 @@ class _HoldLeaseContextManager(AbstractAsyncContextManager[HeldLease]):
         self._body_scope = anyio.CancelScope()
         self._renew_error = None
 
+        await anyio.lowlevel.checkpoint_if_cancelled()
         try:
             await self._request.task_group.start(self._renew_loop)
         except BaseException:

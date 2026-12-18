@@ -1,6 +1,6 @@
 # Agent instructions
 
-`pachinko-client` is an MVP pure-Python `anyio` client (`pachinko_client`) and Typer CLI (`pachinko-client`) for the `pachinko` work queue (`BiscuitBin/pachinko`). The shared client core (`PachinkoClient`, codecs, refusal decoder, error taxonomy) and the `healthz`, `readyz`, `publish`, `publish-batch`, `pull`, `lease`, `ack`, `nack`, `renew`, and `release` routes (library and CLI) are implemented alongside `--help`, `--version`, `version`, and developer tooling; the `hold_lease` library helper follows in `.scratch/mvp-client/` — do not add it unless a ticket asks for it.
+`pachinko-client` is an MVP pure-Python `anyio` client (`pachinko_client`) and Typer CLI (`pachinko-client`) for the `pachinko` work queue (`BiscuitBin/pachinko`). The shared client core (`PachinkoClient`, codecs, refusal decoder, error taxonomy), the `healthz`, `readyz`, `publish`, `publish-batch`, `pull`, `lease`, `ack`, `nack`, `renew`, and `release` routes (library and CLI), and the `hold_lease` library helper (`PachinkoClient.hold_lease`, `LeaseHoldPolicy`, `DEFAULT_LEASE_HOLD_POLICY`, `HeldLease`, `LeaseLostError`, `LeaseReleaseError`) are implemented alongside `--help`, `--version`, `version`, and developer tooling.
 
 ## Setup and definition of done
 

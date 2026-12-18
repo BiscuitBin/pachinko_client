@@ -4,7 +4,7 @@
 
 ## Status
 
-Early development. `pachinko-client` currently implements the shared `anyio` client core (`PachinkoClient`, wire codecs, refusal decoder, error taxonomy) and the `healthz`, `readyz`, `publish`, `publish-batch`, `pull`, `lease`, `ack`, `nack`, `renew`, and `release` routes in both the Python API and the `pachinko-client` CLI (alongside `--help`, `--version`, and `version`). The `hold_lease` library helper follows in `.scratch/mvp-client/`.
+Early development. `pachinko-client` currently implements the shared `anyio` client core (`PachinkoClient`, wire codecs, refusal decoder, error taxonomy), the `healthz`, `readyz`, `publish`, `publish-batch`, `pull`, `lease`, `ack`, `nack`, `renew`, and `release` routes in both the Python API and the `pachinko-client` CLI (alongside `--help`, `--version`, and `version`), and the `hold_lease` library helper (`PachinkoClient.hold_lease`, `LeaseHoldPolicy`, `DEFAULT_LEASE_HOLD_POLICY`, `HeldLease`, `LeaseLostError`, `LeaseReleaseError`).
 
 ## Run from source
 

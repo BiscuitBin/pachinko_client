@@ -626,7 +626,7 @@ class PachinkoClient:
         that will not be handed out again under that lease.
 
         Call `get_lease(consumer_id)` with a working client before pulling again. Because
-        `get_lease` returns `lease_id` and the held records without extending the lease, and
+        `get_lease` returns `lease_id` and the held records but does not extend the lease, and
         `hold_lease` waits `policy.renew_interval` before its first renewal, call
         `renew(lease.lease_id, consumer_id)` before entering `hold_lease`::
 
