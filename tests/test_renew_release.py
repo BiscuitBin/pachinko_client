@@ -506,12 +506,14 @@ async def test_renew_and_release_accept_batch_lease_id_shapes(
     """`renew` and `release` accept every `LeaseId` shape that `Batch` can carry."""
     batch_v7 = Batch(
         lease_id=LeaseId(VALID_UUIDV7),
+        consumer_id="consumer-1",
         pocket_key="orders",
         expires_at=EXPIRES_AT,
         records=(),
     )
     batch_v4 = Batch(
         lease_id=LeaseId(VALID_UUIDV4),
+        consumer_id="consumer-1",
         pocket_key="orders",
         expires_at=EXPIRES_AT,
         records=(),

@@ -27,6 +27,7 @@ from pachinko_client._errors import (
     TransportError,
     TransportTimeoutError,
 )
+from pachinko_client._hold_lease import LeaseLostError, LeaseReleaseError
 from pachinko_client._types import (
     DEFAULT_TIMEOUT,
     Batch,
@@ -66,8 +67,10 @@ __all__ = [
     "InvalidArgumentError",
     "Lease",
     "LeaseId",
+    "LeaseLostError",
     "LeaseNotActiveError",
     "LeaseNotYoursError",
+    "LeaseReleaseError",
     "Mark",
     "MarkConflictError",
     "MarkResult",

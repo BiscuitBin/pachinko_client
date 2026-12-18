@@ -13,6 +13,7 @@ import respx2
 
 import pachinko_client
 from pachinko_client import PachinkoClient
+from pachinko_client._codecs import LeaseId
 from pachinko_client._errors import (
     BODY_EXCERPT_MAX_CHARS,
     BadRequestError,
@@ -35,6 +36,7 @@ from pachinko_client._errors import (
     TransportError,
     TransportTimeoutError,
 )
+from pachinko_client._hold_lease import LeaseLostError, LeaseReleaseError
 from pachinko_client._refusals import REFUSAL_MAP, decode_refusal
 
 EXPECTED_REFUSAL_ROWS: list[tuple[int, str, type[RefusalError]]] = [
@@ -546,6 +548,7 @@ def test_decode_refusal_rejects_non_standard_json_constants(constant: bytes) -> 
 
 def _sample_exported_errors() -> list[PachinkoError]:
     """Construct one instance of every exported PachinkoError class."""
+    sample_lease_id = LeaseId("01960c90-7c4e-7b2a-9a1b-1234567890ab")
     samples: list[PachinkoError] = [
         PachinkoError("base detail"),
         ClientClosedError("client closed"),
@@ -563,6 +566,27 @@ def _sample_exported_errors() -> list[PachinkoError]:
             code="request_timeout",
             message="owner busy",
             consumer_id="worker-9",
+        ),
+        LeaseLostError(
+            sample_lease_id,
+            "consumer-1",
+            LeaseNotActiveError(
+                status_code=HTTP_CONFLICT,
+                code="lease_not_active",
+                message="lease lapsed",
+            ),
+        ),
+        LeaseReleaseError(
+            sample_lease_id,
+            "consumer-1",
+            TransportError("socket closed"),
+            timed_out=False,
+        ),
+        LeaseReleaseError(
+            sample_lease_id,
+            "consumer-1",
+            None,
+            timed_out=True,
         ),
     ]
     return samples
@@ -588,14 +612,39 @@ def _assert_same_error(original: PachinkoError, restored: object) -> None:
     if isinstance(original, PullTimeoutError):
         assert isinstance(restored, PullTimeoutError)
         assert restored.consumer_id == original.consumer_id
+    if isinstance(original, LeaseLostError):
+        assert isinstance(restored, LeaseLostError)
+        assert restored.lease_id == original.lease_id
+        assert restored.consumer_id == original.consumer_id
+        assert type(restored.cause) is type(original.cause)
+        assert str(restored.cause) == str(original.cause)
+    if isinstance(original, LeaseReleaseError):
+        assert isinstance(restored, LeaseReleaseError)
+        assert restored.lease_id == original.lease_id
+        assert restored.consumer_id == original.consumer_id
+        assert restored.timed_out is original.timed_out
+        if original.cause is None:
+            assert restored.cause is None
+        else:
+            assert type(restored.cause) is type(original.cause)
+            assert str(restored.cause) == str(original.cause)
+
+
+_ALLOWED_PICKLE_MODULES = frozenset(
+    {
+        "pachinko_client._codecs",
+        "pachinko_client._errors",
+        "pachinko_client._hold_lease",
+    },
+)
 
 
 class _ErrorUnpickler(pickle.Unpickler):
-    """Restricted unpickler allowing only `pachinko_client._errors` globals."""
+    """Restricted unpickler allowing only pachinko_client error and codec globals."""
 
     def find_class(self, module: str, name: str) -> object:
-        """Allow only `pachinko_client._errors` error classes and reconstructors."""
-        if module != "pachinko_client._errors":
+        """Allow only pachinko_client error, lease-helper, and codec pickle globals."""
+        if module not in _ALLOWED_PICKLE_MODULES:
             msg = f"Unexpected pickle global: {module}.{name}"
             raise pickle.UnpicklingError(msg)
         return super().find_class(module, name)

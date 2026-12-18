@@ -63,6 +63,7 @@ def test_lease_types_and_mark_enum_are_frozen_slotted_and_exact() -> None:
     )
     lease = Lease(
         lease_id=LeaseId(VALID_UUIDV7),
+        consumer_id="consumer-1",
         pocket_key="orders",
         expires_at=EXPIRES_AT,
         records=(held,),
@@ -70,6 +71,7 @@ def test_lease_types_and_mark_enum_are_frozen_slotted_and_exact() -> None:
 
     assert lease == Lease(
         lease_id=LeaseId(VALID_UUIDV7),
+        consumer_id="consumer-1",
         pocket_key="orders",
         expires_at=EXPIRES_AT,
         records=(
@@ -81,6 +83,12 @@ def test_lease_types_and_mark_enum_are_frozen_slotted_and_exact() -> None:
             ),
         ),
     )
+    assert lease.consumer_id == "consumer-1"
+    assert lease.release_result is None
+    assert Lease.__hash__ is None
+    lease_obj: object = lease
+    with pytest.raises(TypeError, match="unhashable"):
+        hash(lease_obj)
     assert not hasattr(held, "__dict__")
     assert not hasattr(lease, "__dict__")
 
@@ -153,6 +161,7 @@ async def test_get_lease_decodes_all_marks_and_sends_no_body(
 
     assert lease == Lease(
         lease_id=LeaseId(lease_id_raw),
+        consumer_id="consumer-1",
         pocket_key=pocket_key,
         expires_at=EXPIRES_AT,
         records=(
@@ -183,6 +192,7 @@ async def test_get_lease_decodes_all_marks_and_sends_no_body(
         {
             "01960c90-7c4e-7b2a-9a1b-1234567890ab": Lease(
                 lease_id=LeaseId(value="01960c90-7c4e-7b2a-9a1b-1234567890ab"),
+                consumer_id="consumer-1",
                 pocket_key="orders",
                 expires_at=1700000000000,
                 records=(
@@ -203,6 +213,7 @@ async def test_get_lease_decodes_all_marks_and_sends_no_body(
             ),
             "550e8400-e29b-41d4-a716-446655440000": Lease(
                 lease_id=LeaseId(value="550e8400-e29b-41d4-a716-446655440000"),
+                consumer_id="consumer-1",
                 pocket_key="",
                 expires_at=1700000000000,
                 records=(
@@ -229,6 +240,44 @@ async def test_get_lease_decodes_all_marks_and_sends_no_body(
     )
 
 
+async def test_get_lease_sets_consumer_id_and_preserves_wire_contract(
+    respx2_router: respx2.MockRouter,
+) -> None:
+    """`get_lease` binds `consumer_id` and `release_result=None` on the returned live `Lease`."""
+    route = respx2_router.get(f"{BASE_URL}/consumers/worker-alpha/lease").respond(
+        HTTP_OK,
+        json={
+            "lease_id": VALID_UUIDV7,
+            "pocket_key": "orders",
+            "expires_at": EXPIRES_AT,
+            "records": [
+                {
+                    "record_key": "rec-1",
+                    "rank": 1,
+                    "payload": encode_payload(b"hello"),
+                    "mark": "unsettled",
+                },
+            ],
+        },
+    )
+
+    async with PachinkoClient(BASE_URL) as client:
+        lease = await client.get_lease("worker-alpha")
+
+    assert route.call_count == 1
+    assert route.calls[0].request.method == "GET"
+    assert route.calls[0].request.content == b""
+    assert isinstance(lease, Lease)
+    assert lease.consumer_id == "worker-alpha"
+    assert lease.release_result is None
+    assert lease.lease_id == LeaseId(VALID_UUIDV7)
+    assert lease.pocket_key == "orders"
+    assert lease.expires_at == EXPIRES_AT
+    assert lease.records == (
+        HeldRecord(record_key="rec-1", rank=1, payload=b"hello", mark=Mark.UNSETTLED),
+    )
+
+
 async def test_get_lease_allows_empty_records_list(respx2_router: respx2.MockRouter) -> None:
     """`get_lease` decodes an active lease holding zero records."""
     respx2_router.get(f"{BASE_URL}/consumers/consumer-1/lease").respond(
@@ -246,6 +295,7 @@ async def test_get_lease_allows_empty_records_list(respx2_router: respx2.MockRou
 
     assert lease == Lease(
         lease_id=LeaseId(VALID_UUIDV7),
+        consumer_id="consumer-1",
         pocket_key="orders",
         expires_at=EXPIRES_AT,
         records=(),
@@ -253,6 +303,7 @@ async def test_get_lease_allows_empty_records_list(respx2_router: respx2.MockRou
     assert lease == snapshot(
         Lease(
             lease_id=LeaseId(value="01960c90-7c4e-7b2a-9a1b-1234567890ab"),
+            consumer_id="consumer-1",
             pocket_key="orders",
             expires_at=1700000000000,
             records=(),
@@ -314,6 +365,7 @@ async def test_get_lease_200_with_hostile_charset_decodes_strictly_as_utf8(
 
     assert lease == Lease(
         lease_id=LeaseId(VALID_UUIDV7),
+        consumer_id="consumer-1",
         pocket_key="café",
         expires_at=EXPIRES_AT,
         records=(HeldRecord(record_key="日本語", rank=1, payload=b"ok", mark=Mark.ACKED),),
@@ -321,6 +373,7 @@ async def test_get_lease_200_with_hostile_charset_decodes_strictly_as_utf8(
     assert lease == snapshot(
         Lease(
             lease_id=LeaseId(value="01960c90-7c4e-7b2a-9a1b-1234567890ab"),
+            consumer_id="consumer-1",
             pocket_key="café",
             expires_at=1700000000000,
             records=(HeldRecord(record_key="日本語", rank=1, payload=b"ok", mark=Mark.ACKED),),

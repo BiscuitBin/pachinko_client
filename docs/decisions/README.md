@@ -54,3 +54,4 @@ Add each new record to the index below.
 | [0018](0018-mvp-client-scope.md) | MVP client scope and wire contract |
 | [0019](0019-client-spec-layout-and-wire-imports.md) | Client specification layout, wire imports, and amendment rule |
 | [0020](0020-inline-snapshots.md) | Inline snapshots beside assertions |
+| [0021](0021-live-leases-and-hold.md) | Live lease objects, `lease.hold()`, and `acquire_lease` |

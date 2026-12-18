@@ -252,7 +252,7 @@ async def test_ack_and_nack_accept_every_lease_id_held_by_batch(
     )
 
     async with PachinkoClient(BASE_URL) as client:
-        pulled = await client.pull("consumer-1", 1)
+        pulled = await client.acquire_lease("consumer-1", 1)
         assert isinstance(pulled, Batch)
         lease_arg: LeaseId | str = pulled.lease_id if pass_as_object else str(pulled.lease_id)
         result = await _call_mark(client, action, lease_arg, "consumer-1", "rec-1")

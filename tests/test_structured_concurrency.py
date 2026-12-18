@@ -10,14 +10,17 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SRC_ROOT = (REPO_ROOT / "src").resolve()
 TESTS_DIR = REPO_ROOT / "tests"
 PYTEST_INI = REPO_ROOT / "pytest.ini"
 CLI_MODULE = (REPO_ROOT / "src" / "pachinko_client" / "cli.py").resolve()
+HOLD_LEASE_MODULE = (REPO_ROOT / "src" / "pachinko_client" / "_hold_lease.py").resolve()
 
 
-def _collect_anyio_aliases(tree: ast.AST) -> tuple[set[str], set[str]]:
+def _collect_anyio_aliases(tree: ast.AST) -> tuple[set[str], set[str], set[str]]:
     anyio_aliases: set[str] = set()
     run_aliases: set[str] = set()
+    tg_aliases: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             anyio_aliases.update(
@@ -33,12 +36,17 @@ def _collect_anyio_aliases(tree: ast.AST) -> tuple[set[str], set[str]]:
             run_aliases.update(
                 alias.asname or "run" for alias in node.names if alias.name == "run"
             )
-    return anyio_aliases, run_aliases
+            tg_aliases.update(
+                alias.asname or "create_task_group"
+                for alias in node.names
+                if alias.name == "create_task_group"
+            )
+    return anyio_aliases, run_aliases, tg_aliases
 
 
 def _scan_file_for_anyio_run(path: Path) -> list[str]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    anyio_aliases, run_aliases = _collect_anyio_aliases(tree)
+    anyio_aliases, run_aliases, _ = _collect_anyio_aliases(tree)
     violations: list[str] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -66,6 +74,86 @@ def find_disallowed_anyio_run_calls(
     for path in sorted(paths):
         if path.resolve() not in allowed_paths:
             violations.extend(_scan_file_for_anyio_run(path))
+    return violations
+
+
+def _find_create_task_group_nodes(path: Path) -> tuple[list[ast.Call], set[int]]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    anyio_aliases, _, tg_aliases = _collect_anyio_aliases(tree)
+    async_with_expr_ids = {
+        id(item.context_expr)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncWith)
+        for item in node.items
+    }
+    calls: list[ast.Call] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_attr_call = (
+            isinstance(func, ast.Attribute)
+            and func.attr == "create_task_group"
+            and isinstance(func.value, ast.Name)
+            and func.value.id in anyio_aliases
+        )
+        is_direct_call = isinstance(func, ast.Name) and func.id in tg_aliases
+        if is_attr_call or is_direct_call:
+            calls.append(node)
+    calls.sort(key=lambda call: (call.lineno, call.col_offset))
+    return calls, async_with_expr_ids
+
+
+def _scan_file_for_create_task_group(
+    path: Path,
+    *,
+    forbid_all: bool,
+    allowed_library_count: int | None = None,
+) -> list[str]:
+    calls, async_with_expr_ids = _find_create_task_group_nodes(path)
+    violations: list[str] = []
+    if allowed_library_count is not None:
+        if len(calls) != allowed_library_count:
+            violations.append(
+                f"{path}: expected exactly {allowed_library_count} anyio.create_task_group "
+                f"call site(s) in allowed hold module, found {len(calls)}",
+            )
+        return violations
+    for node in calls:
+        if forbid_all:
+            violations.append(
+                f"{path}:{node.lineno}: disallowed anyio.create_task_group call in library code",
+            )
+        elif id(node) not in async_with_expr_ids:
+            violations.append(
+                f"{path}:{node.lineno}: anyio.create_task_group call outside async with",
+            )
+    return violations
+
+
+def find_disallowed_create_task_group_calls(
+    paths: list[Path],
+    *,
+    forbidden_roots: tuple[Path, ...] = (SRC_ROOT,),
+    allowed_library_paths: frozenset[Path] = frozenset({HOLD_LEASE_MODULE}),
+) -> list[str]:
+    """Allow one `create_task_group` in `_hold_lease.py`, 0 in other `src/`, `async with` rest."""
+    resolved_forbidden = tuple(root.resolve() for root in forbidden_roots)
+    resolved_allowed = frozenset(p.resolve() for p in allowed_library_paths)
+    violations: list[str] = []
+    for path in sorted(paths):
+        resolved = path.resolve()
+        if resolved in resolved_allowed:
+            violations.extend(
+                _scan_file_for_create_task_group(
+                    path,
+                    forbid_all=False,
+                    allowed_library_count=1,
+                ),
+            )
+            continue
+        forbid_all = any(resolved.is_relative_to(root) for root in resolved_forbidden)
+        violations.extend(_scan_file_for_create_task_group(path, forbid_all=forbid_all))
     return violations
 
 
@@ -914,3 +1002,135 @@ def test_module_retained_unawaited_coroutine_fails_suite(tmp_path: Path) -> None
     output = proc.stdout + proc.stderr
     assert "_retained_coro" in output
     assert "un-awaited coroutine" in output
+
+
+def test_create_task_group_allowed_only_in_hold_lease_site() -> None:
+    """Only `_hold_lease.py` owns one `create_task_group`; other `src/` has 0."""
+    violations = find_disallowed_create_task_group_calls(_repo_python_files())
+    assert violations == []
+    calls, _ = _find_create_task_group_nodes(HOLD_LEASE_MODULE)
+    assert len(calls) == 1, calls
+
+
+def test_create_task_group_ast_scan_positive_and_negative_controls(tmp_path: Path) -> None:
+    """Positive and negative controls (N9, N9(4)) for the narrowed `create_task_group` AST rule."""
+    src_dir = tmp_path / "src" / "pkg"
+    tests_dir = tmp_path / "tests"
+    src_dir.mkdir(parents=True)
+    tests_dir.mkdir(parents=True)
+    forbidden_roots = (tmp_path / "src",)
+    allowed_hold = src_dir / "_hold_lease.py"
+    allowed_paths = frozenset({allowed_hold.resolve()})
+
+    # Allowed hold module: exactly one site passes.
+    allowed_hold.write_text(
+        "import anyio\n\nasync def enter() -> object:\n    return anyio.create_task_group()\n",
+        encoding="utf-8",
+    )
+    assert (
+        find_disallowed_create_task_group_calls(
+            [allowed_hold],
+            forbidden_roots=forbidden_roots,
+            allowed_library_paths=allowed_paths,
+        )
+        == []
+    )
+
+    # Positive controls inside allowed hold module (N9(4)): 0 calls, a second direct call,
+    # or a second aliased call must all fail.
+    hold_bad_snippets = (
+        "import anyio\n\ndef empty() -> None:\n    pass\n",
+        (
+            "import anyio\n\n"
+            "def two_direct() -> tuple[object, object]:\n"
+            "    return anyio.create_task_group(), anyio.create_task_group()\n"
+        ),
+        (
+            "import anyio\n"
+            "from anyio import create_task_group as make_tg\n\n"
+            "def direct_plus_aliased() -> tuple[object, object]:\n"
+            "    return anyio.create_task_group(), make_tg()\n"
+        ),
+        (
+            "import anyio\n"
+            "import anyio as aio\n\n"
+            "def direct_plus_module_alias() -> tuple[object, object]:\n"
+            "    return anyio.create_task_group(), aio.create_task_group()\n"
+        ),
+    )
+    for snippet in hold_bad_snippets:
+        allowed_hold.write_text(snippet, encoding="utf-8")
+        violations = find_disallowed_create_task_group_calls(
+            [allowed_hold],
+            forbidden_roots=forbidden_roots,
+            allowed_library_paths=allowed_paths,
+        )
+        assert len(violations) == 1, (snippet, violations)
+        assert "expected exactly 1 anyio.create_task_group call site(s)" in violations[0]
+
+    # Positive controls in other src/ modules: every form (including `async with`) is forbidden.
+    src_snippets = (
+        "import anyio\nanyio.create_task_group()\n",
+        (
+            "import anyio\n"
+            "async def f() -> None:\n"
+            "    async with anyio.create_task_group():\n"
+            "        pass\n"
+        ),
+        "import anyio.abc\nanyio.create_task_group()\n",
+        "import anyio as aio\naio.create_task_group()\n",
+        "from anyio import create_task_group as make_tg\nmake_tg()\n",
+        "from anyio._core._tasks import create_task_group\ncreate_task_group()\n",
+    )
+    for index, snippet in enumerate(src_snippets):
+        candidate = src_dir / f"bad_src_{index}.py"
+        candidate.write_text(snippet, encoding="utf-8")
+        violations = find_disallowed_create_task_group_calls(
+            [candidate],
+            forbidden_roots=forbidden_roots,
+            allowed_library_paths=allowed_paths,
+        )
+        assert len(violations) == 1, (snippet, violations)
+        assert "disallowed anyio.create_task_group call in library code" in violations[0]
+
+    # Positive controls in tests/: calls outside `async with` are forbidden.
+    test_bad_snippets = (
+        "import anyio\ntg = anyio.create_task_group()\n",
+        "from anyio import create_task_group as make_tg\ntg = make_tg()\n",
+        "import anyio\nwith anyio.create_task_group():\n    pass\n",
+        (
+            "import anyio\n"
+            "async def f(stack: object) -> None:\n"
+            "    await stack.enter_async_context(anyio.create_task_group())\n"
+        ),
+    )
+    for index, snippet in enumerate(test_bad_snippets):
+        candidate = tests_dir / f"test_bad_{index}.py"
+        candidate.write_text(snippet, encoding="utf-8")
+        violations = find_disallowed_create_task_group_calls(
+            [candidate],
+            forbidden_roots=forbidden_roots,
+            allowed_library_paths=allowed_paths,
+        )
+        assert len(violations) == 1, (snippet, violations)
+        assert "anyio.create_task_group call outside async with" in violations[0]
+
+    # Negative controls in tests/: plain and multi-context `async with` pass.
+    test_good = tests_dir / "test_good.py"
+    test_good.write_text(
+        "import anyio\n\n"
+        "async def f(client: object) -> None:\n"
+        "    async with anyio.create_task_group() as tg:\n"
+        "        assert tg is not None\n"
+        "    async with client, anyio.create_task_group() as tg2:\n"
+        "        assert tg2 is not None\n",
+        encoding="utf-8",
+    )
+    assert (
+        find_disallowed_create_task_group_calls(
+            [test_good],
+            forbidden_roots=forbidden_roots,
+            allowed_library_paths=allowed_paths,
+        )
+        == []
+    )

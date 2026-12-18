@@ -2,7 +2,8 @@
 
 -- Root behavioural specification for pachinko-client: existing package version
 -- and CLI version/help surfaces, plus the MVP client lifecycle, shared wire
--- error/refusal mapping, and shared CLI runtime conventions (decision 0018).
+-- error/refusal mapping, and shared CLI runtime conventions (decisions 0018
+-- and 0021).
 --
 -- AHEAD-OF-IMPLEMENTATION NOTE: `LibrarySurface` (`release.version` and
 -- `LibraryImportIsolation`) and `CliSurface` (`RequestVersion`, `RequestHelp`,
@@ -88,9 +89,9 @@ entity CliInvocation {
 }
 
 -- Single-use async context manager (`NEW -> OPEN -> CLOSED`) for HTTP calls to
--- the `pachinko` service (decision 0018 Section 6). Only `base_url` is a
--- public property on `PachinkoClient`; the remaining fields below are internal
--- modelling-only state fields.
+-- the `pachinko` service (decisions 0018 Section 6 and 0021). Only `base_url`
+-- is a public property on `PachinkoClient`; the remaining fields below are
+-- internal modelling-only state fields.
 entity PachinkoClient {
     -- Public read-only property (decision 0018 Section 7):
     base_url: String
@@ -100,6 +101,7 @@ entity PachinkoClient {
     trust_env: Boolean?
     owns_http_client: Boolean
     supplied_client_closed: Boolean
+    held_lease_ids: Set<wire/LeaseId>
     state: new | open | closed
 
     transitions state {
@@ -286,7 +288,7 @@ actor Operator {
 }
 
 -- Internal library actor (route codecs, input validators, `PublishRecord`
--- construction, and `hold_lease` entry); not a public actor.
+-- construction, and live lease validation); not a public actor.
 actor InternalLibrary {
     identified_by: true
 }
@@ -312,15 +314,22 @@ surface LibrarySurface {
 
     @guarantee ExactPublicLibrarySurface
         -- `pachinko_client.__all__` exports strictly the names listed in
-        -- decision 0018 Section 7 as each ticket (03-09) lands, and no unlisted
-        -- library operation. `tach.toml` `expose` lists strictly the public
-        -- names `pachinko_client.cli` imports at runtime.
+        -- decision 0018 Section 7 as amended by decision 0021 (`hold_lease`,
+        -- `HeldLease`, `LeaseHoldPolicy`, and `DEFAULT_LEASE_HOLD_POLICY`
+        -- removed; `PachinkoClient.pull` renamed to `acquire_lease`;
+        -- `LeaseLostError` and `LeaseReleaseError` kept with no new exported
+        -- error types), and no unlisted library operation. `tach.toml`
+        -- `expose` lists strictly the public names `pachinko_client.cli`
+        -- imports at runtime.
 
     @guarantee StructuredConcurrencyOnAnyio
         -- All async library code uses `anyio` under structured concurrency
-        -- (decision 0012), behaves identically on `asyncio` and `trio`, never
-        -- imports `asyncio` or `trio` directly, spawns no detached tasks, and
-        -- never calls `anyio.run` outside `pachinko_client.cli`.
+        -- (decision 0012 as amended by decision 0021), behaves identically on
+        -- `asyncio` and `trio`, never imports `asyncio` or `trio` directly,
+        -- spawns no detached tasks, limits library-owned task groups strictly
+        -- to `Batch.hold()` / `Lease.hold()` scoped to a single `async with`
+        -- block in `src/pachinko_client/_hold_lease.py`, and never calls
+        -- `anyio.run` outside `pachinko_client.cli`.
 }
 
 surface ClientLifecycleSurface {
@@ -387,10 +396,11 @@ surface ClientLifecycleSurface {
         -- while a request is in flight (including when `httpx2` raises
         -- `httpx2.RequestError`, `httpx2.StreamError`, or `RuntimeError` while
         -- `is_closed` is `True`) raises `ClientClosedError` (chained as
-        -- `__cause__`), never `TransportError` or raw `RuntimeError`. A `pull`
-        -- interrupted by closing the client while in flight may still hold a
-        -- lease on the service, so the caller should check `get_lease` with a
-        -- working client before pulling again.
+        -- `__cause__`), never `TransportError` or raw `RuntimeError`. An
+        -- `acquire_lease` or `lease.pull` call interrupted by closing the
+        -- client while in flight may still hold a lease on the service, so the
+        -- caller should check `get_lease` with a working client before pulling
+        -- again.
 
     @guarantee ShieldedCloseAndCancellationCheckpoint
         -- Leaving the `PachinkoClient` async context closes an owned transport
@@ -402,10 +412,18 @@ surface ClientLifecycleSurface {
         -- propagates unchanged without being replaced by a late outer
         -- cancellation arriving during close.
 
+    @guarantee ClientHeldLeaseTracking
+        -- `PachinkoClient` maintains a private set of `lease_id`s currently
+        -- held via `Batch.hold()` or `Lease.hold()` on this client (decision
+        -- 0021). Entering `hold()` on a closed or unentered client raises
+        -- `ClientClosedError`; entering `hold()` for a `lease_id` already
+        -- present in this set (on the same object or a second `Batch`/`Lease`
+        -- object for the same lease) raises `InvalidArgumentError`.
+
     @guarantee NoAutomaticRouteRetries
         -- No route method retries automatically on `408 request_timeout`,
         -- `503 not_ready`, or any transport failure. The sole MVP exception is
-        -- bounded renew retry inside `hold_lease`.
+        -- bounded renew retry inside `Batch.hold()` / `Lease.hold()`.
 
     @guarantee UnexposedOperatorLimits
         -- Operator-configurable service limits and timers (`--lease-ttl-ms`,
@@ -417,8 +435,8 @@ surface ClientLifecycleSurface {
 -- Internal shared wire-codec boundary: internal to `pachinko_client`, not
 -- exported in `pachinko_client.__all__` and not imported by the CLI. Reused
 -- across library route and helper slices (tickets 03-09), including before any
--- HTTP request is sent (such as `PublishRecord` construction and `hold_lease`
--- entry validation).
+-- HTTP request is sent (such as `PublishRecord` construction and live lease
+-- method validation).
 surface InternalWireCodecSurface {
     facing library: InternalLibrary
 
@@ -473,7 +491,8 @@ surface WireRefusalMappingSurface {
         -- `(code, status_code)` pairs in `wire/RefusalError` maps to its typed
         -- `RefusalError` subclass on every route, even if that route is not
         -- documented to answer that code. The only two route-specific
-        -- exceptions are `408 request_timeout` on `pull` (which raises
+        -- exceptions are `408 request_timeout` on `acquire_lease` and
+        -- `lease.pull` (`POST /consumers/{consumer_id}/pull`, which raises
         -- `PullTimeoutError` carrying `consumer_id`; no other route may raise
         -- `PullTimeoutError`) and `503 not_ready` on `readyz` (which returns
         -- `ReadinessStatus(ready=False, message=<text>)` as data). Refusal
@@ -484,9 +503,10 @@ surface WireRefusalMappingSurface {
         -- when `http_client.is_closed` is `True` on an `httpx2.RequestError`
         -- (including `TimeoutException`), `httpx2.StreamError`, or
         -- `RuntimeError`, `ClientClosedError` wins (chained as `__cause__`)
-        -- for both supplied and owned clients (a `pull` interrupted this way
-        -- may still hold a lease, so callers must check `get_lease` with a
-        -- working client before pulling again). Otherwise:
+        -- for both supplied and owned clients (an `acquire_lease` or
+        -- `lease.pull` call interrupted this way may still hold a lease, so
+        -- callers must check `get_lease` with a working client before pulling
+        -- again). Otherwise:
         -- `httpx2.TimeoutException` maps to `TransportTimeoutError`, every
         -- other `httpx2.RequestError` maps to `TransportError`,
         -- `httpx2.StreamError` (for example from a caller response hook
@@ -663,6 +683,7 @@ rule ConstructClientWithDefaults {
         trust_env: false,
         owns_http_client: true,
         supplied_client_closed: false,
+        held_lease_ids: {},
         state: new
     )
 }
@@ -681,6 +702,7 @@ rule ConstructOwnedClient {
         trust_env: trust_env ?? false,
         owns_http_client: true,
         supplied_client_closed: false,
+        held_lease_ids: {},
         state: new
     )
 }
@@ -699,6 +721,7 @@ rule ConstructSuppliedClient {
         trust_env: null,
         owns_http_client: false,
         supplied_client_closed: supplied_client_closed,
+        held_lease_ids: {},
         state: new
     )
 }

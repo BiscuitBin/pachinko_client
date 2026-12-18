@@ -161,16 +161,16 @@ enum WireRefusalCode {
 ------------------------------------------------------------
 
 -- Modelling-only representation of an arbitrary non-`httpx2` Python `Exception`
--- raised by a caller-supplied transport, response hook, or custom
--- `policy.sleep` (not a `pachinko_client` public export).
+-- raised by a caller-supplied transport or response hook (not a
+-- `pachinko_client` public export).
 entity ForeignException {
     type_name: String
     detail: String
 }
 
 -- Root exception hierarchy (`PachinkoError`, single inheritance, Python 3.11+,
--- decision 0018 Section 3). Because Allium has no nested sum types and no
--- `invariant` blocks inside a `variant`, the Python inheritance tree is:
+-- decisions 0018 Section 3 and 0021). Because Allium has no nested sum types
+-- and no `invariant` blocks inside a `variant`, the Python inheritance tree is:
 --   - `PachinkoError`
 --     - `ClientClosedError`
 --     - `InvalidArgumentError`
@@ -183,8 +183,8 @@ entity ForeignException {
 --         `TooManyRowsError`, `PayloadTooLargeError`, `BodyTooLargeError`,
 --         `NotReadyError`, `RequestTimeoutError`
 --         - `PullTimeoutError` (subclass of `RequestTimeoutError`, adds `consumer_id`)
---     - `LeaseLostError` (declared in `helper.allium`, ticket 09)
---     - `LeaseReleaseError` (declared in `helper.allium`, ticket 09)
+--     - `LeaseLostError` (declared below; raised by `lease.hold()` and `lease.pull()`, ticket 09 / decision 0021)
+--     - `LeaseReleaseError` (declared below; raised by `lease.hold()` exit release and attached on `lease.pull()` unwanted-lease cleanup, ticket 09 / decision 0021)
 entity PachinkoError {
     detail: String
     kind: ClientClosedError | InvalidArgumentError | TransportError
@@ -198,7 +198,7 @@ variant InvalidArgumentError : PachinkoError {}
 variant TransportError : PachinkoError {}
 
 -- Subclass of `TransportError` in Python (client transport timeout, or
--- `renew_attempt_timeout` expiry in `hold_lease`).
+-- per-attempt renew timeout expiry in `Batch.hold()` / `Lease.hold()`).
 variant TransportTimeoutError : PachinkoError {}
 
 -- Fail-closed protocol error (`ProtocolError`, direct subclass of
@@ -215,9 +215,9 @@ variant ProtocolError : PachinkoError {
         | invalid_2xx_json | missing_required_field | wrong_json_field_type
         | unknown_enum_literal | non_empty_204_body | invalid_healthz_body
         | empty_200_lease_body | invalid_response_lease_id
-        | mismatched_release_lease_id | invalid_response_payload
-        | invalid_response_rank | negative_expires_at
-        | batch_publish_outcome_count_mismatch
+        | mismatched_release_lease_id | mismatched_pull_pocket_key
+        | invalid_response_payload | invalid_response_rank
+        | negative_expires_at | batch_publish_outcome_count_mismatch
 }
 
 -- Structured service refusal (`RefusalError`, subclass of `PachinkoError`).
@@ -349,9 +349,62 @@ variant NotReadyError : RefusalError {}
 variant RequestTimeoutError : RefusalError {}
 
 -- Subclass of `RequestTimeoutError` in Python; raised on `408 request_timeout`
--- from `pull` and carries `consumer_id` to signal recover-first semantics.
+-- from `acquire_lease` or `lease.pull` (`POST /consumers/{consumer_id}/pull`)
+-- and carries `consumer_id` to signal recover-first semantics.
 variant PullTimeoutError : RefusalError {
     consumer_id: String
+}
+
+-- Raised when background renewal inside `Batch.hold()` / `Lease.hold()` fails
+-- fatally or stops retrying at estimated expiry, or when `Batch.pull()` /
+-- `Lease.pull()` receives a different `lease_id` or `no_pocket` (direct
+-- subclass of `PachinkoError`, ticket 09 / decision 0021). `cause` carries the
+-- original `Exception` instance (never a string), chained via
+-- `raise ... from cause`. Message names the cause class safely via the guarded
+-- descriptor helper (`Lease {id} for consumer {consumer!r} was lost ({name});
+-- see the cause attribute.`).
+entity LeaseLostError {
+    lease_id: LeaseId
+    consumer_id: String
+    cause: ExceptionCause
+
+    invariant NonEmptyLostLeaseId {
+        lease_id.value != ""
+    }
+
+    invariant NonEmptyLostConsumerId {
+        consumer_id != ""
+    }
+}
+
+-- Raised when `Batch.hold()` / `Lease.hold()` exit release fails or exceeds
+-- the private release bound, or constructed as a note when `lease.pull()`'s
+-- best-effort release of an unwanted lease fails or times out (direct subclass
+-- of `PachinkoError`, ticket 09 / decision 0021). When `timed_out` is false,
+-- `cause` carries the original `Exception` instance (never a string) and its
+-- message names the cause class safely (`Exit release for lease {id} (consumer
+-- {consumer!r}) failed ({name}); see the cause attribute.`).
+entity LeaseReleaseError {
+    lease_id: LeaseId
+    consumer_id: String
+    cause: ExceptionCause?
+    timed_out: Boolean
+
+    invariant NonEmptyReleaseLeaseId {
+        lease_id.value != ""
+    }
+
+    invariant NonEmptyReleaseConsumerId {
+        consumer_id != ""
+    }
+
+    invariant TimedOutHasNoCause {
+        timed_out implies cause = null
+    }
+
+    invariant NonTimeoutHasCause {
+        not timed_out implies cause != null
+    }
 }
 
 ------------------------------------------------------------

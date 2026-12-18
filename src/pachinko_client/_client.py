@@ -2,13 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Async HTTP client lifecycle, transport error mapping, and route methods."""
 
-import json
 import socket
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from enum import Enum, StrEnum
 from http import HTTPStatus
 from types import TracebackType
-from typing import Literal, Protocol, Self
+from typing import Literal, Protocol, Self, TypeVar
+from weakref import WeakKeyDictionary
 
 import anyio
 import anyio.lowlevel
@@ -22,6 +24,7 @@ from pachinko_client._codecs import (
     encode_payload,
     parse_json_object,
     validate_identifier,
+    validate_pull_limit,
     validate_rank,
 )
 from pachinko_client._errors import (
@@ -34,6 +37,13 @@ from pachinko_client._errors import (
     TransportTimeoutError,
     truncate_body_excerpt,
 )
+from pachinko_client._hold_lease import (
+    DEFAULT_HOLD_TIMING,
+    HoldTiming,
+    LiveHoldBindings,
+    build_pull_lease_lost,
+    create_live_hold_context,
+)
 from pachinko_client._refusals import decode_refusal
 from pachinko_client._types import (
     DEFAULT_TIMEOUT,
@@ -44,6 +54,8 @@ from pachinko_client._types import (
     HealthStatus,
     HeldRecord,
     Lease,
+    LeaseHoldTarget,
+    LeaseOperations,
     Mark,
     MarkResult,
     NoPocket,
@@ -52,6 +64,7 @@ from pachinko_client._types import (
     PublishRecord,
     PulledRecord,
     PullResult,
+    RawPullReply,
     ReadinessStatus,
     ReleaseResult,
     RenewResult,
@@ -74,23 +87,6 @@ class _PullOutcome(StrEnum):
     NO_POCKET = "no_pocket"
 
 
-def _validate_pull_limit(limit: int) -> int:
-    """Validate that `limit` is a JSON-serializable non-negative integer (rejecting `bool`)."""
-    raw: object = limit
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        msg = "limit must be a non-negative int, not bool or another type."
-        raise InvalidArgumentError(msg)
-    if raw < 0:
-        msg = "limit must be >= 0."
-        raise InvalidArgumentError(msg)
-    try:
-        json.dumps({"limit": raw})
-    except ValueError as exc:
-        msg = f"limit cannot be serialized to JSON: {exc}"
-        raise InvalidArgumentError(msg) from exc
-    return raw
-
-
 def _decode_pulled_record(reader: JsonObjectReader) -> PulledRecord:
     """Decode one pulled record from a pull batch response."""
     return PulledRecord(
@@ -100,23 +96,31 @@ def _decode_pulled_record(reader: JsonObjectReader) -> PulledRecord:
     )
 
 
-def _decode_pull_response(response: httpx2.Response) -> PullResult:
-    """Decode an HTTP 200 pull response into `Batch` or `NoPocket`, or fail closed."""
+def _decode_pull_response(
+    response: httpx2.Response,
+    *,
+    consumer_id: str,
+    ops: LeaseOperations,
+) -> RawPullReply:
+    """Decode an HTTP 200 pull response into live `Batch` or `NoPocket`, or fail closed."""
     reader = parse_json_object(response.content, status_code=response.status_code)
     outcome = reader.require_enum("outcome", _PullOutcome)
     if outcome is _PullOutcome.NO_POCKET:
-        return NoPocket()
+        return RawPullReply(result=NoPocket(), body_excerpt=reader.body_excerpt)
     lease_id = reader.require_lease_id("lease_id")
     pocket_key = reader.require_str("pocket_key")
     expires_at = reader.require_non_negative_int("expires_at")
     record_readers = reader.require_object_list("records")
     records = tuple(_decode_pulled_record(item) for item in record_readers)
-    return Batch(
+    batch = Batch(
         lease_id=lease_id,
+        consumer_id=consumer_id,
         pocket_key=pocket_key,
         expires_at=expires_at,
         records=records,
+        _ops=ops,
     )
+    return RawPullReply(result=batch, body_excerpt=reader.body_excerpt)
 
 
 def _decode_held_record(reader: JsonObjectReader) -> HeldRecord:
@@ -129,8 +133,13 @@ def _decode_held_record(reader: JsonObjectReader) -> HeldRecord:
     )
 
 
-def _decode_lease_response(response: httpx2.Response) -> Lease:
-    """Decode an HTTP 200 lease-read response into `Lease`, or fail closed."""
+def _decode_lease_response(
+    response: httpx2.Response,
+    *,
+    consumer_id: str,
+    ops: LeaseOperations,
+) -> Lease:
+    """Decode an HTTP 200 lease-read response into a live `Lease`, or fail closed."""
     reader = parse_json_object(response.content, status_code=response.status_code)
     lease_id = reader.require_lease_id("lease_id")
     pocket_key = reader.require_str("pocket_key")
@@ -139,9 +148,11 @@ def _decode_lease_response(response: httpx2.Response) -> Lease:
     records = tuple(_decode_held_record(item) for item in record_readers)
     return Lease(
         lease_id=lease_id,
+        consumer_id=consumer_id,
         pocket_key=pocket_key,
         expires_at=expires_at,
         records=records,
+        _ops=ops,
     )
 
 
@@ -337,12 +348,120 @@ def _map_request_exception(
     return mapped
 
 
+_LiveLeaseT = TypeVar("_LiveLeaseT")
+
+
+@dataclass(frozen=True, slots=True)
+class _ClientLeaseOperations:
+    """Private `LeaseOperations` adapter binding live `Batch`/`Lease` methods to one client."""
+
+    ensure_open_fn: Callable[[], None]
+    ack_fn: Callable[[LeaseId | str, str, str], Awaitable[MarkResult]]
+    nack_fn: Callable[[LeaseId | str, str, str], Awaitable[MarkResult]]
+    renew_fn: Callable[[LeaseId | str, str], Awaitable[RenewResult]]
+    release_fn: Callable[[LeaseId | str, str], Awaitable[ReleaseResult]]
+    pull_raw_fn: Callable[[str, int], Awaitable[RawPullReply]]
+    held_lease_ids: set[LeaseId]
+    get_timing_fn: Callable[[], HoldTiming]
+
+    def ensure_open(self) -> None:
+        self.ensure_open_fn()
+
+    async def ack(
+        self,
+        lease_id: LeaseId,
+        consumer_id: str,
+        record_key: str,
+    ) -> MarkResult:
+        return await self.ack_fn(lease_id, consumer_id, record_key)
+
+    async def nack(
+        self,
+        lease_id: LeaseId,
+        consumer_id: str,
+        record_key: str,
+    ) -> MarkResult:
+        return await self.nack_fn(lease_id, consumer_id, record_key)
+
+    async def renew(
+        self,
+        lease_id: LeaseId,
+        consumer_id: str,
+    ) -> RenewResult:
+        return await self.renew_fn(lease_id, consumer_id)
+
+    async def release(
+        self,
+        lease_id: LeaseId,
+        consumer_id: str,
+    ) -> ReleaseResult:
+        return await self.release_fn(lease_id, consumer_id)
+
+    async def pull_raw(
+        self,
+        consumer_id: str,
+        limit: int,
+    ) -> RawPullReply:
+        return await self.pull_raw_fn(consumer_id, limit)
+
+    def _hold_bindings(self) -> LiveHoldBindings:
+        return LiveHoldBindings(
+            ensure_open=self.ensure_open_fn,
+            renew=self.renew_fn,
+            release=self.release_fn,
+            held_lease_ids=self.held_lease_ids,
+            get_timing=self.get_timing_fn,
+        )
+
+    async def build_pull_lease_lost(
+        self,
+        lease_id: LeaseId,
+        consumer_id: str,
+        *,
+        unwanted_lease_id: LeaseId | None,
+    ) -> tuple[PachinkoError, Exception]:
+        return await build_pull_lease_lost(
+            bindings=self._hold_bindings(),
+            lease_id=lease_id,
+            consumer_id=consumer_id,
+            unwanted_lease_id=unwanted_lease_id,
+        )
+
+    def hold(
+        self,
+        lease: _LiveLeaseT,
+        target: LeaseHoldTarget,
+    ) -> AbstractAsyncContextManager[_LiveLeaseT]:
+        return create_live_hold_context(lease, target, self._hold_bindings())
+
+
+_CLIENT_HOLD_TIMING: WeakKeyDictionary[
+    "PachinkoClient",
+    HoldTiming | Callable[[], HoldTiming],
+] = WeakKeyDictionary()
+_CLIENT_HELD_LEASE_IDS: WeakKeyDictionary["PachinkoClient", set[LeaseId]] = WeakKeyDictionary()
+
+
+def configure_hold_timing(
+    client: "PachinkoClient",
+    timing: HoldTiming | Callable[[], HoldTiming],
+) -> None:
+    """Install a private `HoldTiming` seam (or factory) on `client` for deterministic tests."""
+    _CLIENT_HOLD_TIMING[client] = timing
+
+
+def get_held_lease_ids(client: "PachinkoClient") -> frozenset[LeaseId]:
+    """Return the set of lease ids currently held on `client` (private test helper)."""
+    return frozenset(_CLIENT_HELD_LEASE_IDS.get(client, ()))
+
+
 class PachinkoClient:
     """Single-use async context manager for calling the pachinko HTTP/JSON work-queue service.
 
     If an owned or caller-supplied HTTP client is closed while a request is in flight, the call
-    raises `ClientClosedError`. A `pull` interrupted this way may still hold a lease on the
-    service, so callers should check `get_lease` with a working client before pulling again.
+    raises `ClientClosedError`. An `acquire_lease` or `lease.pull` interrupted this way may still
+    hold a lease on the service, so callers should check `get_lease` with a working client before
+    pulling again.
     """
 
     def __init__(
@@ -380,6 +499,23 @@ class PachinkoClient:
         self._supplied_client: httpx2.AsyncClient | None = http_client
         self._owned_client: httpx2.AsyncClient | None = None
         self._state: _ClientState = _ClientState.NEW
+        self._held_lease_ids: set[LeaseId] = set()
+        _CLIENT_HELD_LEASE_IDS[self] = self._held_lease_ids
+        self._lease_ops: LeaseOperations = _ClientLeaseOperations(
+            ensure_open_fn=self._ensure_open,
+            ack_fn=self.ack,
+            nack_fn=self.nack,
+            renew_fn=self.renew,
+            release_fn=self.release,
+            pull_raw_fn=self._pull_raw,
+            held_lease_ids=self._held_lease_ids,
+            get_timing_fn=self._get_hold_timing,
+        )
+
+    def _get_hold_timing(self) -> HoldTiming:
+        """Return the active private `HoldTiming` configuration for this client."""
+        entry = _CLIENT_HOLD_TIMING.get(self, DEFAULT_HOLD_TIMING)
+        return entry() if callable(entry) else entry
 
     @property
     def base_url(self) -> str:
@@ -605,28 +741,8 @@ class PachinkoClient:
             return BatchPublishResult(outcomes=outcomes)
         raise self._decode_refusal(response)
 
-    async def pull(self, consumer_id: str, limit: int) -> PullResult:
-        """Call `POST /consumers/{consumer_id}/pull` and return `Batch` or `NoPocket`.
-
-        Recover-first rule: `pull` is never retried automatically and is not safe to retry
-        blindly. `PullTimeoutError` (`408`), any `TransportError` or `TransportTimeoutError`,
-        `ProtocolError` (such as a proxy `502`/`504` after the service applied the pull or a
-        malformed `200` batch body), and `ClientClosedError` (when the HTTP client is closed
-        while `pull` is in flight) may each hide an already-granted lease and held records
-        that will not be handed out again under that lease.
-
-        Call `get_lease(consumer_id)` with a working client before pulling again. `get_lease`
-        returns `lease_id` and the held records but does not extend the lease, so renew or
-        settle the lease before it lapses. Calling `pull` with `limit=0` is the secondary
-        recovery path: under an active lease it extends the lease and returns `lease_id` with
-        no held records, but before upstream T46 lands it claims a queued pocket if no lease
-        is held (once T46 lands, `limit < 1` with no lease will answer `nothing_claimed`
-        without claiming a pocket).
-
-        Two callers sending the same `consumer_id` share one lease. `Batch.expires_at` is
-        milliseconds since the Unix epoch on the service's anchored monotonic clock and is
-        not comparable with local wall time.
-        """
+    async def _pull_raw(self, consumer_id: str, limit: int) -> RawPullReply:
+        """Send `POST /consumers/{consumer_id}/pull` and return decoded `RawPullReply`."""
         self._active_http_client()
         validated_consumer_id = validate_identifier(
             consumer_id,
@@ -634,7 +750,7 @@ class PachinkoClient:
             allow_empty=False,
         )
         encoded_consumer_id = encode_path_segment(validated_consumer_id)
-        validated_limit = _validate_pull_limit(limit)
+        validated_limit = validate_pull_limit(limit)
 
         response = await self._request(
             "POST",
@@ -642,15 +758,64 @@ class PachinkoClient:
             json_body={"limit": validated_limit},
         )
         if response.status_code == HTTPStatus.OK:
-            return _decode_pull_response(response)
+            return _decode_pull_response(
+                response,
+                consumer_id=validated_consumer_id,
+                ops=self._lease_ops,
+            )
         raise self._decode_refusal(response, pull_consumer_id=validated_consumer_id)
 
+    async def acquire_lease(self, consumer_id: str, limit: int) -> PullResult:
+        """Call `POST /consumers/{consumer_id}/pull` and return live `Batch` or `NoPocket`.
+
+        Recover-first rule: `acquire_lease` is never retried automatically and is not safe to
+        retry blindly. `PullTimeoutError` (`408`), any `TransportError` or `TransportTimeoutError`,
+        `ProtocolError` (such as a proxy `502`/`504` after the service applied the pull or a
+        malformed `200` batch body), and `ClientClosedError` (when the HTTP client is closed
+        while `acquire_lease` is in flight) may each hide an already-granted lease and held
+        records that will not be handed out again under that lease.
+
+        Call `get_lease(consumer_id)` with a working client before pulling again. Although
+        `get_lease` does not extend the lease, `lease.hold()` renews immediately when
+        `expires_at` is near or past, so no manual `renew()` is required first::
+
+            lease = await client.get_lease(consumer_id)
+            if lease is not None:
+                try:
+                    async with lease.hold():
+                        for record in lease.records:
+                            await lease.ack(record)
+                except LeaseLostError:
+                    # Background renewal failed; held records must not be assumed settled.
+                    ...
+                except LeaseReleaseError:
+                    # Exit release failed or timed out; lease will lapse on the service.
+                    ...
+                else:
+                    fate = lease.release_result
+
+        Calling `acquire_lease` with `limit=0` is the secondary recovery path: under an active
+        lease it extends the lease and returns `lease_id` with no held records, but before
+        upstream T46 lands it claims a queued pocket if no lease is held (once T46 lands,
+        `limit < 1` with no lease will answer `nothing_claimed` without claiming a pocket).
+
+        Two callers sending the same `consumer_id` share one lease. `Batch.expires_at` is
+        milliseconds since the Unix epoch on the service's anchored monotonic clock; it carries
+        startup wall-clock error and falls behind wall time across a host suspend. `hold()`
+        estimates remaining time from `expires_at` against the local wall clock (a service clock
+        more than one TTL ahead loses the lease; one more than one TTL behind renews once per
+        second with zero retries).
+        """
+        reply = await self._pull_raw(consumer_id, limit)
+        return reply.result
+
     async def get_lease(self, consumer_id: str) -> Lease | None:
-        """Call `GET /consumers/{consumer_id}/lease` and return `Lease` or `None` on 204.
+        """Call `GET /consumers/{consumer_id}/lease` and return live `Lease` or `None` on 204.
 
         Reading a lease is read-only and does not extend the lease or mutate service state.
         `Lease.expires_at` is milliseconds since the Unix epoch on the service's anchored
-        monotonic clock and is not comparable with local wall time.
+        monotonic clock; it carries startup wall-clock error and falls behind wall time across
+        a host suspend.
         """
         self._active_http_client()
         validated_consumer_id = validate_identifier(
@@ -671,7 +836,11 @@ class PachinkoClient:
                 )
             return None
         if response.status_code == HTTPStatus.OK:
-            return _decode_lease_response(response)
+            return _decode_lease_response(
+                response,
+                consumer_id=validated_consumer_id,
+                ops=self._lease_ops,
+            )
         raise self._decode_refusal(response)
 
     async def _settle(
@@ -728,8 +897,10 @@ class PachinkoClient:
         `TransportTimeoutError`, `ProtocolError`, or `ClientClosedError` is safe because
         the route is fenced to `lease_id`; however, `LeaseNotActiveError` (HTTP 409) after
         the lease ended does not prove whether the first mark applied. `MarkResult.expires_at`
-        is milliseconds since the Unix epoch on the service's anchored monotonic clock and is
-        not comparable with local wall time.
+        is milliseconds since the Unix epoch on the service's anchored monotonic clock; it is
+        not comparable with the local wall clock as an exact timestamp (it carries startup
+        wall-clock error and falls behind wall time across a host suspend; `hold()` estimates
+        remaining time from it within documented skew limits).
         """
         return await self._settle("ack", lease_id, consumer_id, record_key)
 
@@ -752,8 +923,10 @@ class PachinkoClient:
         `TransportTimeoutError`, `ProtocolError`, or `ClientClosedError` is safe because
         the route is fenced to `lease_id`; however, `LeaseNotActiveError` (HTTP 409) after
         the lease ended does not prove whether the first mark applied. `MarkResult.expires_at`
-        is milliseconds since the Unix epoch on the service's anchored monotonic clock and is
-        not comparable with local wall time.
+        is milliseconds since the Unix epoch on the service's anchored monotonic clock; it is
+        not comparable with the local wall clock as an exact timestamp (it carries startup
+        wall-clock error and falls behind wall time across a host suspend; `hold()` estimates
+        remaining time from it within documented skew limits).
         """
         return await self._settle("nack", lease_id, consumer_id, record_key)
 
@@ -761,8 +934,9 @@ class PachinkoClient:
         """Call `POST /leases/{lease_id}/renew` and return `RenewResult`.
 
         `RenewResult.expires_at` is milliseconds since the Unix epoch on the service's anchored
-        monotonic clock; it is not comparable with the local wall clock and falls behind wall
-        time across a host suspend.
+        monotonic clock; it is not comparable with the local wall clock as an exact timestamp
+        (it carries startup wall-clock error and falls behind wall time across a host suspend;
+        `hold()` estimates remaining time from it within documented skew limits).
 
         `renew` is never retried automatically. Retrying after `RequestTimeoutError` (`408`) or a
         transport failure is safe because `renew` is fenced to `lease_id` (extending the same
@@ -816,6 +990,10 @@ class PachinkoClient:
         if response.status_code == HTTPStatus.OK:
             return _decode_release_response(response, expected_lease_id=validated_lease_id)
         raise self._decode_refusal(response)
+
+    def _ensure_open(self) -> None:
+        """Verify the client and any supplied `httpx2.AsyncClient` are open."""
+        self._active_http_client()
 
 
 def _snapshot_batch_records(records: Sequence[PublishRecord]) -> tuple[PublishRecord, ...]:

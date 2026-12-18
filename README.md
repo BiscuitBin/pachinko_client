@@ -4,7 +4,33 @@
 
 ## Status
 
-Early development. `pachinko-client` currently implements the shared `anyio` client core (`PachinkoClient`, wire codecs, refusal decoder, error taxonomy) and the `healthz`, `readyz`, `publish`, `publish-batch`, `pull`, `lease`, `ack`, `nack`, `renew`, and `release` routes in both the Python API and the `pachinko-client` CLI (alongside `--help`, `--version`, and `version`). The `hold_lease` library helper follows in `.scratch/mvp-client/`.
+Early development. `pachinko-client` currently implements the shared `anyio` client core (`PachinkoClient`, wire codecs, refusal decoder, error taxonomy), the `healthz`, `readyz`, `publish`, `publish-batch`, `acquire_lease` (CLI `pull`), `lease`, `ack`, `nack`, `renew`, and `release` routes in both the Python API and the `pachinko-client` CLI (alongside `--help`, `--version`, and `version`), and live `Batch`/`Lease` objects (`ack`, `nack`, `pull`, `renew`, `release`, `hold()`, `LeaseLostError`, `LeaseReleaseError`).
+
+## Usage
+
+```python
+from pachinko_client import Batch, LeaseLostError, LeaseReleaseError, PachinkoClient
+
+async with PachinkoClient("http://127.0.0.1:8080") as client:
+    result = await client.acquire_lease("c1", limit=10)
+    if isinstance(result, Batch):
+        try:
+            async with result.hold():
+                for record in result.records:
+                    await result.ack(record)
+                more = await result.pull(10)
+        except LeaseLostError:
+            ...  # renewal failed; the body was cancelled
+        except LeaseReleaseError:
+            ...  # exit release failed or timed out
+        else:
+            fate = result.release_result
+
+    lease = await client.get_lease("c1")  # recovery: same shape, no renew first
+    if lease is not None:
+        async with lease.hold():
+            ...
+```
 
 ## Run from source
 
