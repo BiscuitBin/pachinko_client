@@ -304,17 +304,18 @@ Both mutations are guaranteed killable and terminate promptly (never hang, A2/N2
 | HN3 | Neon | handback (`7f73a13`) | `HeldLease`, `HeldLease.expires_at`, `PachinkoClient.hold_lease`, and `PachinkoClient.pull` docstrings must state `expires_at` is not comparable with the local wall clock and falls behind wall time across a host suspend (decision 0018 Section 5), and the docstring test must assert it. | fixed in `540ba41c5538d502337ba322323e9e528b1457c4` (updated all four docstrings in `src/pachinko_client/_hold_lease.py` and `src/pachinko_client/_client.py`, and extended `test_hold_lease_and_pull_docstrings_carry_lost_batch_recovery_and_clock_guidance` to check both phrases on all four) |
 | HN4 | Neon | handback (`7f73a13`) | Replace the two `# noqa: S301` `pickle.loads` calls in `tests/test_hold_lease.py` with a restricted `Unpickler`, and add `snapshot(error_view(err))` beside `InvalidArgumentError` assertions for constructor invariants and `hold_lease.__aenter__`. | fixed in `540ba41c5538d502337ba322323e9e528b1457c4` (added `_HoldLeaseErrorUnpickler` removing both `# noqa: S301` suppressions, and added inline `snapshot(error_view(err))` blocks for constructor invariants and `__aenter__` validation generated via `--inline-snapshot=create,fix` and verified with `--inline-snapshot=disable`) |
 | HN5 | Neon | handback (`7f73a13`) | Extend the all-paths task-cleanup/sibling matrix with `408` exhaustion, `renew_attempt_timeout` exhaustion, and normal exit cancelling an in-flight renew; remove the `renew_sleep_raises_fatal` exemption from `during_extra_tasks`. | fixed in `540ba41c5538d502337ba322323e9e528b1457c4` (expanded `test_no_helper_task_outlives_hold_lease_and_siblings_keep_running_across_all_paths` from 13 to 16 paths adding `renew_408_exhausted`, `renew_attempt_timeout_exhausted`, and `normal_exit_cancels_inflight_renew`; switched `renew_sleep_raises_fatal` to `sync=False` so it checks `during_extra_tasks == 1` while the body runs) |
-| HN6 | Neon | handback (`7f73a13`) | Every review-table row must state the finding and its disposition with commit or reason (specifically `N8`), and include rows for this handback round and the `/implement` code-review. | fixed in this hand-back commit (expanded `N8` finding and rebuttal reason and added all handback-round and code-review rows) |
+| HN6 | Neon | handback (`7f73a13`) | Every review-table row must state the finding and its disposition with commit or reason (specifically `N8`), and include rows for this handback round and the `/implement` code-review. | fixed in `0751695` / `82fd77234c5712058fdf7b531c909f221d766bbb` (expanded `N8` finding and rebuttal reason and added all handback-round and code-review rows) |
 | — | `/implement` code-review | handback (`7f73a13`) | No important findings. | — |
-| — | Astra, Neon | handback round 2 | `MANAGER TO RUN` | `MANAGER TO RUN` |
+| HB2-A1 | Astra | handback round 2 (`82fd77234c5712058fdf7b531c909f221d766bbb`) | `_format_exception_cause` guarded only `str(cause)`; if `__str__` returns a `str` subclass whose `__format__` raises, the f-string after the guard raises, letting `LeaseLostError`/`LeaseReleaseError` escape `_renew_loop` into `task_group` or replace `body_exc` on exit release. | fixed in `a17b8df9edc567bb8a7f04ca06ca2b82a187955c` (moved `return f"{type_name}: {cause}"` inside `try / except Exception` in `_format_exception_cause`; extended all three HA1 tests in `tests/test_hold_lease.py` to cover `_HookError` returning `_UnformattableMessage(str)` and `_BrokenFormatError` on both backends) |
+| — | Neon | handback round 2 (`82fd77234c5712058fdf7b531c909f221d766bbb`) | No findings. | — |
 
 ### Gate and fail-then-pass evidence
 
-- **`just check`:** `MANAGER TO RUN` (passed at `7f73a13` with `2806 passed` and `just snapshots` empty diff; manager to re-run after `540ba41c5538d502337ba322323e9e528b1457c4`; `just` and `prek` are not installed in the builder sandbox).
+- **`just check`:** `MANAGER TO RUN` (passed at `7f73a13` with `2806 passed` and at `82fd77234c5712058fdf7b531c909f221d766bbb` with `2817 passed`; manager to re-run after `a17b8df9edc567bb8a7f04ca06ca2b82a187955c`; `just` and `prek` are not installed in the builder sandbox).
 - **`just lint` (`prek`, `lychee`):** `MANAGER TO RUN` (verified `lychee 0.24.2` is not installed in the builder sandbox).
 - **`just spec-gate`:** `MANAGER TO RUN` (run locally via `uv run --frozen python scripts/spec_gate.py` below).
-- **Rebase/merge onto current `main` & `handback` round-2 reviews (Astra + Neon):** `MANAGER TO RUN`.
-- **Local builder checks run on `540ba41c5538d502337ba322323e9e528b1457c4` (Python 3.15.2 `.venv` synced from `uv.lock`, offline):**
+- **Rebase/merge onto current `main`:** `MANAGER TO RUN`.
+- **Local builder checks run on `a17b8df9edc567bb8a7f04ca06ca2b82a187955c` (Python 3.15.2 `.venv` synced from `uv.lock`, offline):**
   - `uv run --frozen ruff check .`, `uv run --frozen ruff format --check .`, `uv run --frozen python scripts/check_py_lint.py`: exited `0` (`All checks passed!`, `63 files already formatted`; only 3 justified `BLE001` comments in all of `src/` and zero `S301` in `tests/test_hold_lease.py`).
   - `uv run --frozen mypy`, `uv run --frozen python scripts/check_py_typecheck.py`: exited `0` (`Success: no issues found in 63 source files`).
   - `uv run --frozen tach check`, `uv run --frozen tach check-external`, `uv run --frozen python scripts/check_boundaries.py`: exited `0` (`All modules validated!`, `All external dependencies validated!`; zero edits to `tach.toml`, `docs/boundaries.md`, or `tests/test_boundaries.py`).
@@ -322,32 +323,27 @@ Both mutations are guaranteed killable and terminate promptly (never hang, A2/N2
   - `uv run --frozen python scripts/spec_gate.py`: exited `0` (`alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`).
   - `uv run --frozen python scripts/secret_scan.py`: exited `0` (`gitleaks` and `detect private key` passed).
   - `uv lock --check --offline` and `uv run --frozen python scripts/check_lockfile.py`: exited `0`.
-  - `uv run --frozen python scripts/wheel_smoke.py`: exited `0` (`sdist`, `api` with `typer`/`click`/`rich` unloaded, and `cli` console script + `python -m` all passed).
-  - Targeted & full non-`just`/non-`prek` test suites (`--inline-snapshot=disable`, new HN4 snapshots populated via `uv run --frozen pytest --inline-snapshot=create,fix tests/test_hold_lease.py` and verified untouched with `--inline-snapshot=disable`):
-    - `tests/test_hold_lease.py`: `239 passed` (both `asyncio` and `trio`).
-    - `tests/test_hold_lease.py tests/test_pull.py tests/test_refusals.py tests/test_api.py tests/test_cli.py tests/test_structured_concurrency.py`: `641 passed` (`tests/test_cli.py` root `--help` snapshots untouched).
-    - `tests/test_wheel_smoke.py -k "not just"` (`31 passed`) and `tests/test_boundaries.py -k "not just and not prek"` (`38 passed, 3 deselected`) and 32-file library/CLI/Pact suite (`2656 passed, 4 skipped`) verified at `628681d` (full `just check` at `540ba41c5538d502337ba322323e9e528b1457c4`: `MANAGER TO RUN`).
-  - Coverage (`coverage run --rcfile=.coveragerc -m pytest --inline-snapshot=disable tests/test_hold_lease.py tests/test_api.py tests/test_refusals.py tests/test_pull.py`):
-    - `src/pachinko_client/__init__.py`: `100.00%` (`8` statements, `0` missed).
-    - `src/pachinko_client/_hold_lease.py`: `99.18%` (`293` statements, `1` missed, `74` branches, `2` partial — only the two defensive post-cancel guards at lines `452` and `466->473`).
-    - New lines in `src/pachinko_client/_client.py` (`_ensure_open` and `hold_lease`, lines `856–926`): `100.00%` covered.
+  - Targeted test suites (`--inline-snapshot=disable`):
+    - `tests/test_hold_lease.py tests/test_refusals.py tests/test_pull.py tests/test_api.py`: `582 passed` (`tests/test_hold_lease.py`: `243 passed` on both `asyncio` and `trio`).
+    - `scripts/wheel_smoke.py`, `tests/test_cli.py`, and `tests/test_structured_concurrency.py` passed at `540ba41c5538d502337ba322323e9e528b1457c4` (full `just check` at `a17b8df9edc567bb8a7f04ca06ca2b82a187955c`: `MANAGER TO RUN`).
+  - Coverage verified at `540ba41c5538d502337ba322323e9e528b1457c4` (`src/pachinko_client/__init__.py` `100.00%`, `src/pachinko_client/_hold_lease.py` `99.18%`, new `src/pachinko_client/_client.py` lines `100.00%`).
 
 #### Fail-then-pass proof (`MANAGER TO RUN`)
 
-Exact mutations on `540ba41c5538d502337ba322323e9e528b1457c4` (each independently) and target commands:
+Exact mutations on `a17b8df9edc567bb8a7f04ca06ca2b82a187955c` (each independently) and target commands:
 
 1. **Mutation 1 — Unshielded exit release (N2, N2-4):**
-   - **Change:** in [`src/pachinko_client/_hold_lease.py`](../../../src/pachinko_client/_hold_lease.py#L599-L612), keep Shielded block 1 (lines `599–601`, renew-loop shutdown) as `with anyio.CancelScope(shield=True):` and change **only** Shielded block 2 on **line `611`** (`with anyio.CancelScope(shield=True):` wrapping `release_error = await self._run_bounded_release()`) to `with anyio.CancelScope(shield=False):`.
+   - **Change:** in [`src/pachinko_client/_hold_lease.py`](../../../src/pachinko_client/_hold_lease.py#L598-L611), keep Shielded block 1 (lines `598–600`, renew-loop shutdown) as `with anyio.CancelScope(shield=True):` and change **only** Shielded block 2 on **line `610`** (`with anyio.CancelScope(shield=True):` wrapping `release_error = await self._run_bounded_release()`) to `with anyio.CancelScope(shield=False):`.
    - **Command:** `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_outer_cancellation_runs_shielded_release_and_propagates`
    - **Why it is killable on both backends:** the release `respx2` `side_effect` awaits `anyio.lowlevel.checkpoint()`, so the shielded pass finishes instantaneously while unshielding only block 2 cancels exit `release` before it completes or populates `held.release_result`.
    - **Result:** `MANAGER TO RUN`
 2. **Mutation 2 — Swallowed renew error (A2, N2-3):**
-   - **Change:** in [`src/pachinko_client/_hold_lease.py`](../../../src/pachinko_client/_hold_lease.py#L411-L418), replace the body of `_HoldLeaseContextManager._record_renew_loss` (lines `413–418`) with `return` (swallowing both `self._renew_error` and `self._body_scope.cancel()`), **or** on **line `523`** in `_HoldLeaseContextManager._resolve_exit_outcome` remove `raise renew_error from renew_error.cause`.
+   - **Change:** in [`src/pachinko_client/_hold_lease.py`](../../../src/pachinko_client/_hold_lease.py#L410-L417), replace the body of `_HoldLeaseContextManager._record_renew_loss` (lines `412–417`) with `return` (swallowing both `self._renew_error` and `self._body_scope.cancel()`), **or** on **line `522`** in `_HoldLeaseContextManager._resolve_exit_outcome` remove `raise renew_error from renew_error.cause`.
    - **Command:** `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_renew_lease_not_active_cancels_body_skips_release_and_raises_lease_lost`
    - **Why it terminates cleanly without hanging:** an in-test `2.0` s `_watchdog` unblocks the stub gates, the body gate, and `_FakeSleep.open_pass_through()` (including `wait_started`) before setting `watchdog.fired = True`, so swallowing `body_scope.cancel()` fails promptly on `assert not watchdog.fired`.
    - **Result:** `MANAGER TO RUN`
 3. **Additional watchdog verification — No delayed shield (HA2 / HN1):**
-   - **Change:** in [`src/pachinko_client/_hold_lease.py`](../../../src/pachinko_client/_hold_lease.py#L567), replace `self._renew_scope.shield = True` with `pass`.
+   - **Change:** in [`src/pachinko_client/_hold_lease.py`](../../../src/pachinko_client/_hold_lease.py#L566), replace `self._renew_scope.shield = True` with `pass`.
    - **Command:** `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_delayed_shield_keeps_renewing_while_body_drains_under_cancelled_task_group`
    - **Result:** `MANAGER TO RUN`
 
