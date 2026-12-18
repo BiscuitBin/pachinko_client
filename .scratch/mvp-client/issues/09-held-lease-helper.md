@@ -419,8 +419,11 @@ Rework of PR #25 per the 2026-12-17 and 2026-12-18 maintainer rulings, [decision
 | Rework hand-back | `N6` | Neon | Minor | `ClientClosedError` before an attempt (closing client while renew sleeps) was untested | Fixed in this hand-back fix commit: added `test_renew_client_closed_before_attempt_is_fatal_with_no_request_or_retry` (`supplied-http-client` and `pachinko-client`), asserting `0` renew requests, `0` retries, `LeaseLostError(cause=ClientClosedError)`, `0` release wire calls, and the `LeaseReleaseError` note naming `(ClientClosedError)` |
 | Rework hand-back | `N7` | Neon | Minor | Six needless `# type: ignore` comments in `tests/test_hold_lease.py` | Fixed in this hand-back fix commit: removed all six (`1018`, `3704`, `3960`, `4195`, `4197`, `4205`) using `isinstance` narrowing and `_ack_record`/`_nack_record` helpers |
 | Rework hand-back | `N8` | Neon | Minor | Stale `expires_at` wording on `PachinkoClient.ack`, `nack`, and `renew` docstrings | Fixed in this hand-back fix commit: updated `src/pachinko_client/_client.py` `ack`, `nack`, and `renew` docstrings to Decision 0021 wording matching `MarkResult`/`RenewResult`, and extended `test_hold_and_acquire_lease_docstrings_document_clock_skew_and_recovery` |
-| Rework hand-back 2 (`0f6b1b4cd7243db7d36f3a93d58be6a58d54892c`) | `A1` | Astra (Neon clean on re-run) | Minor | `_anchor_now()` ran before `task_status.started()` and float division overflowed on `expires_at = 10**400`, losing the error as a `tg.start()` `RuntimeError` with no release | Fixed in this fix commit (test-first): `_anchor_schedule` computes `remaining_ms = expires_at - wall_ms` in integer milliseconds clamped to `±_MAX_SCHEDULE_REMAINING_MS` (1 day) before converting to float seconds on every anchor and re-anchor; `_renew_loop` keeps `checkpoint_if_cancelled()` before `task_status.started()` and computes the first anchor after `started()` (updating `test_startup_abort_during_tg_start_rolls_back_tracking_and_tg` to cancel via the `configure_hold_timing` factory seam); added `test_hold_with_enormous_expires_at_clamps_wait_without_overflow`, `test_renew_reply_with_enormous_expires_at_clamps_wait_and_keeps_loop_running`, and `test_first_anchor_failure_after_started_records_lease_lost_and_runs_release` (all 8 cases red before fix, green after on both backends) |
-| Rework hand-back 3 | — | Astra, Neon | — | Scoped re-review of A1 fix commit and final mutations | `MANAGER TO RUN` |
+| Rework hand-back 2 (`0f6b1b4cd7243db7d36f3a93d58be6a58d54892c`) | `A1` | Astra (Neon clean on re-run) | Minor | `_anchor_now()` ran before `task_status.started()` and float division overflowed on `expires_at = 10**400`, losing the error as a `tg.start()` `RuntimeError` with no release | Fixed in `aba7e656ee5dd25e006ebb55da40abb4a0d4172b` (refined by Rework hand-back 3 `A1`/`N1`/`N2`) |
+| Rework hand-back 3 (`aba7e656ee5dd25e006ebb55da40abb4a0d4172b`) | `A1` | Astra | Major | One-day clamp also cut `expiry_mono` retry deadline on >24h leases (e.g. 48h lease failing with `408` at hour 25 lost the lease with 23h left) | Fixed in this fix commit (test-first): split `_MAX_ESTIMATED_REMAINING_MS` (100 years, `3_153_600_000_000` ms absurd-value overflow guard for `expiry_mono`/`desired_mono`) from `_MAX_SLEEP_SECONDS` (1 day, `86_400.0` s bound on every individual sleep and `move_on_after`), chunking >1-day waits in `_renew_loop` against the unchanged anchored target; added `test_long_lease_preserves_full_retry_deadline_and_chunks_sleeps_to_one_day` (`48h` at hour 24, `48h` at hour 25, `72h` chunked at hour 36) and updated enormous-expiry tests (all red before fix, green after on both backends) |
+| Rework hand-back 3 | `N1` | Neon | Minor | Startup-abort test injected cancel before `is_held`/`tg.__aenter__()` and did not assert `_renew_loop` never anchored | Fixed in this fix commit: moved `get_timing()` in `__aenter__` strictly after `is_held = True`, `held_lease_ids.add(...)`, and `tg.__aenter__()` (before `tg.start`); strengthened `test_startup_abort_during_tg_start_rolls_back_tracking_and_tg` to verify pre-cancelled entry skips `get_timing()`, record `observed_held_ids == frozenset({LeaseId(LEASE_V7)})` at the injection point, assert `wall_time_calls == 0` and `clock.delays == []`, and verify rollback; empirically confirmed both Neon mutations (deleting `_renew_loop` `checkpoint_if_cancelled()` and moving entry `checkpoint_if_cancelled()` below `get_timing()`) fail on both `asyncio` and `trio` |
+| Rework hand-back 3 | `N2` | Neon | Minor | Spec and Decision 0021 drift on integer-ms arithmetic, 100-year expiry cap, and 1-day per-sleep bound | Fixed in this fix commit: recorded `max_sleep_seconds` (`86400.0`) and `max_estimated_remaining_ms` (`3153600000000`) in `docs/specs/helper.allium` `config` and updated `ExpiresAtDrivenCadenceAndClockSkewLimits` plus `docs/decisions/0021-live-leases-and-hold.md` Section 4 |
+| Rework hand-back 4 | — | Astra, Neon | — | Scoped re-review of A1/N1/N2 fix commit and final mutations | `MANAGER TO RUN` |
 
 #### Rework hand-back review triage (Astra and Neon at `a46d488`)
 
@@ -471,9 +474,9 @@ At `aba7e65`, `just snapshots` made no change and `just check` passed with 2936 
   - `uv run --frozen python scripts/spec_gate.py`: `alliumpy gate: 8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`
   - `uv run --frozen python scripts/wheel_smoke.py`: sdist, clean API import (without `typer`/`click`/`rich`), and CLI console script + `python -m` all passed
   - `uv run --frozen prek run typos --all-files && uv run --frozen prek run markdownlint-cli2 --all-files && uv run --frozen prek run editorconfig-checker --all-files`: all passed
-  - `uv run --frozen pytest tests/test_hold_lease.py` (with `inline-snapshot` enabled): `353 passed` (0 snapshot diffs)
-  - `uv run --frozen pytest --inline-snapshot=disable` across all 33 non-`just` test files (including `tests/test_hold_lease.py`, `tests/test_api.py`, `tests/test_refusals.py`, `tests/test_structured_concurrency.py`, all route/CLI/Pact/wheel-smoke suites): `2817 passed, 4 skipped` (and `10 passed` non-`just` cases in `tests/test_specs.py`; 72/72 planned rework test names present verbatim plus hand-back regression tests; `git diff origin/main -- tests/test_cli.py` empty)
-  - Offline combined line + branch coverage over `src/pachinko_client` (`coverage run` + `coverage report --rcfile=.coveragerc`, 95% floor, across the 33 non-`just` test files): `TOTAL 1625 stmts, 21 miss, 408 branches, 17 brpart -> 98.03%` (`_types.py` 98.98%, `_client.py` 98.28%, `_hold_lease.py` 95.16%, `_codecs.py`/`_errors.py`/`_refusals.py`/`__init__.py` 100.00%, `cli.py` 99.70%)
+  - `uv run --frozen pytest tests/test_hold_lease.py` (with `inline-snapshot` enabled): `359 passed` (0 snapshot diffs)
+  - `uv run --frozen pytest --inline-snapshot=disable` across all 33 non-`just` test files (including `tests/test_hold_lease.py`, `tests/test_api.py`, `tests/test_refusals.py`, `tests/test_structured_concurrency.py`, all route/CLI/Pact/wheel-smoke suites): `2823 passed, 4 skipped` (and `10 passed` non-`just` cases in `tests/test_specs.py`; 72/72 planned rework test names present verbatim plus hand-back regression tests; `git diff origin/main -- tests/test_cli.py` empty)
+  - Offline combined line + branch coverage over `src/pachinko_client` (`coverage run` + `coverage report --rcfile=.coveragerc`, 95% floor, across the 33 non-`just` test files): `TOTAL 1629 stmts, 21 miss, 410 branches, 17 brpart -> 98.04%` (`_types.py` 98.98%, `_client.py` 98.28%, `_hold_lease.py` 95.21%, `_codecs.py`/`_errors.py`/`_refusals.py`/`__init__.py` 100.00%, `cli.py` 99.70%)
 - **Manager gates (`MANAGER TO RUN`):**
   - `just snapshots`: `MANAGER TO RUN`
   - `just spec-gate`: `MANAGER TO RUN`
@@ -481,28 +484,28 @@ At `aba7e65`, `just snapshots` made no change and `just check` passed with 2936 
 
 ##### Rework fail-then-pass mutations (`MANAGER TO RUN`)
 
-1. **Rework Mutation 1 — unshield only Shielded block 2 (`src/pachinko_client/_hold_lease.py:847`):**
-   - Change `with anyio.CancelScope(shield=True):` on line 847 to `with anyio.CancelScope(shield=False):` (leaving Shielded block 1 on line 820 shielded).
+1. **Rework Mutation 1 — unshield only Shielded block 2 (`src/pachinko_client/_hold_lease.py:854`):**
+   - Change `with anyio.CancelScope(shield=True):` on line 854 to `with anyio.CancelScope(shield=False):` (leaving Shielded block 1 on line 827 shielded).
    - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_outer_cancellation_runs_shielded_release_and_propagates` (fails on both `asyncio` and `trio` because `_checkpointing_release` awaits `anyio.lowlevel.checkpoint()`; passes on revert).
    - Output: `MANAGER TO RUN`
-2. **Rework Mutation 2 — swallow fatal renew error (`src/pachinko_client/_hold_lease.py:467-478`):**
-   - Replace the body of `_LeaseHoldContextManager._record_renew_loss` (lines 469–478) with `del cause` / `return`.
+2. **Rework Mutation 2 — swallow fatal renew error (`src/pachinko_client/_hold_lease.py:471-482`):**
+   - Replace the body of `_LeaseHoldContextManager._record_renew_loss` (lines 473–482) with `del cause` / `return`.
    - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_renew_fatal_lease_not_active_cancels_body_skips_release_and_raises_lease_lost` (fails on both `asyncio` and `trio` via the 2 s watchdog without hanging; passes on revert).
    - Output: `MANAGER TO RUN`
-3. **Rework Mutation 3 — remove delayed shield (`src/pachinko_client/_hold_lease.py:774`):**
-   - Replace `self._renew_scope.shield = True` on line 774 with `pass`.
+3. **Rework Mutation 3 — remove delayed shield (`src/pachinko_client/_hold_lease.py:781`):**
+   - Replace `self._renew_scope.shield = True` on line 781 with `pass`.
    - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_delayed_shield_keeps_renewing_while_body_drains_under_outer_cancellation` (fails on both `asyncio` and `trio` via the 2 s watchdog without hanging; passes on revert).
    - Output: `MANAGER TO RUN`
-4. **Rework Mutation 4 — simplify `_safe_cause_class_name` to `str(...)` (`src/pachinko_client/_hold_lease.py:45`):**
-   - Replace `name = str.__str__(_TYPE_NAME_DESCRIPTOR.__get__(type(cause)))` on line 45 with `name = str(_TYPE_NAME_DESCRIPTOR.__get__(type(cause)))`.
+4. **Rework Mutation 4 — simplify `_safe_cause_class_name` to `str(...)` (`src/pachinko_client/_hold_lease.py:46`):**
+   - Replace `name = str.__str__(_TYPE_NAME_DESCRIPTOR.__get__(type(cause)))` on line 46 with `name = str(_TYPE_NAME_DESCRIPTOR.__get__(type(cause)))`.
    - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_safe_cause_class_name_rejects_hostile_str_subclass_and_fails_if_simplified_to_str` (fails with `RuntimeError: simplified str(name) must fail here`; passes on revert).
    - Output: `MANAGER TO RUN`
-5. **Rework Mutation 5 (A3=N2) — unshield unwanted-lease release (`src/pachinko_client/_hold_lease.py:390`):**
-   - Change `with anyio.CancelScope(shield=True):` on line 390 to `with anyio.CancelScope(shield=False):`.
+5. **Rework Mutation 5 (A3=N2) — unshield unwanted-lease release (`src/pachinko_client/_hold_lease.py:394`):**
+   - Change `with anyio.CancelScope(shield=True):` on line 394 to `with anyio.CancelScope(shield=False):`.
    - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_live_pull_different_lease_id_unwanted_release_runs_shielded_under_outer_cancel` (fails all 8 cases across `asyncio`/`trio` x `batch`/`lease` x `completes`/`times-out`; passes on revert).
    - Output: `MANAGER TO RUN`
-6. **Rework Mutation 6 (N3) — remove late-cancellation `checkpoint_if_cancelled()` (`src/pachinko_client/_hold_lease.py:698`):**
-   - Replace `await anyio.lowlevel.checkpoint_if_cancelled()` on line 698 with `pass`.
+6. **Rework Mutation 6 (N3) — remove late-cancellation `checkpoint_if_cancelled()` (`src/pachinko_client/_hold_lease.py:705`):**
+   - Replace `await anyio.lowlevel.checkpoint_if_cancelled()` on line 705 with `pass`.
    - Target test: `uv run --frozen pytest --inline-snapshot=disable tests/test_hold_lease.py -k test_late_outer_cancel_during_shielded_release_delivers_cancel_across_rows_1_to_4` (fails all 8 cases across `asyncio`/`trio` x rows 1–4; passes on revert).
    - Output: `MANAGER TO RUN`
 

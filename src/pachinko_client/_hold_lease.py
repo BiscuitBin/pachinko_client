@@ -33,7 +33,8 @@ _RENEW_ATTEMPT_TIMEOUT_SECONDS: float = 10.0
 _RENEW_RETRY_BASE_DELAY_SECONDS: float = 1.0
 _RENEW_RETRY_MAX_DELAY_SECONDS: float = 16.0
 _RELEASE_TIMEOUT_SECONDS: float = 5.0
-_MAX_SCHEDULE_REMAINING_MS: int = 86_400_000  # 1 day in ms; caps wait & avoids float overflow
+_MAX_SLEEP_SECONDS: float = 86_400.0  # 1 day; bounds each individual sleep / move_on_after
+_MAX_ESTIMATED_REMAINING_MS: int = 3_153_600_000_000  # 100 years in ms; absurd-value guard
 
 _TYPE_NAME_DESCRIPTOR = type.__dict__["__name__"]
 _MAX_CAUSE_NAME_LENGTH = 128
@@ -229,7 +230,10 @@ def _anchor_schedule(
     """Anchor monotonic expiry and desired renew instant from `expires_at` and clocks."""
     wall_ms = round(wall_s * 1000.0)
     remaining_ms = expires_at - wall_ms
-    clamped_ms = max(-_MAX_SCHEDULE_REMAINING_MS, min(remaining_ms, _MAX_SCHEDULE_REMAINING_MS))
+    clamped_ms = max(
+        -_MAX_ESTIMATED_REMAINING_MS,
+        min(remaining_ms, _MAX_ESTIMATED_REMAINING_MS),
+    )
     remaining_s = clamped_ms / 1000.0
     expiry_mono = mono_s + remaining_s
     desired_mono = mono_s if remaining_s <= min_renew_gap else mono_s + (remaining_s / 2.0)
@@ -353,7 +357,7 @@ async def _run_bounded_release_call(
 ) -> tuple[ReleaseResult | None, LeaseReleaseError | None]:
     """Run one bounded `release`, returning `(result, None)` or `(None, error)`."""
     caught: Exception | None = None
-    with anyio.move_on_after(deadline_seconds):
+    with anyio.move_on_after(min(deadline_seconds, _MAX_SLEEP_SECONDS)):
         try:
             result = await release(lease_id, consumer_id)
         except Exception as exc:  # noqa: BLE001 -- bounded release wraps every Exception into LeaseReleaseError (decisions 0018 and 0021).
@@ -485,7 +489,7 @@ class _LeaseHoldContextManager(AbstractAsyncContextManager[_LiveLeaseT]):
         self._target.live.wait_scope = wait_scope
         try:
             with wait_scope:
-                await self._timing.sleep(delay_seconds)
+                await self._timing.sleep(min(delay_seconds, _MAX_SLEEP_SECONDS))
         finally:
             if self._target.live.wait_scope is wait_scope:
                 self._target.live.wait_scope = None
@@ -493,7 +497,7 @@ class _LeaseHoldContextManager(AbstractAsyncContextManager[_LiveLeaseT]):
     async def _attempt_single_renew_locked(self, attempt_bound: float) -> Exception | None:
         """Run one bounded `renew` attempt while holding the per-object lock."""
         caught: Exception | None = None
-        with anyio.move_on_after(attempt_bound):
+        with anyio.move_on_after(min(attempt_bound, _MAX_SLEEP_SECONDS)):
             try:
                 renewed = await self._bindings.renew(
                     self._target.lease_id,
@@ -645,12 +649,15 @@ class _LeaseHoldContextManager(AbstractAsyncContextManager[_LiveLeaseT]):
                         )
                     wait_delay = target_mono - self._timing.monotonic()
                     if wait_delay > 0.0:
-                        await self._sleep_interruptible(wait_delay)
+                        sleep_chunk = min(wait_delay, _MAX_SLEEP_SECONDS)
+                        await self._sleep_interruptible(sleep_chunk)
                         if self._renew_scope.cancel_called or self._is_lease_stopped():
                             return
                         current_expires_at = self._target.get_expires_at()
                         if current_expires_at > anchor.expires_at:
                             anchor = self._anchor_now(current_expires_at)
+                            continue
+                        if sleep_chunk < wait_delay and self._timing.monotonic() < target_mono:
                             continue
 
                     outcome, anchor, cycle_attempt_mono = await self._run_renew_cycle(anchor)
@@ -754,7 +761,6 @@ class _LeaseHoldContextManager(AbstractAsyncContextManager[_LiveLeaseT]):
         self._validate_enter_state()
         await anyio.lowlevel.checkpoint_if_cancelled()
 
-        self._timing = self._bindings.get_timing()
         self._renew_scope = anyio.CancelScope()
         self._renew_done = anyio.Event()
         self._body_scope = anyio.CancelScope()
@@ -769,6 +775,7 @@ class _LeaseHoldContextManager(AbstractAsyncContextManager[_LiveLeaseT]):
         try:
             await tg.__aenter__()
             tg_entered = True
+            self._timing = self._bindings.get_timing()
             await tg.start(self._renew_loop)
             # Synchronously shield renewal and enter body_scope with zero checkpoint.
             self._renew_scope.shield = True

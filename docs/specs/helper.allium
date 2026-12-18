@@ -27,6 +27,8 @@ config {
     renew_retry_base_delay_seconds: Decimal = 1.0
     renew_retry_max_delay_seconds: Decimal = 16.0
     release_timeout_seconds: Decimal = 5.0
+    max_sleep_seconds: Decimal = 86400.0
+    max_estimated_remaining_ms: Integer = 3153600000000
     max_cause_name_length: Integer = 128
 }
 
@@ -279,13 +281,30 @@ surface LeaseHoldLibrarySurface {
         -- (causing no `LeaseLostError` alone).
 
     @guarantee ExpiresAtDrivenCadenceAndClockSkewLimits
-        -- Entering `hold()` sends NO immediate `renew` request when estimated
-        -- remaining time `(expires_at / 1000.0) - local_wall_clock` exceeds
+        -- Entering `hold()` computes the first anchor only after
+        -- `task_status.started()` (keeping `checkpoint_if_cancelled()` before
+        -- `started()` so startup cancellation still aborts cleanly) and sends
+        -- NO immediate `renew` request when estimated remaining time exceeds
         -- `config.min_renew_gap_seconds` (`1.0` s); when estimated remaining
         -- time is `<= 1.0` s (near or past expiry), `hold()` renews at once.
-        -- Stored `lease.expires_at` is rising-only (a strictly smaller reply
-        -- never moves it back or shortens a wait). The schedule `(expiry_mono,
-        -- desired_mono)` is anchored on entry, re-anchored ONLY when
+        -- On every anchor or re-anchor, remaining time is computed in integer
+        -- milliseconds as `remaining_ms = expires_at - round(local_wall_clock
+        -- * 1000.0)`, capped only as an overflow guard against absurd decoded
+        -- values to `±config.max_estimated_remaining_ms` (`3_153_600_000_000`
+        -- ms = 100 years) before converting to float seconds (`remaining_s =
+        -- clamped_ms / 1000.0`), and anchored on the monotonic clock as
+        -- `expiry_mono = monotonic + remaining_s` and `desired_mono =
+        -- monotonic + remaining_s / 2.0` (or `monotonic` when `remaining_s <=
+        -- 1.0`). Real long leases (such as 48-hour or 72-hour leases) keep
+        -- their full tracked `expiry_mono` for retry and stop decisions while
+        -- enormous values (such as `10**400`) never overflow float conversion.
+        -- Each individual sleep (and each `anyio.move_on_after` duration) is
+        -- bounded to at most `config.max_sleep_seconds` (`86_400.0` s = 1 day);
+        -- when a wait exceeds one day, the loop wakes after each bounded chunk,
+        -- re-checks against the anchored target, and sleeps again without
+        -- altering the schedule. Stored `lease.expires_at` is rising-only (a
+        -- strictly smaller reply never moves it back or shortens a wait). The
+        -- schedule `(expiry_mono, desired_mono)` is re-anchored ONLY when
         -- `lease.expires_at` strictly advances (from `ack`, `nack`, `pull`, or
         -- explicit `renew`, cancelling the per-wait cancel scope to restart
         -- the countdown immediately) or after every successful background
@@ -293,16 +312,18 @@ surface LeaseHoldLibrarySurface {
         -- hammering on equal-expiry replies), and NEVER re-anchored merely
         -- because lock acquisition crossed a due time while `lease.expires_at`
         -- stayed unchanged. Consecutive background renews obey a
-        -- `config.min_renew_gap_seconds` (`1.0` s) minimum gap. Upstream
-        -- decision 0026 caveats apply (anchored monotonic service clock
-        -- carrying startup wall-clock error and falling behind wall time
-        -- across a host suspend), with two known limits (decision 0021):
-        -- (1) a service clock more than one TTL ahead of the client loses the
-        -- lease; (2) a service clock more than one TTL behind renews once per
-        -- second AND retries drop to none in that regime because estimated
-        -- expiry is already past on every attempt. Tests drive wall time,
-        -- monotonic time, sleep, and private timeouts through a private
-        -- per-client test seam, never through a public signature.
+        -- `config.min_renew_gap_seconds` (`1.0` s) minimum gap after every
+        -- completed attempt (whether it succeeds or fails, including when an
+        -- expiry extension resets retries). Upstream decision 0026 caveats
+        -- apply (anchored monotonic service clock carrying startup wall-clock
+        -- error and falling behind wall time across a host suspend), with two
+        -- known limits (decision 0021): (1) a service clock more than one TTL
+        -- ahead of the client loses the lease; (2) a service clock more than
+        -- one TTL behind renews once per second AND retries drop to none in
+        -- that regime because estimated expiry is already past on every
+        -- attempt. Tests drive wall time, monotonic time, sleep, and private
+        -- timeouts through a private per-client test seam, never through a
+        -- public signature.
 
     @guarantee RetryUntilEstimatedExpiryAndFatalRule
         -- At every retry decision point (after failure, checking backoff
