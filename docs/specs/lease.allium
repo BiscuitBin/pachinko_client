@@ -310,7 +310,7 @@ surface LiveBatchSurface {
         RenewBatch(caller, batch, new_expires_at)
             when batch.session != null and batch.session.state = open
                 and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
-        RenewBatchConfirmedEnded(caller, batch, refusal)
+        ObserveBatchActionConfirmedEnded(caller, batch, action, refusal)
             when batch.session != null and batch.session.state = open
                 and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
         ReleaseBatch(caller, batch, pocket)
@@ -328,7 +328,11 @@ surface LiveBatchSurface {
             when batch.session != null and batch.session.state = open
                 and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
                 and batch.release_result = null and not batch.ended_on_service
+        RejectUnboundBatchAction(caller, batch, detail)
+            when batch.session = null
         RejectInvalidBatchAction(caller, batch, detail)
+            when batch.session != null and batch.session.state = open
+                and (batch.session.owns_http_client or not batch.session.supplied_client_closed)
 
     @guarantee LiveLeaseObjectsAndEquality
         -- `Batch` and `Lease` share one private base reaching the bound
@@ -336,16 +340,20 @@ surface LiveBatchSurface {
         -- `_types.py` never imports `_client.py` or `_hold_lease.py`. Both are
         -- frozen slotted dataclasses with `repr=False, compare=False` private
         -- operations and live-state fields (including one per-object
-        -- `anyio.Lock` serialising `release()`, `pull()`, and background renew
-        -- attempts), unhashable (`__hash__ = None`), and read-only to external
-        -- callers (attribute assignment raises `FrozenInstanceError`).
-        -- Equality (`==`) and `repr` cover strictly the six data attributes
-        -- (`lease_id`, `consumer_id`, `pocket_key`, `expires_at`, `records`,
-        -- `release_result`) and never the bound client or private live state.
-        -- Every live method follows one uniform check order (matching route
-        -- methods): (1) unbound object -> `InvalidArgumentError`; (2) closed
-        -- or unentered client -> `ClientClosedError`; (3) argument and object-
-        -- state checks -> `InvalidArgumentError`.
+        -- `anyio.Lock` serialising `renew()`, `release()`, `pull()`, and each
+        -- individual background renew attempt), unhashable (`__hash__ = None`),
+        -- and read-only to external callers (attribute assignment raises
+        -- `FrozenInstanceError`). Equality (`==`) and `repr` cover strictly
+        -- the six data attributes (`lease_id`, `consumer_id`, `pocket_key`,
+        -- `expires_at`, `records`, `release_result`) and never the bound
+        -- client or private live state. Every live method follows one uniform
+        -- check order (matching route methods, with no overlap with
+        -- `client/UseUnenteredOrClosedClient` or
+        -- `client/UseClientWithClosedSuppliedTransport`): (1) unbound object
+        -- (`session = null`) -> `InvalidArgumentError`; (2) closed or
+        -- unentered client -> `ClientClosedError`; (3) argument and object-
+        -- state checks (bound object with open client) ->
+        -- `InvalidArgumentError`.
 
     @guarantee LiveLeaseDelegatedMethods
         -- `ack(record) -> MarkResult` and `nack(record) -> MarkResult` do NOT
@@ -359,18 +367,23 @@ surface LiveBatchSurface {
         -- `pocket_key` on the wire per `http-api.md` at `2df967e`); update
         -- `self.expires_at` monotonically (rising only: a stale reply never
         -- moves `expires_at` backward); and never mutate existing `HeldRecord`
-        -- snapshots in `Lease.records`. `renew() -> RenewResult` delegates to
-        -- `client.renew(self.lease_id, self.consumer_id)`, updates
-        -- `self.expires_at` monotonically on success, and persists
-        -- `ended_on_service = True` if answered `409 lease_not_active` or
-        -- `403 lease_not_yours`. `release() -> ReleaseResult` holds the
-        -- per-object lock for its request, delegates to `client.release(...)`,
-        -- stores `self.release_result` on success (stopping any active
-        -- `hold()` renewal cleanly), and leaves `self.release_result` as
-        -- `None` on transient failure (so renewal continues and exit release
-        -- still runs). Every `ack`, `nack`, `pull`, or `renew` reply that
-        -- strictly advances `self.expires_at` restarts any active `hold()`
-        -- renewal countdown.
+        -- snapshots in `Lease.records`. `renew() -> RenewResult` holds the
+        -- per-object lock for its request, delegates to
+        -- `client.renew(self.lease_id, self.consumer_id)`, and updates
+        -- `self.expires_at` monotonically on success. `release() ->
+        -- ReleaseResult` holds the per-object lock for its request, delegates
+        -- to `client.release(...)`, stores `self.release_result` on success
+        -- (stopping any active `hold()` renewal cleanly), and leaves
+        -- `self.release_result` as `None` on transient failure (so renewal
+        -- continues and exit release still runs). If ANY explicit live action
+        -- (`ack`, `nack`, `renew`, `release`, or `pull`) is answered `409
+        -- lease_not_active` or `403 lease_not_yours`, it marks
+        -- `ended_on_service = True`, stops any active `hold()` background
+        -- renewal cleanly, causes exit cleanup to skip exit release, and
+        -- raises that refusal directly to the body (causing no
+        -- `LeaseLostError` on its own). Every `ack`, `nack`, `pull`, or
+        -- `renew` reply that strictly advances `self.expires_at` restarts any
+        -- active `hold()` renewal countdown.
 
     @guarantee LiveLeasePullContinuationAndUnfencedWorkaround
         -- `pull(limit)` checks unbound (`InvalidArgumentError`), then closed
@@ -383,7 +396,10 @@ surface LiveBatchSurface {
         -- then acquires the per-object lock, re-checks released/ended
         -- (`InvalidArgumentError`), and sends `POST /consumers/{consumer_id}/pull`
         -- with `{"limit": limit}` (mapping `408` to `PullTimeoutError` and
-        -- other refusals/transport/protocol errors uniformly).
+        -- other refusals/transport/protocol errors uniformly; if answered
+        -- `409 lease_not_active` or `403 lease_not_yours`, marks
+        -- `ended_on_service = True`, stops active `hold()` renewal cleanly,
+        -- skips exit release, and raises the refusal).
         -- Same `lease_id`: fails closed with `ProtocolError` if `pocket_key`
         -- mismatches; otherwise appends new records to `self.records` (mapped
         -- to `HeldRecord(..., mark=Mark.UNSETTLED)` on `Lease`), advances
@@ -393,15 +409,15 @@ surface LiveBatchSurface {
         -- class): leaves `self.records` and `self.expires_at` untouched, marks
         -- `self` ended (`ended_on_service = True`, stopping any active
         -- `hold()` renewal cleanly and skipping exit release for `self`),
-        -- immediately releases the unwanted new lease best effort inside a
-        -- shielded cancel scope bounded by the private exit-release timeout
-        -- (`5.0` s), and raises `LeaseLostError(self.lease_id,
-        -- self.consumer_id, cause)` chained `from cause` where `cause` is
-        -- `LeaseNotActiveError(status_code=409, code="lease_not_active",
-        -- message=...)` matching the refusal decoder's `409 lease_not_active`
-        -- shape; if releasing the unwanted lease fails or times out, attaches
-        -- the resulting `LeaseReleaseError` text to `LeaseLostError` via
-        -- `add_note(...)`.
+        -- releases the per-object lock, immediately releases the unwanted new
+        -- lease best effort inside a shielded cancel scope bounded by the
+        -- private exit-release timeout (`5.0` s), and raises
+        -- `LeaseLostError(self.lease_id, self.consumer_id, cause)` chained
+        -- `from cause` where `cause` is `LeaseNotActiveError(status_code=409,
+        -- code="lease_not_active", message=...)` matching the refusal
+        -- decoder's `409 lease_not_active` shape; if releasing the unwanted
+        -- lease fails or times out, attaches the resulting `LeaseReleaseError`
+        -- text to `LeaseLostError` via `add_note(...)`.
         -- `no_pocket`: leaves `self.records` and `self.expires_at` untouched,
         -- marks `self` ended (`ended_on_service = True`, stopping any active
         -- `hold()` renewal cleanly and skipping exit release), and raises the
@@ -433,7 +449,7 @@ surface LiveLeaseSurface {
         RenewLease(caller, active_lease, new_expires_at)
             when active_lease.session != null and active_lease.session.state = open
                 and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
-        RenewLeaseConfirmedEnded(caller, active_lease, refusal)
+        ObserveLeaseActionConfirmedEnded(caller, active_lease, action, refusal)
             when active_lease.session != null and active_lease.session.state = open
                 and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
         ReleaseLease(caller, active_lease, pocket)
@@ -451,7 +467,11 @@ surface LiveLeaseSurface {
             when active_lease.session != null and active_lease.session.state = open
                 and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
                 and active_lease.release_result = null and not active_lease.ended_on_service
+        RejectUnboundLeaseAction(caller, active_lease, detail)
+            when active_lease.session = null
         RejectInvalidLeaseAction(caller, active_lease, detail)
+            when active_lease.session != null and active_lease.session.state = open
+                and (active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed)
 }
 
 -- Service replies observed on the wire for an in-flight acquire_lease call.
@@ -728,10 +748,11 @@ rule RenewBatch {
             batch.expires_at = new_expires_at
 }
 
-rule RenewBatchConfirmedEnded {
-    when: RenewBatchConfirmedEnded(caller, batch, refusal)
+rule ObserveBatchActionConfirmedEnded {
+    when: ObserveBatchActionConfirmedEnded(caller, batch, action, refusal)
     requires: batch.session != null and batch.session.state = open
     requires: batch.session.owns_http_client or not batch.session.supplied_client_closed
+    requires: action in {ack, nack, renew, release, pull}
     requires: refusal.code in {lease_not_active, lease_not_yours}
     ensures: batch.ended_on_service = true
 }
@@ -808,8 +829,16 @@ rule PullMoreOnBatchNoPocket {
     )
 }
 
+rule RejectUnboundBatchAction {
+    when: RejectUnboundBatchAction(caller, batch, detail)
+    requires: batch.session = null
+    ensures: wire/InvalidArgumentError.created(detail: detail)
+}
+
 rule RejectInvalidBatchAction {
     when: RejectInvalidBatchAction(caller, batch, detail)
+    requires: batch.session != null and batch.session.state = open
+    requires: batch.session.owns_http_client or not batch.session.supplied_client_closed
     ensures: wire/InvalidArgumentError.created(detail: detail)
 }
 
@@ -849,10 +878,11 @@ rule RenewLease {
             active_lease.expires_at = new_expires_at
 }
 
-rule RenewLeaseConfirmedEnded {
-    when: RenewLeaseConfirmedEnded(caller, active_lease, refusal)
+rule ObserveLeaseActionConfirmedEnded {
+    when: ObserveLeaseActionConfirmedEnded(caller, active_lease, action, refusal)
     requires: active_lease.session != null and active_lease.session.state = open
     requires: active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed
+    requires: action in {ack, nack, renew, release, pull}
     requires: refusal.code in {lease_not_active, lease_not_yours}
     ensures: active_lease.ended_on_service = true
 }
@@ -924,8 +954,16 @@ rule PullMoreOnLeaseNoPocket {
     )
 }
 
+rule RejectUnboundLeaseAction {
+    when: RejectUnboundLeaseAction(caller, active_lease, detail)
+    requires: active_lease.session = null
+    ensures: wire/InvalidArgumentError.created(detail: detail)
+}
+
 rule RejectInvalidLeaseAction {
     when: RejectInvalidLeaseAction(caller, active_lease, detail)
+    requires: active_lease.session != null and active_lease.session.state = open
+    requires: active_lease.session.owns_http_client or not active_lease.session.supplied_client_closed
     ensures: wire/InvalidArgumentError.created(detail: detail)
 }
 
