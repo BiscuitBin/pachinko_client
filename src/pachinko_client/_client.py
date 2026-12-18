@@ -438,12 +438,18 @@ class _ClientLeaseOperations:
         )
 
 
-_CLIENT_HOLD_TIMING: WeakKeyDictionary["PachinkoClient", HoldTiming] = WeakKeyDictionary()
+_CLIENT_HOLD_TIMING: WeakKeyDictionary[
+    "PachinkoClient",
+    HoldTiming | Callable[[], HoldTiming],
+] = WeakKeyDictionary()
 _CLIENT_HELD_LEASE_IDS: WeakKeyDictionary["PachinkoClient", set[LeaseId]] = WeakKeyDictionary()
 
 
-def configure_hold_timing(client: "PachinkoClient", timing: HoldTiming) -> None:
-    """Install a private `HoldTiming` seam on `client` for deterministic tests."""
+def configure_hold_timing(
+    client: "PachinkoClient",
+    timing: HoldTiming | Callable[[], HoldTiming],
+) -> None:
+    """Install a private `HoldTiming` seam (or factory) on `client` for deterministic tests."""
     _CLIENT_HOLD_TIMING[client] = timing
 
 
@@ -511,7 +517,8 @@ class PachinkoClient:
 
     def _get_hold_timing(self) -> HoldTiming:
         """Return the active private `HoldTiming` configuration for this client."""
-        return _CLIENT_HOLD_TIMING.get(self, DEFAULT_HOLD_TIMING)
+        entry = _CLIENT_HOLD_TIMING.get(self, DEFAULT_HOLD_TIMING)
+        return entry() if callable(entry) else entry
 
     @property
     def base_url(self) -> str:

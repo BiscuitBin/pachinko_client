@@ -934,6 +934,158 @@ async def test_stale_expires_at_reply_never_moves_expiry_backward_or_shortens_wa
             assert clock.delays == [pytest.approx(150.0)]
 
 
+@pytest.mark.parametrize("kind", ["batch", "lease"])
+async def test_hold_with_enormous_expires_at_clamps_wait_without_overflow(
+    hold_router: respx2.MockRouter,
+    kind: str,
+) -> None:
+    """`hold()` on a lease with `expires_at = 10**400` clamps wait, sends 0 renews, & releases."""
+    clock = _FakeHoldClock()
+    enormous_expiry = 10**400
+    clamped_wait_s = 43_200.0  # half of the private 1-day (86_400 s) remaining-time clamp
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").respond(
+        HTTPStatus.OK,
+        json={"expires_at": enormous_expiry},
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                obj = await _acquire_live_object(
+                    client,
+                    hold_router,
+                    kind=kind,
+                    expires_at=enormous_expiry,
+                )
+                async with obj.hold():
+                    await clock.wait_started(1)
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert renew_route.call_count == 0
+    assert release_route.call_count == 1
+    assert obj.expires_at == enormous_expiry
+    assert clock.delays == [pytest.approx(clamped_wait_s)]
+    assert obj.release_result == ReleaseResult(
+        pocket=PocketFate.IDLE,
+        lease_id=LeaseId(LEASE_V7),
+    )
+
+
+async def test_renew_reply_with_enormous_expires_at_clamps_wait_and_keeps_loop_running(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """A renew reply with an enormous `expires_at` clamps cleanly and never breaks the loop."""
+    clock = _FakeHoldClock()
+    enormous_first = 10**400
+    enormous_second = 10**401
+    clamped_wait_s = 43_200.0
+    renew_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/renew").mock(
+        side_effect=[
+            httpx2.Response(HTTPStatus.OK, json={"expires_at": enormous_first}),
+            httpx2.Response(HTTPStatus.OK, json={"expires_at": enormous_second}),
+        ],
+    )
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    watchdog = _Watchdog()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(client, clock.timing())
+                batch = await _acquire_batch(
+                    client,
+                    hold_router,
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+                async with batch.hold():
+                    # Sleep #1 (150 s) -> renew #1 returns 10**400 -> clamped sleep #2.
+                    await clock.step(1)
+                    # Sleep #2 (43_200 s) -> renew #2 returns 10**401 -> clamped sleep #3.
+                    await clock.step(2)
+                    await clock.wait_started(3)
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert renew_route.call_count == TWO_RENEWS
+    assert release_route.call_count == 1
+    assert batch.expires_at == enormous_second
+    assert clock.delays == [
+        pytest.approx(150.0),
+        pytest.approx(clamped_wait_s),
+        pytest.approx(clamped_wait_s),
+    ]
+    assert batch.release_result == ReleaseResult(
+        pocket=PocketFate.IDLE,
+        lease_id=LeaseId(LEASE_V7),
+    )
+
+
+async def test_first_anchor_failure_after_started_records_lease_lost_and_runs_release(
+    hold_router: respx2.MockRouter,
+) -> None:
+    """A failure computing the first anchor happens after `started()` -> `LeaseLostError`."""
+    clock = _FakeHoldClock()
+    boom = RuntimeError("wall_time exploded on first anchor")
+
+    def _failing_wall_time() -> float:
+        raise boom
+
+    release_route = hold_router.post(f"{BASE_URL}/leases/{LEASE_V7}/release").respond(
+        HTTPStatus.OK,
+        json=_release_json(),
+    )
+    body_gate = anyio.Event()
+    watchdog = _Watchdog()
+
+    async with anyio.create_task_group() as tg:
+        watchdog.spawn(tg, gates=(body_gate,), clock=clock)
+        try:
+            async with PachinkoClient(BASE_URL) as client:
+                configure_hold_timing(
+                    client,
+                    HoldTiming(
+                        wall_time=_failing_wall_time,
+                        monotonic=clock.monotonic,
+                        sleep=clock.sleep,
+                    ),
+                )
+                batch = await _acquire_batch(
+                    client,
+                    hold_router,
+                    expires_at=_ms(BASE_WALL_S + TTL_300_S),
+                )
+                with pytest.raises(LeaseLostError) as exc_info:
+                    async with batch.hold():
+                        await body_gate.wait()
+                assert get_held_lease_ids(client) == frozenset()
+        finally:
+            watchdog.stop()
+
+    assert not watchdog.fired
+    assert exc_info.value.cause is boom
+    assert exc_info.value.__cause__ is boom
+    assert "(RuntimeError)" in str(exc_info.value)
+    assert release_route.call_count == 1
+    assert batch.release_result == ReleaseResult(
+        pocket=PocketFate.IDLE,
+        lease_id=LeaseId(LEASE_V7),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Criterion 3: Normal exit, in-body release, failed/dup release, lock races
 # ---------------------------------------------------------------------------
@@ -3796,27 +3948,21 @@ async def test_startup_abort_during_tg_start_rolls_back_tracking_and_tg(
         json=_release_json(),
     )
     outer_scope = anyio.CancelScope()
-    wall_time_calls = 0
+    timing_calls = 0
     body_ran = False
 
-    def _cancel_on_renew_loop_start() -> float:
-        nonlocal wall_time_calls
-        wall_time_calls += 1
-        if wall_time_calls == 1:
-            # Fires inside _renew_loop while tg.start() waits for task_status.started(),
-            # right before _renew_loop's checkpoint_if_cancelled() and task_status.started().
+    def _cancel_before_tg_start() -> HoldTiming:
+        nonlocal timing_calls
+        timing_calls += 1
+        if timing_calls == 1:
+            # Fires in __aenter__ strictly after its initial checkpoint_if_cancelled() and before
+            # tg.start(_renew_loop), so _renew_loop's checkpoint_if_cancelled() aborts startup
+            # before task_status.started().
             outer_scope.cancel()
-        return clock.wall_s
+        return clock.timing()
 
     async with PachinkoClient(BASE_URL) as client:
-        configure_hold_timing(
-            client,
-            HoldTiming(
-                wall_time=_cancel_on_renew_loop_start,
-                monotonic=clock.monotonic,
-                sleep=clock.sleep,
-            ),
-        )
+        configure_hold_timing(client, _cancel_before_tg_start)
         batch = await _acquire_live_object(
             client,
             hold_router,
@@ -3829,7 +3975,7 @@ async def test_startup_abort_during_tg_start_rolls_back_tracking_and_tg(
                 body_ran = True
 
         tasks_after = len(anyio.get_running_tasks())
-        assert wall_time_calls == 1
+        assert timing_calls == 1
         assert outer_scope.cancelled_caught
         assert not body_ran
         assert release_route.call_count == 0

@@ -33,6 +33,7 @@ _RENEW_ATTEMPT_TIMEOUT_SECONDS: float = 10.0
 _RENEW_RETRY_BASE_DELAY_SECONDS: float = 1.0
 _RENEW_RETRY_MAX_DELAY_SECONDS: float = 16.0
 _RELEASE_TIMEOUT_SECONDS: float = 5.0
+_MAX_SCHEDULE_REMAINING_MS: int = 86_400_000  # 1 day in ms; caps wait & avoids float overflow
 
 _TYPE_NAME_DESCRIPTOR = type.__dict__["__name__"]
 _MAX_CAUSE_NAME_LENGTH = 128
@@ -226,7 +227,10 @@ def _anchor_schedule(
     min_renew_gap: float,
 ) -> _ScheduleAnchor:
     """Anchor monotonic expiry and desired renew instant from `expires_at` and clocks."""
-    remaining_s = (expires_at / 1000.0) - wall_s
+    wall_ms = round(wall_s * 1000.0)
+    remaining_ms = expires_at - wall_ms
+    clamped_ms = max(-_MAX_SCHEDULE_REMAINING_MS, min(remaining_ms, _MAX_SCHEDULE_REMAINING_MS))
+    remaining_s = clamped_ms / 1000.0
     expiry_mono = mono_s + remaining_s
     desired_mono = mono_s if remaining_s <= min_renew_gap else mono_s + (remaining_s / 2.0)
     return _ScheduleAnchor(
@@ -628,9 +632,9 @@ class _LeaseHoldContextManager(AbstractAsyncContextManager[_LiveLeaseT]):
         """Renew the lease at half remaining time inside `renew_scope` until stopped or lost."""
         try:
             with self._renew_scope:
-                anchor = self._anchor_now(self._target.get_expires_at())
                 await anyio.lowlevel.checkpoint_if_cancelled()
                 task_status.started()
+                anchor = self._anchor_now(self._target.get_expires_at())
                 last_attempt_mono: float | None = None
                 while not self._renew_scope.cancel_called and not self._is_lease_stopped():
                     target_mono = anchor.desired_mono
