@@ -435,6 +435,18 @@ The review read `git diff main...HEAD`. Both reviewers exited 0 and wrote a revi
 - **N7 (minor, test): needless `# type: ignore` comments.** At `test_hold_lease.py:1018`, `3704`, `3960`, `4195`, `4197` and `4205`, narrow with `isinstance` instead, as the file already does elsewhere.
 - **N8 (minor, docs): stale wording in `_client.py:895-930`.** The `ack`, `nack` and `renew` docstrings still say `expires_at` is "not comparable with the local wall clock". Replace that with the 0021 wording, as `MarkResult` and `RenewResult` now have.
 
+#### Rework hand-back fix-round triage (Astra and Neon at `0f6b1b4`)
+
+At `0f6b1b4`, `just snapshots` made no change and `just check` passed with 2928 tests and 98.03% coverage. Astra exited 0 with one finding. Neon's first run exited 3 with an empty review, caused by a service-side `NOT_FOUND (code 404)` and not by a denied command. The manager moved its log aside and re-ran it once, as the README says; the re-run exited 0 with no findings. The worktree was unchanged after both runs.
+
+- **A1 (minor, code), `_hold_lease.py:631`: a startup calculation failure is lost.** Accepted. `_anchor_now()` runs before `task_status.started()`, and a decoded `expires_at` such as `10**400` passes the non-negative-integer check but overflows the float arithmetic. `tg.start()` then raises an unrelated "child exited without calling `task_status.started()`" `RuntimeError`, the error is lost, and no release is sent. Astra reproduced this on both backends. Fix it twice over:
+  1. Do the schedule arithmetic in integer milliseconds: `remaining_ms = expires_at - wall_ms`. Clamp the wait to a private maximum, such as one day, before converting to float seconds, so no `expires_at` can overflow `_anchor_now()`, `anyio.sleep` or `move_on_after`. Apply the same clamp to every later re-anchor.
+  2. Keep `checkpoint_if_cancelled()` before `task_status.started()`, so startup cancellation still aborts cleanly. Compute the first anchor only after `started()`, so any later failure in the loop becomes an ordinary recorded loss: the body is cancelled, the caller gets `LeaseLostError` and the release runs per 0018 §8.
+
+  Add tests on both backends:
+  - `hold()` on a lease whose `expires_at` is `10**400` enters, sends no immediate renew, and exits normally with one release;
+  - a renew reply with an enormous `expires_at` does not break the loop.
+
 #### Rework gate and fail-then-pass evidence
 
 - **Builder offline checks (sandbox lacks `just` and `lychee`):**
