@@ -33,7 +33,171 @@ One fact about the server's clock comes from upstream decision 0026 ("Open point
 
 **Blocked by:** 07 (Renew and release). If decision 0018 has the helper offer ack or nack on what it yields, ticket 06 blocks this ticket too. Ticket 01's hand-back flags that, and the maintainer adds the edge here and in the README.
 
-**Status:** done
+**Status:** rework in progress (maintainer ruling 2026-12-17). The sections after "Rework" record the first design, which PR #25 implemented and which the rework replaces. Keep them as history; the rework criteria below are what count now.
+
+## Rework (maintainer ruling 2026-12-17)
+
+The maintainer reviewed PR #25 before merging it and found the `hold_lease` interface too complicated. The caller has to pass a task group, a `LeaseHoldPolicy` and `initial_expires_at`, call `renew` before holding a recovered lease, and handle `ExceptionGroup` outside the task group. They still have to call `client.ack(lease_id, consumer_id, pocket_key, record_key)` by hand. The helper is a convenience: it should hide incidental complexity, and callers who want full control already have the route methods. The maintainer chose to rework this PR rather than merge it and follow up, and to make leases live objects.
+
+### Target API
+
+```python
+result = await client.acquire_lease("c1", limit=10) # Batch | NoPocket (was client.pull)
+if isinstance(result, Batch):
+    try:
+        async with result.hold():                   # no task group, no policy
+            for record in result.records:
+                await result.ack(record)
+            more = await result.pull(10)            # more records under the same lease
+    except LeaseLostError: ...                      # renewal failed; the body was cancelled
+    except LeaseReleaseError: ...                   # exit release failed or timed out
+    else:
+        fate = result.release_result
+
+lease = await client.get_lease("c1")                # recovery: the same shape, no renew first
+if lease is not None:
+    async with lease.hold(): ...
+```
+
+### Rework behaviour
+
+- **`client.pull` becomes `client.acquire_lease`** (maintainer, 2026-12-17). The route and its CLI command stay `pull`, because the CLI keeps one command per route. Rename the library method, its tests, and every place docs, specs and `cli.py` call it.
+- **Live `Batch` and `Lease`.**
+  - `acquire_lease` returns a live `Batch` and `get_lease` a live `Lease`, each bound to the client that made it. They share one private base. That base reaches the client through a `Protocol` of lease operations, so `_types.py` never imports `_client.py`.
+  - The manager's sketch passes mypy: a frozen slots dataclass with `repr=False, compare=False` fields for the operations and a small mutable live state.
+  - Read-only public attributes:
+    - `lease_id`, `consumer_id` (new), `pocket_key`, `records`;
+    - `expires_at`, updated from every ack, nack and renew reply;
+    - `release_result`, `None` until a release succeeds.
+  - Equality and `repr` cover the data fields, `expires_at` included, and never the client or the live state.
+  - Methods, each delegating to the existing route method and updating `expires_at` from the reply:
+    - `ack(record)` and `nack(record)` take a record from this lease's `records` and use its `record_key` and the lease's `pocket_key`;
+    - `pull(limit)`, which pulls more under the same lease, appends the new records to `records`, refreshes `expires_at` and returns the new records. A reply with a different `lease_id`, or `no_pocket`, means the held lease has ended. Define that outcome in the spec, flag it for the design review, and never drop the newly claimed lease silently. It is a live `Batch` the caller must get;
+    - `renew()`;
+    - `release()`, which stores `release_result`;
+    - `hold()`.
+  - `NoPocket` is unchanged, and so are the other route methods on `PachinkoClient`, as the low-level API. The CLI still renders the same output.
+- **`hold()`.** An async context manager.
+  - **Task group:** it owns an anyio task group scoped to the `async with`, and the renew task runs in it. No task outlives the block, and the caller passes no task group.
+  - **Renewal:** it renews in the background and cancels the body when renewal fails fatally. Keep 0018 §8's structure: start with `renew_scope` unshielded, then shield it at once, with no checkpoint. The body runs in its own `body_scope`. Cleanup has two shielded blocks: stop the renew task, then run a bounded release.
+  - **Exit release:** it releases on exit under a shield with a bound. It skips the release when the lease was already released, including by the body calling `lease.release()`, which is now allowed, or when renewal proved the lease ended (`LeaseNotActiveError` or `LeaseNotYoursError`).
+  - **Errors:** the caller never sees an `ExceptionGroup` the helper's task group made. They see the body's own exception object, including a group the body raised itself; or a plain `LeaseLostError` or `LeaseReleaseError`; or their own cancellation or `fail_after` timeout. 0018 §8's precedence table and notes still decide which error wins.
+  - **Re-entry:** `hold()` cannot be re-entered while held. It raises `InvalidArgumentError` on a lease that is already released, and on a second object for a lease id the same client already holds. The client keeps the set of lease ids it holds.
+  - **Closed client:** on a closed client, entering `hold()` raises `ClientClosedError`, as 0018's lifecycle has it for `hold_lease`.
+- **Renew timing comes from the lease, with no request on entry.**
+  - On each `expires_at` received (the object's own, then every reply), estimate the remaining time as `expires_at` minus the local wall clock, and count it down on the monotonic clock.
+  - Renew when half of it has passed (at once when it has already passed). Keep `expires_at` rising only: a stale reply that arrives after a newer one never moves it back.
+  - A reply from an ack, nack, pull or renew restarts the countdown.
+  - Keep a 1 s minimum gap between renews.
+  - The manager simulated this with a 300 s TTL over 30 minutes:
+    - no skew: a renew every 150 s;
+    - an ack every 20 s: no renews at all;
+    - service clock 200 s ahead: every 250 s, still safe;
+    - 299 s ahead: every 299.5 s, a 0.5 s margin;
+    - 301 s ahead: the lease is lost;
+    - 200 s behind: every 50 s;
+    - 400 s behind: every 1 s, held to the minimum gap;
+    - a 10 s TTL renews every 5 s, and a 3 s TTL every 1.5 s.
+
+    Record two known limits: a service clock more than a TTL ahead of the client loses the lease, and one more than a TTL behind renews once a second.
+  - The service sends no TTL and no current time (`http-api.md` at `2df967e` and on `quint-spec`). The default `--lease-ttl-ms` is 300000.
+- **Retries:**
+  - Retry `TransportError`, `TransportTimeoutError` and `RequestTimeoutError` with backoff until the estimated expiry. Each attempt is bounded.
+  - The fatal set (including `ClientClosedError`, ruling 2026-12-12) and the release-skip rule are as 0018 §8 has them.
+  - The timing constants are private.
+- **Removed from the public API:** `PachinkoClient.hold_lease`, `HeldLease`, `LeaseHoldPolicy` and `DEFAULT_LEASE_HOLD_POLICY`.
+- **Kept:** `LeaseLostError` and `LeaseReleaseError`.
+- **Cause class name (round 5, also ruled 2026-12-17).** `LeaseLostError` reads `Lease {id} for consumer {consumer!r} was lost ({name}); see the cause attribute.` `LeaseReleaseError` reads `Exit release for lease {id} (consumer {consumer!r}) failed ({name}); see the cause attribute.` The timed-out message is unchanged. `{name}` comes from this helper, exactly as written:
+
+  ```python
+  _TYPE_NAME_DESCRIPTOR = type.__dict__["__name__"]
+  _MAX_CAUSE_NAME_LENGTH = 128
+  _UNNAMED_CAUSE = "<unnamed exception class>"
+
+  def _safe_cause_class_name(cause: BaseException) -> str:
+      """Return the cause's real class name as an exact, printable `str`, never raising."""
+      name = str.__str__(_TYPE_NAME_DESCRIPTOR.__get__(type(cause)))
+      if len(name) > _MAX_CAUSE_NAME_LENGTH or not str.isidentifier(name):
+          return _UNNAMED_CAUSE
+      return name
+  ```
+
+  Do not simplify it. Each simpler form brings HB3-A1 or HB3-A2 back:
+  - `type(cause).__name__` runs a metaclass property;
+  - `str(name)`, an f-string or `name.isidentifier()` runs a `str` subclass's overrides.
+
+  The manager probed it on Python 3.11–3.15 against a raising metaclass `__name__`, a `str`-subclass `__name__` that raises in `__str__`, `__format__`, `__repr__`, `__len__` and `isidentifier`, a newline, an ANSI escape and a 10,000,000-character name.
+- **Test seam:** tests drive the wall clock, the monotonic clock and sleep through a private seam, never through a public signature. `respx2` is the only HTTP double, and there are no mocks.
+
+### How the manager's probe unwrapped the task group's errors
+
+The manager ran this design on Python 3.11–3.15, on asyncio and trio, with anyio 4.16.0 and trio 0.35.0. All of these gave the same result in all ten runs:
+
+- the body returns;
+- the body raises `ValueError`, and the caller gets the same object with `__context__` `None`;
+- an outer `move_on_after` fires, and the outer scope catches it;
+- `fail_after` fires outside the helper or inside it, and the caller gets `TimeoutError`;
+- the lease is lost, and the caller gets `LeaseLostError`;
+- the lease is lost and the body raises during cancellation, and the caller gets `ValueError` with a note;
+- the body raises its own `ExceptionGroup`, and the caller gets the same object;
+- the scope is cancelled on entry, the body never runs, and the scope catches it;
+- an outer cancel and a loss arrive together.
+
+The shape:
+
+- **`__aenter__`:**
+  1. `tg = anyio.create_task_group()`; `await tg.__aenter__()`.
+  2. `await tg.start(renew)`. If that raises, pass the exception to `tg.__aexit__` and re-raise the original.
+  3. `renew_scope.shield = True`.
+  4. `body_scope.__enter__()`.
+- **`__aexit__`:**
+  1. If `body_scope.__exit__(...)` swallows, the body exception becomes `None`.
+  2. In a shielded block, cancel `renew_scope` and wait for `renew_done`.
+  3. `await tg.__aexit__(...)`, passing the body exception or `None`. Catch `BaseExceptionGroup` and accept it only when its single top-level child is the body exception itself, or, on trio, a group rebuilt from the body's own group with the same leaves by identity. Otherwise re-raise it. Comparing flattened leaves wraps a caller's group twice, and following the children further down misses trio's rebuilt group.
+  4. Run the bounded release, shielded, outside the task group.
+  5. Resolve per 0018 §8, then `checkpoint_if_cancelled()` when the body returned normally.
+
+Keep the current `try`/`finally` with `sys.exception()` around `body_scope.__exit__`, and run the task-group exit and the release in that `finally`. The manager probed the mixed `Cancelled` + `ValueError` case: a body whose inner task group child raises during a lease-loss cancellation.
+
+- **Trio:** `body_scope.__exit__` raises the stripped `ExceptionGroup([ValueError])`.
+- **Asyncio:** the inner group has already dropped the `Cancelled`.
+- **On both:** the caller gets that same `ExceptionGroup([ValueError])` with the lease-lost note, and the release ran.
+
+With an outer cancel instead, the body's own mixed group passes through unchanged, as it would without `hold()`. Test both.
+
+### Rework criteria
+
+Each criterion is a test on both backends.
+
+- [ ] Entering `hold()` with an `expires_at` far off sends no request. With one near or past, it renews at once.
+- [ ] Every renew is sent at half the measured remaining time. An ack or nack reply pushes the next renew out. Renews never come closer together than the minimum gap.
+- [ ] A body that returns normally is released exactly once. A body that called `lease.release()` gets no second release.
+- [ ] A body that raises gives the caller the same exception object, never an `ExceptionGroup` the helper made. A group the body raised comes back as the same object.
+- [ ] Outer cancellation and `fail_after`, outside and inside the block, still deliver. The release still runs, shielded and bounded.
+- [ ] A fatal renew error and retry exhaustion each cancel the body and give the caller a plain `LeaseLostError`, and the release is skipped or sent per 0018 §8. Retries stop at the estimated expiry.
+- [ ] An exit release that fails or times out gives a plain `LeaseReleaseError` within its bound. Each of the eight 0018 §8 precedence rows is still covered.
+- [ ] No task outlives the `async with` on any path, and a scope cancelled on entry leaks nothing.
+- [ ] `lease.pull` appends the new records and refreshes `expires_at`. A reply with a different `lease_id` or `no_pocket` gives the outcome the spec defines, and the new lease is never dropped. `hold()` on a second object for a lease already held raises `InvalidArgumentError`.
+- [ ] `lease.ack`, `nack`, `renew` and `release` delegate to the route methods and update `expires_at`. `consumer_id` is set by `acquire_lease` and `get_lease`.
+- [ ] The guarded cause class name holds against every hostile cause above, for both error types. A test fails if the helper becomes `str(name)`. The body exception's note names the renew cause class when the body raises and renewal is lost.
+- [ ] The README example above runs as a test against `respx2`.
+
+### Rework surface and decisions
+
+- [ ] New decision `docs/decisions/0021-live-leases-and-hold.md` (Accepted, 2026-12-17). It amends 0012 to allow a library-owned task group scoped to one `async with`. It supersedes these parts of 0018:
+  - §8 on `hold_lease`, the yielded handle and the policy rows;
+  - the `hold_lease` validation rows;
+  - the `hold_lease` lines in the client lifecycle;
+  - the renew-first recovery rule;
+  - the frozen-dataclass rows for `Batch` and `Lease`;
+  - the `pull` method name;
+  - the statement that `expires_at` is not comparable with the local wall clock. 0021 keeps the 0026 caveats about wall-clock error at start and suspends, and adds the skew limits above. Do not edit 0018 or 0019. Update the decisions index, the `AGENTS.md` concurrency rule and implemented list, and `README.md`.
+- [ ] Spec first: rewrite `docs/specs/helper.allium` for `hold()`, and add `consumer_id` and the lease methods to the client spec. `just spec-gate` stays green.
+- [ ] `__all__`, `tests/test_api.py`, `scripts/wheel_smoke.py`, the `tests/test_refusals.py` allow-list and `tach.toml` all match the new surface, and ticket 08's names stay.
+- [ ] `tests/test_structured_concurrency.py`: narrow the `create_task_group` rule to allow exactly the `hold()` site, with positive and negative controls. Leave `tests/conftest.py`'s both-backends audit alone.
+- [ ] Update snapshots only with `just snapshots`. `just check` passes.
+- [ ] In the hand-back, propose a follow-up ticket: client-side tracking of consumers and outstanding leases. It would warn about or refuse a second `acquire_lease` for a consumer that already holds a live lease in this process, because another task pulling for the same consumer can lose or delay work. The maintainer asked for this, as a follow-up.
+- [ ] Commit the spec, the decision and a rework test plan (`### Rework test plan` below this section) first, then stop for the manager's `design` review.
 
 ## Behaviour
 
