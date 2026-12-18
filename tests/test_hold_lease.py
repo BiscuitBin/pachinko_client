@@ -671,7 +671,7 @@ cause| None
 
     assert error_view(lost) == snapshot("""\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost: LeaseNotActiveError: 409 lease_not_active: lease expired
+...|  was lost; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| LeaseNotActiveError('409 lease_not_active: lease expired')
@@ -679,7 +679,7 @@ cause| None
 """)
     assert error_view(rel_failed) == snapshot("""\
 raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed: LeaseNotActiveError: 409 lease_not_active: lease expired
+...|  (consumer 'consumer-1') failed; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| LeaseNotActiveError('409 lease_not_active: lease expired')
@@ -698,7 +698,7 @@ cause| None
 
 
 class _UnformattableMessage(str):
-    """`str` subclass whose `__format__` raises (HB2-A1 repro)."""
+    """`str` subclass whose `__format__` raises (HB2-A1 / HB3 repro)."""
 
     __slots__ = ()
 
@@ -716,68 +716,98 @@ class _HookError(Exception):
         return _UnformattableMessage("hook failed")
 
 
-def _make_hostile_cause(case: str) -> tuple[Exception, str]:
-    """Return `(cause, expected_substring)` for an HA1 / HB2-A1 hostile-cause test case."""
-    if case == "huge-int":
-        return ValueError(10**5000), "ValueError: <unprintable>"
-    return _HookError(), "_HookError: hook failed"
+_BadNameError: type[Exception] = type(_UnformattableMessage("BadNameError"), (Exception,), {})
 
 
-def test_lease_lost_and_release_error_format_unprintable_causes_defensively() -> None:
-    """HA1c & HB2-A1: unprintable/unformattable causes never raise in error constructors."""
-
-    class _BrokenStrError(Exception):
-        def __str__(self) -> str:
-            msg = "broken __str__"
-            raise RuntimeError(msg)
-
-        def __repr__(self) -> str:
-            msg = "broken __repr__"
-            raise RuntimeError(msg)
-
-    class _BrokenFormatError(Exception):
-        def __format__(self, format_spec: str) -> str:
-            del format_spec
-            msg = "broken __format__"
-            raise ValueError(msg)
-
-    lease_id = LeaseId(VALID_UUIDV7)
-    cases: tuple[tuple[Exception, str], ...] = (
-        (ValueError(10**5000), "ValueError: <unprintable>"),
-        (_BrokenStrError(), "_BrokenStrError: <unprintable>"),
-        (_BrokenFormatError(), "_BrokenFormatError: <unprintable>"),
-        (_HookError(), "_HookError: hook failed"),
-    )
-    for cause, expected in cases:
-        lost = LeaseLostError(lease_id, "consumer-1", cause)
-        assert lost.cause is cause
-        assert type(lost.detail) is str
-        assert expected in str(lost)
-
-        rel = LeaseReleaseError(lease_id, "consumer-1", cause, timed_out=False)
-        assert rel.cause is cause
-        assert rel.timed_out is False
-        assert type(rel.detail) is str
-        assert expected in str(rel)
+def _raise_metaclass_name(_cls: type) -> str:
+    msg = "metaclass __name__ failed"
+    raise RuntimeError(msg)
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        pytest.param("huge-int", id="huge-int-value-error"),
-        pytest.param("hook-error", id="hook-str-subclass-format-error"),
-    ],
+def _reject_metaclass_name(_cls: type, _value: str) -> None:
+    msg = "metaclass __name__ failed"
+    raise RuntimeError(msg)
+
+
+class _RaisingNameMeta(type):
+    """Metaclass whose `__name__` property raises on access (HB3 repro)."""
+
+    __name__ = property(_raise_metaclass_name, _reject_metaclass_name)
+
+
+class _MetaNameError(Exception, metaclass=_RaisingNameMeta):
+    """Exception whose class `__name__` property raises."""
+
+
+class _HostileBaseError(BaseException):
+    """`BaseException` subclass raised from a hostile `__format__` (HB3 repro)."""
+
+
+class _BaseExcFormatError(Exception):
+    """Exception whose `__format__` raises a `BaseException` subclass."""
+
+    def __format__(self, format_spec: str) -> str:
+        """Always raise a non-`Exception` `BaseException` when formatted."""
+        del format_spec
+        msg = "base format boom"
+        raise _HostileBaseError(msg)
+
+
+_HOSTILE_CAUSE_CASES: tuple[str, ...] = (
+    "huge-int-value-error",
+    "hook-str-subclass-format-error",
+    "bad-name-str-subclass",
+    "raising-metaclass-name",
+    "format-raises-base-exception",
 )
+
+
+def _make_hostile_cause(case: str) -> Exception:
+    """Construct one hostile `Exception` instance for HA1 / HB2-A1 / HB3 tests."""
+    factories: dict[str, Callable[[], Exception]] = {
+        "huge-int-value-error": lambda: ValueError(10**5000),
+        "hook-str-subclass-format-error": _HookError,
+        "bad-name-str-subclass": lambda: _BadNameError("bad name"),
+        "raising-metaclass-name": lambda: _MetaNameError("meta name"),
+        "format-raises-base-exception": lambda: _BaseExcFormatError("base format"),
+    }
+    return factories[case]()
+
+
+@pytest.mark.parametrize("case", _HOSTILE_CAUSE_CASES)
+def test_lease_lost_and_release_error_format_unprintable_causes_defensively(case: str) -> None:
+    """HA1c / HB2-A1 / HB3: constructors never call `str`/`repr`/`format`/`__name__` on `cause`."""
+    lease_id = LeaseId(VALID_UUIDV7)
+    cause = _make_hostile_cause(case)
+
+    lost = LeaseLostError(lease_id, "consumer-1", cause)
+    assert lost.cause is cause
+    assert type(lost.detail) is str
+    assert str(lost) == (
+        f"Lease {VALID_UUIDV7} for consumer 'consumer-1' was lost; see the cause attribute."
+    )
+
+    rel = LeaseReleaseError(lease_id, "consumer-1", cause, timed_out=False)
+    assert rel.cause is cause
+    assert rel.timed_out is False
+    assert type(rel.detail) is str
+    assert str(rel) == (
+        f"Exit release for lease {VALID_UUIDV7} (consumer 'consumer-1') failed; "
+        "see the cause attribute."
+    )
+
+
+@pytest.mark.parametrize("case", _HOSTILE_CAUSE_CASES)
 async def test_unprintable_cause_in_renew_sleep_never_escapes_into_task_group(
     respx2_router: respx2.MockRouter,
     case: str,
 ) -> None:
-    """HA1a & HB2-A1: hostile `policy.sleep` errors stay in helper; siblings keep running."""
+    """HA1a / HB2-A1 / HB3: hostile `policy.sleep` errors stay in helper; siblings keep running."""
     respx2_router.post(f"{BASE_URL}/leases/{VALID_UUIDV7}/release").respond(
         HTTPStatus.OK,
         json={"pocket": "queued", "lease_id": VALID_UUIDV7},
     )
-    sleep_exc, expected_text = _make_hostile_cause(case)
+    sleep_exc = _make_hostile_cause(case)
     fake_sleep = _FakeSleep()
     fake_sleep.fail_on(0, sleep_exc, sync=False)
     body_gate = anyio.Event()
@@ -825,24 +855,20 @@ async def test_unprintable_cause_in_renew_sleep_never_escapes_into_task_group(
     assert lost_info.value.cause is sleep_exc
     assert lost_info.value.__cause__ is sleep_exc
     assert type(lost_info.value.detail) is str
-    assert expected_text in str(lost_info.value)
+    assert str(lost_info.value) == (
+        f"Lease {VALID_UUIDV7} for consumer 'consumer-1' was lost; see the cause attribute."
+    )
     assert tasks_after == tasks_before
     assert ticks_after_exit > ticks_at_exit
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        pytest.param("huge-int", id="huge-int-value-error"),
-        pytest.param("hook-error", id="hook-str-subclass-format-error"),
-    ],
-)
+@pytest.mark.parametrize("case", _HOSTILE_CAUSE_CASES)
 async def test_unprintable_cause_in_exit_release_never_replaces_body_exc(
     respx2_router: respx2.MockRouter,
     case: str,
 ) -> None:
-    """HA1b & HB2-A1: hostile exit-release errors leave `body_exc` intact with a release note."""
-    release_exc, expected_text = _make_hostile_cause(case)
+    """HA1b / HB2-A1 / HB3: hostile exit-release errors leave `body_exc` intact with a note."""
+    release_exc = _make_hostile_cause(case)
 
     def _release_raises_hostile(_request: httpx2.Request) -> httpx2.Response:
         raise release_exc
@@ -877,7 +903,10 @@ async def test_unprintable_cause_in_exit_release_never_replaces_body_exc(
     notes = getattr(body_sentinel, "__notes__", [])
     assert len(notes) == 1
     assert "LeaseReleaseError" in notes[0]
-    assert expected_text in notes[0]
+    assert (
+        f"Exit release for lease {OTHER_UUIDV7} (consumer 'consumer-1') failed; "
+        "see the cause attribute."
+    ) in notes[0]
 
 
 async def test_hold_lease_call_is_plain_def_and_raises_nothing_until_aenter() -> None:
@@ -1177,7 +1206,7 @@ async def test_renew_lease_not_active_cancels_body_skips_release_and_raises_leas
     assert err.__cause__ is err.cause
     assert error_view(err) == snapshot("""\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost: LeaseNotActiveError: 409 lease_not_active: lease expired
+...|  was lost; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| LeaseNotActiveError('409 lease_not_active: lease expired')
@@ -1950,7 +1979,7 @@ async def test_renew_lease_not_yours_cancels_body_skips_release_and_raises_lease
     assert err.__cause__ is err.cause
     assert error_view(err) == snapshot("""\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost: LeaseNotYoursError: 403 lease_not_yours: owned by another consumer
+...|  was lost; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| LeaseNotYoursError('403 lease_not_yours: owned by another consumer')
@@ -2458,8 +2487,7 @@ async def test_renew_retries_exhausted_uses_last_cause_matches_delays_and_still_
         assert getattr(err, "__notes__", []) == []
         assert error_view(err) == snapshot("""\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost: TransportTimeoutError: HTTP transport timeout during POST
-...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/renew: final timeout
+...|  was lost; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| TransportTimeoutError('HTTP transport timeout during POST
@@ -2471,7 +2499,7 @@ cause| TransportTimeoutError
         notes = getattr(err, "__notes__", [])
         assert len(notes) == 1
         assert "LeaseReleaseError" in notes[0]
-        assert "503 not_ready: draining" in notes[0]
+        assert "failed; see the cause attribute." in notes[0]
 
 
 async def test_renew_zero_retry_delays_fails_after_single_attempt_without_retry_sleep(
@@ -2632,7 +2660,7 @@ async def test_renew_attempt_timeout_exhausted_raises_lease_lost_with_no_inner_c
     assert err.__cause__ is err.cause
     assert error_view(err) == snapshot("""\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost: TransportTimeoutError: Lease renew attempt exceeded 0.03s deadline.
+...|  was lost; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| TransportTimeoutError('Lease renew attempt exceeded 0.03s deadline.')
@@ -2801,7 +2829,7 @@ async def test_renew_other_fatal_errors_do_not_retry_and_still_run_release(
             {
                 "400-bad-request": """\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost: BadRequestError: 400 bad_request: invalid body
+...|  was lost; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| BadRequestError('400 bad_request: invalid body')
@@ -2809,7 +2837,7 @@ cause| BadRequestError
 """,
                 "413-body-too-large": """\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost: BodyTooLargeError: 413 body_too_large: too large
+...|  was lost; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| BodyTooLargeError('413 body_too_large: too large')
@@ -2817,7 +2845,7 @@ cause| BodyTooLargeError
 """,
                 "503-not-ready": """\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost: NotReadyError: 503 not_ready: draining
+...|  was lost; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| NotReadyError('503 not_ready: draining')
@@ -2825,7 +2853,7 @@ cause| NotReadyError
 """,
                 "malformed-200": """\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost: ProtocolError: Expected integer field 'expires_at' in HTTP 200 response.
+...|  was lost; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| ProtocolError("Expected integer field 'expires_at' in HTTP 200 response.")
@@ -2833,7 +2861,7 @@ cause| ProtocolError
 """,
                 "500-protocol-error": """\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost: ProtocolError: Expected JSON object in HTTP 500 response body.
+...|  was lost; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| ProtocolError('Expected JSON object in HTTP 500 response body.')
@@ -2841,7 +2869,7 @@ cause| ProtocolError
 """,
                 "foreign-value-error": """\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost: ValueError: foreign transport error
+...|  was lost; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| ValueError('foreign transport error')
@@ -2917,14 +2945,14 @@ async def test_renew_client_closed_error_is_fatal_not_retryable(
     notes = getattr(err, "__notes__", [])
     assert len(notes) == 1
     assert "LeaseReleaseError" in notes[0]
-    assert "ClientClosedError" in notes[0]
+    assert "failed; see the cause attribute." in notes[0]
     assert (
         error_view(err)
         == snapshot(
             {
                 "pre-attempt": """\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost: ClientClosedError: Supplied httpx2.AsyncClient has been closed.
+...|  was lost; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| ClientClosedError('Supplied httpx2.AsyncClient has been closed.')
@@ -2932,7 +2960,7 @@ cause| ClientClosedError
 """,
                 "in-flight": """\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost: ClientClosedError: Supplied httpx2.AsyncClient has been closed.
+...|  was lost; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| ClientClosedError('Supplied httpx2.AsyncClient has been closed.')
@@ -3021,7 +3049,7 @@ async def test_renew_raising_custom_sleep_is_fatal_and_still_runs_release(
             {
                 "interval-sync": """\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost: RuntimeError: sleep failed (interval-sync)
+...|  was lost; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| RuntimeError('sleep failed (interval-sync)')
@@ -3029,7 +3057,7 @@ cause| RuntimeError
 """,
                 "interval-async": """\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost: RuntimeError: sleep failed (interval-async)
+...|  was lost; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| RuntimeError('sleep failed (interval-async)')
@@ -3037,7 +3065,7 @@ cause| RuntimeError
 """,
                 "backoff-async": """\
 raised| LeaseLostError: Lease 01960c90-7c4e-7b2a-9a1b-1234567890ab for consumer 'consumer-1'
-...|  was lost: RuntimeError: sleep failed (backoff-async)
+...|  was lost; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| RuntimeError('sleep failed (backoff-async)')
@@ -3149,7 +3177,7 @@ async def test_exit_release_failure_raises_lease_release_error(
             {
                 "409-lease-not-active": """\
 raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed: LeaseNotActiveError: 409 lease_not_active: lapsed
+...|  (consumer 'consumer-1') failed; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| LeaseNotActiveError('409 lease_not_active: lapsed')
@@ -3158,7 +3186,7 @@ cause| LeaseNotActiveError
 """,
                 "403-lease-not-yours": """\
 raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed: LeaseNotYoursError: 403 lease_not_yours: not yours
+...|  (consumer 'consumer-1') failed; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| LeaseNotYoursError('403 lease_not_yours: not yours')
@@ -3167,7 +3195,7 @@ cause| LeaseNotYoursError
 """,
                 "408-request-timeout": """\
 raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed: RequestTimeoutError: 408 request_timeout: timed out
+...|  (consumer 'consumer-1') failed; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| RequestTimeoutError('408 request_timeout: timed out')
@@ -3176,7 +3204,7 @@ cause| RequestTimeoutError
 """,
                 "503-not-ready": """\
 raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed: NotReadyError: 503 not_ready: draining
+...|  (consumer 'consumer-1') failed; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| NotReadyError('503 not_ready: draining')
@@ -3185,8 +3213,7 @@ cause| NotReadyError
 """,
                 "connect-error": """\
 raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed: TransportError: HTTP transport error during POST
-...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release: down
+...|  (consumer 'consumer-1') failed; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| TransportError('HTTP transport error during POST
@@ -3196,8 +3223,7 @@ cause| TransportError
 """,
                 "read-timeout": """\
 raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed: TransportTimeoutError: HTTP transport timeout during POST
-...|  /leases/01960c90-7c4e-7b2a-9a1b-1234567890ab/release: read timeout
+...|  (consumer 'consumer-1') failed; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| TransportTimeoutError('HTTP transport timeout during POST
@@ -3207,8 +3233,7 @@ cause| TransportTimeoutError
 """,
                 "malformed-200": """\
 raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed: ProtocolError: Expected string field 'lease_id' in HTTP
-...|  200 response.
+...|  (consumer 'consumer-1') failed; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| ProtocolError("Expected string field 'lease_id' in HTTP 200 response.")
@@ -3217,8 +3242,7 @@ cause| ProtocolError
 """,
                 "client-closed": """\
 raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed: ClientClosedError: Supplied httpx2.AsyncClient has been
-...|  closed.
+...|  (consumer 'consumer-1') failed; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| ClientClosedError('Supplied httpx2.AsyncClient has been closed.')
@@ -3227,7 +3251,7 @@ cause| ClientClosedError
 """,
                 "foreign-runtime-error": """\
 raised| LeaseReleaseError: Exit release for lease 01960c90-7c4e-7b2a-9a1b-1234567890ab
-...|  (consumer 'consumer-1') failed: RuntimeError: foreign hook boom
+...|  (consumer 'consumer-1') failed; see the cause attribute.
 lease_id| LeaseId(value='01960c90-7c4e-7b2a-9a1b-1234567890ab')
 consumer_id| 'consumer-1'
 cause| RuntimeError('foreign hook boom')

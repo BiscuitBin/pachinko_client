@@ -26,15 +26,6 @@ from pachinko_client._errors import (
 from pachinko_client._types import ReleaseResult, RenewResult
 
 
-def _format_exception_cause(cause: Exception) -> str:
-    """Format `cause` for error detail strings without raising from `str` or `__format__`."""
-    type_name = type(cause).__name__
-    try:
-        return f"{type_name}: {cause}"
-    except Exception:  # noqa: BLE001 -- arbitrary cause __str__/__format__ may raise any Exception (HA1, HB2-A1).
-        return f"{type_name}: <unprintable>"
-
-
 def _reconstruct_lease_lost_error(
     exc_cls: type["LeaseLostError"],
     lease_id: LeaseId,
@@ -79,8 +70,8 @@ class LeaseLostError(PachinkoError):
         self.consumer_id = validated_consumer_id
         self.cause = raw_cause
         detail = (
-            f"Lease {raw_lease_id.value} for consumer {validated_consumer_id!r} was lost: "
-            f"{_format_exception_cause(raw_cause)}"
+            f"Lease {raw_lease_id.value} for consumer {validated_consumer_id!r} was lost; "
+            "see the cause attribute."
         )
         super().__init__(detail)
 
@@ -142,8 +133,7 @@ class LeaseReleaseError(PachinkoError):
             validated_cause = raw_cause
             detail = (
                 f"Exit release for lease {raw_lease_id.value} "
-                f"(consumer {validated_consumer_id!r}) failed: "
-                f"{_format_exception_cause(raw_cause)}"
+                f"(consumer {validated_consumer_id!r}) failed; see the cause attribute."
             )
         self.lease_id = raw_lease_id
         self.consumer_id = validated_consumer_id
