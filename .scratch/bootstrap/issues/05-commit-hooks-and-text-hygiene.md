@@ -1,0 +1,101 @@
+# 05: Commit hooks and text hygiene
+
+**What to build:** Committing runs fast checks on the change, and `just check` runs the same checks across the whole repo, so problems surface before CI. The setup follows smolquint (`BiscuitBin/smolquint` at `bd39898`).
+
+**Constraints:** Do not depend on or copy from biscuit-games-tooling. No pachinko wire behaviour yet. Pushing, opening pull requests and changing GitHub settings each need the maintainer's authorization.
+
+**Blocked by:** 01 (Installable client and CLI behind one green check)
+
+**Status:** done
+
+## Hooks
+
+- [x] prek runs the hooks. It is an exact-pinned dev dependency, and every third-party hook is pinned to a 40-character commit SHA with a `# vX.Y.Z` comment
+- [x] There are two configs:
+  - `.pre-commit-config.yaml` only reports.
+  - `.pre-commit-fix.yaml` holds the repairs. It is never installed as a hook and runs only through `just fix`, twice, after `just format`. Its repairs are end-of-file-fixer, mixed-line-ending `--fix=lf`, trailing-whitespace `--markdown-linebreak-ext=md`, and markdownlint-cli2 `--fix`. `just fix` also runs `taplo format`.
+- [x] The report-only config excludes `.git/`, `.venv/`, `ai_tmp/`, `build/`, `dist/` and `uv.lock`. It runs:
+  - local `py-lint` and `py-typecheck` hooks that call `just`, with `pass_filenames: false`, limited to Python files and their config file;
+  - builtins: check-added-large-files `--maxkb=768 --enforce-all`, check-case-conflict, check-executables-have-shebangs, check-json, check-jsonc, check-merge-conflict `--assume-in-merge`, check-shebang-scripts-are-executable, check-toml, check-yaml, detect-private-key;
+  - editorconfig-checker from its own repository (not the npm wrapper), limited to `types: [text]`;
+  - markdownlint-cli2;
+  - typos with `args: [--force-exclude]`, which overrides upstream's `--write-changes` so it only reports;
+  - lychee, offline, with `LYCHEE_VERSION=<version>` as the first argument, matching the rev comment. Without it the hook runs `git describe` against this repo at commit time and fails;
+  - shellcheck (shellcheck-py);
+  - actionlint, limited to `^\.github/workflows/.*\.ya?ml$`;
+  - gitleaks through `gitleaks dir --redact`, called once per file prek passes, and failing if any call fails. gitleaks 8.30.1 only honours a path when given exactly one; with several it scans the whole directory, ignored and unstaged files included. smolquint's hook loops over the files for this reason;
+  - taplo, through a local `toml-check` hook that calls `just toml-check` with `pass_filenames: false`. The recipe runs `taplo format --check` and `taplo lint --schema <empty-local-schema>` (amended by maintainer: `--no-schema` still honours document schema directives in taplo 0.9.3) over every TOML file the config includes (alliumpy's pattern), preventing schema directives in a TOML file from fetching anything while keeping `taplo.toml` verbatim.
+- [x] A decision record explains why gitleaks and not ripsecrets: upstream ripsecrets prints the secret it found and has no redaction option. If gitleaks can't redact either, choose another scanner and record why
+- [x] If the decisions folder doesn't exist yet (ticket 03 owns its index), create it with the short Status, Context, Decision, Consequences format, and add this ticket's record so 03 can index it
+- [x] taplo is pinned and available offline after `just initialize`. The PyPI `taplo` wheel (0.9.3) is the simplest route, though the newest CLI release (0.10.0) is on GitHub only; choose one, pin it, and say which in the toolchain decision record
+- [x] `just lint` runs prek over all files and is part of `just check`
+- [x] `just initialize` prepares every hook environment (including lychee's), so `just check` stays offline
+- [x] Commits from the primary checkout and from a secondary worktree both run the hooks, and deleting a worktree doesn't break commits elsewhere. smolquint's hook installer sets `--hook-command "env -u VIRTUAL_ENV uv run --frozen --offline --no-sync prek"`
+- [x] The existing tickets pass the text hooks
+
+## Text-tool configs (state these exactly)
+
+`.editorconfig`:
+
+- `[*]`: `charset = utf-8`, `end_of_line = lf`, `indent_style = space`, `indent_size = 2`, `insert_final_newline = true`, `trim_trailing_whitespace = true`
+- `[Justfile]` and `[*.{py,pyi}]`: `indent_size = 4`
+- `[Makefile]`: `indent_style = tab`, `indent_size = unset`
+- `[LICENSE]` and `[*.allium]`: `indent_size = unset`
+- `[*.md]`: `indent_size = unset`, `trim_trailing_whitespace = false`
+
+`.markdownlint-cli2.jsonc`. Keep the reason comments. Omit `"globs"` so only the files prek passes are checked:
+
+```jsonc
+{
+  "config": {
+    "default": true,
+    "MD013": false,                              // Prose is not wrapped to a column width.
+    "MD024": { "siblings_only": true },          // Repeated subheadings under different parents.
+    "MD025": { "front_matter_title": "" },       // Frontmatter title plus a level-one body heading.
+    "MD033": { "allowed_elements": ["br", "important"] }, // AGENTS.md may use <important if> blocks.
+    "MD041": false                               // The first line need not be a level-one heading.
+  },
+  "ignores": [".venv", "ai_tmp", "dist", "build"]
+}
+```
+
+`_typos.toml`:
+
+```toml
+[files]
+extend-exclude = [".venv/", "ai_tmp/", "build/", "dist/", "uv.lock"]
+```
+
+`lychee.toml`. Caching is off so offline runs never write a cache into the worktree:
+
+```toml
+cache = false
+max_retries = 2
+max_concurrency = 8
+timeout = 20
+accept = [200, 204, 206, 429]
+exclude_path = [".git", ".venv", "ai_tmp", "build", "dist"]
+```
+
+`taplo.toml`, adapted from alliumpy (`aed1e4d`), with the width matched to ruff:
+
+```toml
+# Every TOML file in the repo; uv.lock is not *.toml, and is checked by `just lock-check`.
+include = ["**/*.toml"]
+# Environments, build output and scratch files have other owners; fixtures are input data.
+exclude = [".venv/**", "ai_tmp/**", "build/**", "dist/**", "tests/fixtures/**"]
+
+[formatting]
+# Match ruff's line length and use compact two-space nesting.
+column_width = 99
+indent_string = "  "
+# Stable small diffs: no padding churn, and keep explanatory key and array order.
+align_entries = false
+reorder_keys = false
+reorder_arrays = false
+```
+
+- [x] The configs above are in place; any word added to typos or any extra exclude carries a reason comment
+- [x] Before hand-back, rebase onto the current `main`, resolve conflicts in shared files (`uv.lock`, `Justfile`, `ruff.toml`, the hook config, the check sequence) by keeping every gate already on `main`, and re-run `just check`
+- [ ] Before hand-back, request an adversarial Codex review of the branch against `main` (the Codex plugin's adversarial-review), then fix or rebut each finding in the hand-back
+- [x] The hand-back shows a commit blocked by a lint error, one blocked by a fake secret with the secret not printed (with several files staged and an ignored file holding another fake secret that must not be reported), and one blocked by a badly formatted TOML file
