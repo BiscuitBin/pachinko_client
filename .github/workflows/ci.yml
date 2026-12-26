@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      # A change that spans both repositories uses the same branch name in each.
+      - name: Build the pachinko server
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          REPOSITORY: https://github.com/BiscuitBin/pachinko
+        run: |
+          git clone --depth 1 --branch "$BRANCH" "$REPOSITORY" "$RUNNER_TEMP/pachinko" ||
+            git clone --depth 1 "$REPOSITORY" "$RUNNER_TEMP/pachinko"
+          cd "$RUNNER_TEMP/pachinko"
+          cargo build --release --locked
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+      - run: PACHINKO_BIN="$RUNNER_TEMP/pachinko/target/release/pachinko" uv run pytest
