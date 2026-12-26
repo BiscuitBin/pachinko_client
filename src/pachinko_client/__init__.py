@@ -5,15 +5,16 @@
 from importlib.metadata import version as _version
 
 from pachinko_client._client import PachinkoClient
-from pachinko_client._codecs import LeaseId, decode_payload, encode_payload
 from pachinko_client._errors import (
     BadRequestError,
     BodyTooLargeError,
     ClientClosedError,
     EqualRankError,
     InvalidArgumentError,
+    LeaseLostError,
     LeaseNotActiveError,
     LeaseNotYoursError,
+    LeaseReleaseError,
     MarkConflictError,
     NotReadyError,
     PachinkoError,
@@ -27,7 +28,8 @@ from pachinko_client._errors import (
     TransportError,
     TransportTimeoutError,
 )
-from pachinko_client._types import (
+from pachinko_client._hold import DEFAULT_LEASE_HOLD_POLICY, HeldLease, LeaseHoldPolicy
+from pachinko_client._wire import (
     DEFAULT_TIMEOUT,
     Batch,
     BatchPublishOutcome,
@@ -36,9 +38,11 @@ from pachinko_client._types import (
     HealthStatus,
     HeldRecord,
     Lease,
+    LeaseId,
     Mark,
     MarkResult,
     NoPocket,
+    NothingClaimed,
     PocketFate,
     PublishOutcome,
     PublishRecord,
@@ -47,11 +51,14 @@ from pachinko_client._types import (
     ReadinessStatus,
     ReleaseResult,
     RenewResult,
+    decode_payload,
+    encode_payload,
 )
 
 __version__: str = _version("pachinko-client")
 
 __all__ = [
+    "DEFAULT_LEASE_HOLD_POLICY",
     "DEFAULT_TIMEOUT",
     "BadRequestError",
     "Batch",
@@ -62,17 +69,22 @@ __all__ = [
     "ClientTimeout",
     "EqualRankError",
     "HealthStatus",
+    "HeldLease",
     "HeldRecord",
     "InvalidArgumentError",
     "Lease",
+    "LeaseHoldPolicy",
     "LeaseId",
+    "LeaseLostError",
     "LeaseNotActiveError",
     "LeaseNotYoursError",
+    "LeaseReleaseError",
     "Mark",
     "MarkConflictError",
     "MarkResult",
     "NoPocket",
     "NotReadyError",
+    "NothingClaimed",
     "PachinkoClient",
     "PachinkoError",
     "PayloadTooLargeError",

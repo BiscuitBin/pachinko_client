@@ -1,13 +1,8 @@
 -- allium: 3
 
 -- Minimal local wire specification for pachinko-client against BiscuitBin/pachinko
--- branch `quint-spec` at commit `2df967e4149c31a71b515d55093835d84905494e`
--- (upstream `docs/reference/http-api.md` owns the wire).
---
--- AHEAD-OF-IMPLEMENTATION NOTE: All contracts, value types, enumerations, and
--- error entities in this file are specified ahead of implementation (ticket 03
--- implements the shared wire codecs, refusal decoder, and error hierarchy;
--- tickets 03-09 consume them). Ticket 10 removes this note.
+-- branch `claude/bold-curie-w724zk` at commit `896f3351e3d120f485a869c604dccabedc15d270` (upstream
+-- `docs/reference/http-api.md` owns the wire; decisions 0018 and 0021).
 
 ------------------------------------------------------------
 -- Value Types
@@ -114,16 +109,19 @@ contract WireCodecs {
         -- no characters left unencoded beyond RFC 3986 unreserved characters
         -- (`/` travels as `%2F`, `%` as `%25`, space as `%20`, `?` as `%3F`,
         -- `#` as `%23`, `+` as `%2B`). Identifiers sent in JSON bodies are
-        -- validated without percent-encoding. Unlanded T60 key rules are not
-        -- enforced at pin `2df967e4149c31a71b515d55093835d84905494e`.
+        -- validated without percent-encoding. On `PUT /records/{*name}` the `/`
+        -- separators inside `pocket_key` travel literally: each non-empty
+        -- segment between them is encoded with this rule, and an empty segment
+        -- travels as an empty segment for the service to refuse. `record_key`,
+        -- `consumer_id`, and `lease_id` are each one segment.
 
     @invariant IdentifierEmptyRules
         -- `validate_identifier` requires a strict-UTF-8 string. Empty `""` is
         -- rejected with `InvalidArgumentError` before sending on publish
         -- `pocket_key` and `record_key`, on `consumer_id` across every consumer
         -- and lease route, and on `lease_id`. Empty `""` is accepted when
-        -- decoding `Batch` and `Lease` responses and for `record_key` in `ack`
-        -- and `nack` JSON request bodies.
+        -- decoding `Batch` and `Lease` responses and for `pocket_key` and
+        -- `record_key` in `ack` and `nack` JSON request bodies.
 
     @invariant SignedInt64Rank
         -- `validate_rank` accepts integers in
@@ -149,7 +147,11 @@ contract WireCodecs {
 -- Enumerations
 ------------------------------------------------------------
 
--- Exhaustive 11-code refusal map from upstream `http-api.md` ("Errors").
+-- The client's exhaustive 11-code refusal map (decision 0018 Section 4). The
+-- service sends `bad_request`, `equal_rank`, `lease_not_active`,
+-- `lease_not_yours`, `record_not_held`, `mark_conflict`, and `body_too_large`;
+-- `too_many_rows`, `payload_too_large`, `not_ready`, and `request_timeout` are
+-- decoded but no longer sent by it (decision 0021).
 enum WireRefusalCode {
     bad_request | equal_rank | lease_not_active | lease_not_yours
     | record_not_held | mark_conflict | too_many_rows
@@ -222,8 +224,8 @@ variant ProtocolError : PachinkoError {
 
 -- Structured service refusal (`RefusalError`, subclass of `PachinkoError`).
 -- `message` is passed through verbatim without parsing. Every refusal obeys
--- the strict 11-row `(code, status_code)` map in upstream `http-api.md`
--- ("Errors") and ties every refusal variant to its wire code.
+-- the strict 11-row `(code, status_code)` map of `WireRefusalCode` and ties
+-- every refusal variant to its wire code.
 entity RefusalError {
     code: WireRefusalCode
     status_code: Integer

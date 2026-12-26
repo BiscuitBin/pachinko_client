@@ -1,9 +1,10 @@
 # Copyright 2026 Steven Cutting
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for PachinkoClient lifecycle, validation, supplied clients, and probe routes."""
+"""The client's own life: its settings, opening, closing, and lost requests."""
 
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from http import HTTPStatus
-from typing import cast
 
 import anyio
 import anyio.lowlevel
@@ -19,756 +20,392 @@ from pachinko_client import (
     InvalidArgumentError,
     PachinkoClient,
     ProtocolError,
-    ReadinessStatus,
-    RequestTimeoutError,
     TransportError,
+    TransportTimeoutError,
 )
-from pachinko_client._client import _shielded_aclose
+from routes import BASE_URL, ROUTES, Route
 
-BASE_URL = "http://pachinko.invalid"
-HTTP_OK = 200
-HTTP_NO_CONTENT = 204
-HTTP_TEMPORARY_REDIRECT = 307
-HTTP_BAD_REQUEST = 400
-HTTP_REQUEST_TIMEOUT = 408
-HTTP_SERVICE_UNAVAILABLE = 503
-EXPECTED_SCALAR_TIMEOUT = 12.5
+ENVIRONMENT = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+)
+ownership = pytest.mark.parametrize("owned", [True, False], ids=["owned", "supplied"])
 
 
-class _FakeCloseable:
-    """Non-HTTP async closeable used to test shielded close and cancellation checkpoints."""
+@asynccontextmanager
+async def opened(base_url: str = BASE_URL, *, owned: bool) -> AsyncIterator[PachinkoClient]:
+    """Open a client over its own HTTP client, or over a supplied one."""
+    if owned:
+        async with PachinkoClient(base_url) as client:
+            yield client
+        return
+    async with (
+        httpx2.AsyncClient(base_url="http://other.invalid", trust_env=False) as http_client,
+        PachinkoClient(base_url, http_client=http_client) as client,
+    ):
+        yield client
 
-    def __init__(self, scope_to_cancel: anyio.CancelScope) -> None:
-        self._scope_to_cancel = scope_to_cancel
-        self.started = False
-        self.finished = False
 
-    async def aclose(self) -> None:
-        self.started = True
-        self._scope_to_cancel.cancel()
-        await anyio.lowlevel.checkpoint()
-        self.finished = True
+# ---------------------------------------------------------------- settings ---
 
 
 @pytest.mark.parametrize(
-    ("raw_url", "expected"),
+    ("raw", "canonical"),
     [
-        ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
-        ("HTTP://127.0.0.1:8080/", "http://127.0.0.1:8080"),
-        ("HTTPS://example.com:8443/pre/fix///", "https://example.com:8443/pre/fix"),
-        ("http://[::1]:8080/api/", "http://[::1]:8080/api"),
+        ("HTTP://Host.invalid:80/", "http://host.invalid"),
+        ("https://h.invalid:8443/a%2Fb/é//", "https://h.invalid:8443/a%2Fb/%C3%A9"),
+        ("http://[::1]:1/x", "http://[::1]:1/x"),
+        ("http://münchen.invalid", "http://xn--mnchen-3ya.invalid"),
     ],
 )
-def test_base_url_normalization(raw_url: str, expected: str) -> None:
-    """Valid http/https base URLs normalize scheme case and strip trailing slashes."""
-    client = PachinkoClient(raw_url)
-    assert client.base_url == expected
+def test_base_url_has_one_canonical_form(raw: str, canonical: str) -> None:
+    """Scheme and host are lower-cased, trailing slashes go, and doing it twice changes nothing."""
+    assert PachinkoClient(raw).base_url == canonical
+    assert PachinkoClient(canonical).base_url == canonical
 
 
 @pytest.mark.parametrize(
-    "bad_url",
+    "raw",
     [
-        "",
-        "   ",
-        " http://127.0.0.1:8080",
-        "http://127.0.0.1:8080 ",
-        "http://127.0.0.1:8080\n",
-        "http://127.0.0.1:8080/\x00",
-        "http://127.0.0.1:8080/\x7f",
-        "http://127.0.0.1:8080/\ud800",
-        "ftp://127.0.0.1:8080",
-        "127.0.0.1:8080",
-        "http://",
-        "http://:8080",
-        "http://127.0.0.1:0",
-        "http://127.0.0.1:70000",
-        "http://user:pass@127.0.0.1:8080",
-        "http://@127.0.0.1:8080",
-        "http://127.0.0.1:8080?foo=bar",
-        "http://127.0.0.1:8080?",
-        "http://127.0.0.1:8080#frag",
-        "http://127.0.0.1:8080#",
-        pytest.param("http://example.com/" + ("é" * 10922), id="encoded-url-10922"),
-        pytest.param("http://example.com/" + ("é" * 10923), id="encoded-url-10923"),
-        123,
-        None,
+        *("", "h", "ftp://h", "http:/h", "http://", "http://:80", "http://h:0", "http://h:65536"),
+        *("http://h:x", "http://u@h", "http://@h", "http://h?q", "http://h/?", "http://h#f"),
+        *(" http://h", "http://h\n", "http://h/\x01", "http://h/\x7f", "http://a b", "http://["),
+        *("http://\ud800", "http://a_.xn--a", "http://\u2024", b"http://h", None),
     ],
 )
-def test_base_url_rejects_invalid_values(bad_url: object) -> None:
-    """Invalid, non-http(s), credentialed, query, fragment, or overlong URLs fail fast."""
+def test_base_url_refuses_anything_else(raw: str) -> None:
+    """Only an http(s) scheme, a host, a port and a path make a base URL."""
     with pytest.raises(InvalidArgumentError):
-        PachinkoClient(cast("str", bad_url))
+        PachinkoClient(raw)
+
+
+@pytest.mark.parametrize("timeout", [0, -1, True, float("nan"), float("inf"), "1", None])
+def test_timeout_number_is_checked(timeout: float) -> None:
+    """One number stands for four phases and must suit them all."""
+    with pytest.raises(InvalidArgumentError):
+        PachinkoClient(BASE_URL, timeout=timeout)
 
 
 @pytest.mark.parametrize(
-    "bad_timeout",
+    ("setting", "sent"),
     [
-        None,
-        True,
-        False,
-        0,
-        -1,
-        -0.5,
-        float("nan"),
-        float("inf"),
-        float("-inf"),
-        pytest.param(10**400, id="overflow-int"),
-        pytest.param(10**5000, id="huge-pos-int"),
-        pytest.param(-(10**5000), id="huge-neg-int"),
-        "5",
+        (DEFAULT_TIMEOUT, {"connect": 5.0, "read": 35.0, "write": 10.0, "pool": 5.0}),
+        (3, {"connect": 3, "read": 3, "write": 3, "pool": 3}),
+        (ClientTimeout(read=None), {"connect": 5.0, "read": None, "write": 10.0, "pool": 5.0}),
     ],
 )
-def test_client_rejects_invalid_timeout_values(bad_timeout: object) -> None:
-    """PachinkoClient refuses None, bools, non-positive, huge-int, and non-finite timeouts."""
-    with pytest.raises(InvalidArgumentError):
-        PachinkoClient(BASE_URL, timeout=cast("ClientTimeout | float", bad_timeout))
-
-
-@pytest.mark.parametrize("bad_trust_env", [1, 0, "true", "false"])
-def test_client_rejects_non_bool_trust_env(bad_trust_env: object) -> None:
-    """Non-bool trust_env values fail fast with InvalidArgumentError."""
-    with pytest.raises(InvalidArgumentError):
-        PachinkoClient(BASE_URL, trust_env=cast("bool | None", bad_trust_env))
-
-
-def test_client_rejects_trust_env_with_supplied_http_client() -> None:
-    """Passing non-None trust_env alongside a supplied http_client fails fast."""
-    supplied = httpx2.AsyncClient()
-    for flag in (False, True):
-        with pytest.raises(InvalidArgumentError):
-            PachinkoClient(BASE_URL, trust_env=flag, http_client=supplied)
-
-
-def _owned_http_client(client: PachinkoClient) -> httpx2.AsyncClient:
-    """Return the owned httpx2.AsyncClient instance for close-verification tests."""
-    owned = vars(client)["_owned_client"]
-    assert isinstance(owned, httpx2.AsyncClient)
-    return owned
-
-
-async def test_client_accepts_scalar_timeout_and_default_timeout(
+async def test_supplied_client_gets_our_url_timeout_and_no_redirects(
+    setting: ClientTimeout | float,
+    sent: dict[str, float | None],
     respx2_router: respx2.MockRouter,
 ) -> None:
-    """Scalar timeout expands to all four phases; omitted timeout uses DEFAULT_TIMEOUT."""
-    route = respx2_router.get(f"{BASE_URL}/healthz").respond(HTTPStatus.OK, content=b"ok")
+    """Every request carries the settings, whatever the supplied client's own say."""
+    respx2_router.route().respond(302, headers={"location": "http://other.invalid"})
 
-    async with PachinkoClient(BASE_URL) as default_client:
-        assert await default_client.healthz() == HealthStatus(ok=True)
-    async with PachinkoClient(BASE_URL, timeout=EXPECTED_SCALAR_TIMEOUT) as scalar_client:
-        assert await scalar_client.healthz() == HealthStatus(ok=True)
+    async with httpx2.AsyncClient(
+        base_url="http://other.invalid", follow_redirects=True, timeout=99, trust_env=False
+    ) as http_client:
+        async with PachinkoClient(
+            BASE_URL + "/x%2Fy/", timeout=setting, http_client=http_client
+        ) as client:
+            with pytest.raises(ProtocolError):
+                await client.healthz()
+        assert not http_client.is_closed
 
-    assert route.calls[0].request.extensions.get("timeout") == {
-        "connect": DEFAULT_TIMEOUT.connect,
-        "read": DEFAULT_TIMEOUT.read,
-        "write": DEFAULT_TIMEOUT.write,
-        "pool": DEFAULT_TIMEOUT.pool,
-    }
-    assert route.calls[1].request.extensions.get("timeout") == {
-        "connect": EXPECTED_SCALAR_TIMEOUT,
-        "read": EXPECTED_SCALAR_TIMEOUT,
-        "write": EXPECTED_SCALAR_TIMEOUT,
-        "pool": EXPECTED_SCALAR_TIMEOUT,
-    }
+    (call,) = respx2_router.calls
+    assert str(call.request.url) == BASE_URL + "/x%2Fy/healthz"
+    assert call.request.extensions["timeout"] == sent
 
 
-async def test_shielded_aclose_delivers_outer_cancellation_on_normal_exit() -> None:
-    """_shielded_aclose finishes aclose() under shield and delivers pending cancel when normal."""
-    with anyio.CancelScope() as outer:
-        closeable = _FakeCloseable(outer)
-        await _shielded_aclose(closeable, body_raised=False)
-    assert closeable.started is True
-    assert closeable.finished is True
-    assert outer.cancelled_caught is True
-
-
-def _fail_body() -> None:
-    msg = "caller body failure"
-    raise RuntimeError(msg)
-
-
-async def _raise_and_shielded_aclose(closeable: _FakeCloseable) -> None:
-    try:
-        _fail_body()
-    except RuntimeError:
-        await _shielded_aclose(closeable, body_raised=True)
-        raise
-
-
-async def test_shielded_aclose_skips_checkpoint_when_body_raised() -> None:
-    """_shielded_aclose completes aclose() and skips checkpoint_if_cancelled when body raised."""
-    with anyio.CancelScope() as outer:
-        closeable = _FakeCloseable(outer)
-        with pytest.raises(RuntimeError, match="caller body failure"):
-            await _raise_and_shielded_aclose(closeable)
-        assert closeable.started is True
-        assert closeable.finished is True
-        assert outer.cancel_called is True
-        assert outer.cancelled_caught is False
-
-
-async def test_unentered_and_reentered_client_lifecycle_errors() -> None:
-    """NEW client rejects route calls; OPEN client rejects second __aenter__."""
-    client = PachinkoClient(BASE_URL)
-    with pytest.raises(ClientClosedError):
-        await client.healthz()
-    with pytest.raises(ClientClosedError):
-        await client.readyz()
-
-    async with client as entered:
-        assert entered is client
-        with pytest.raises(InvalidArgumentError):
-            await client.__aenter__()
-
-
-async def test_owned_client_closes_on_normal_exit_and_blocks_reuse(
+async def test_owned_client_keeps_the_path_prefix_and_dot_segments(
     respx2_router: respx2.MockRouter,
 ) -> None:
-    """Owned httpx2.AsyncClient is closed on normal exit and rejects later use or re-entry."""
-    respx2_router.get(f"{BASE_URL}/healthz").respond(HTTPStatus.OK, content=b"ok")
-    client = PachinkoClient(BASE_URL)
+    """Joining the base URL and the path does not normalize either again."""
+    respx2_router.route().respond(200, json={"outcome": "created"})
 
+    async with PachinkoClient(BASE_URL + "/x%2Fy") as client:
+        await client.publish("..", ".", 1, b"")
+
+    assert respx2_router.calls.last.request.url.raw_path == b"/x%2Fy/records/%2E%2E/%2E"
+    assert respx2_router.calls.last.request.extensions["timeout"]["read"] == DEFAULT_TIMEOUT.read
+
+
+@pytest.mark.parametrize("trust_env", [True, False])
+async def test_trust_env_belongs_to_owned_clients(*, trust_env: bool) -> None:
+    """A supplied client has already decided."""
+    async with httpx2.AsyncClient(trust_env=False) as http_client:
+        with pytest.raises(InvalidArgumentError, match="trust_env cannot be set"):
+            PachinkoClient(BASE_URL, trust_env=trust_env, http_client=http_client)
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "cause"),
+    [
+        ("HTTP_PROXY", "http://127.0.0.1:abc", httpx2.InvalidURL),
+        ("HTTP_PROXY", "ftp://127.0.0.1:8080", ValueError),
+        ("HTTP_PROXY", "socks5://127.0.0.1:1080", ImportError),
+        ("SSL_CERT_FILE", "/nonexistent/ca.pem", OSError),
+    ],
+)
+async def test_bad_environment_matters_only_if_trusted(
+    name: str,
+    value: str,
+    cause: type[Exception],
+    monkeypatch: pytest.MonkeyPatch,
+    respx2_router: respx2.MockRouter,
+) -> None:
+    """A bad proxy or certificate setting stops the client opening, and it may try again."""
+    respx2_router.route().respond(200, content=b"ok")
+    for variable in ENVIRONMENT:
+        monkeypatch.delenv(variable, raising=False)
+        monkeypatch.delenv(variable.lower(), raising=False)
+    monkeypatch.setenv(name, value)
+
+    async with PachinkoClient(BASE_URL) as client:
+        assert await client.healthz() == HealthStatus()
+    trusting = PachinkoClient(BASE_URL, trust_env=True)
+    with pytest.raises(InvalidArgumentError) as caught:
+        await trusting.__aenter__()
+    assert isinstance(caught.value.__cause__, cause)
+    monkeypatch.delenv(name)
+    async with trusting as client:
+        assert await client.healthz() == HealthStatus()
+
+
+# --------------------------------------------------------------- lifecycle ---
+
+
+@pytest.mark.parametrize("route", ROUTES, ids=lambda route: route.name)
+async def test_routes_need_an_open_client(route: Route, respx2_router: respx2.MockRouter) -> None:
+    """Before entering, after leaving, or over a closed HTTP client, nothing is sent."""
+    client = PachinkoClient(BASE_URL)
+    with pytest.raises(ClientClosedError, match="must be entered"):
+        await route.call(client)
     async with client:
-        owned = _owned_http_client(client)
-        is_closed_inside = owned.is_closed
-        assert not is_closed_inside
-        assert await client.healthz() == HealthStatus(ok=True)
+        pass
+    with pytest.raises(ClientClosedError, match="must be entered"):
+        await route.call(client)
 
-    assert owned.is_closed
+    http_client = httpx2.AsyncClient(trust_env=False)
+    async with PachinkoClient(BASE_URL, http_client=http_client) as client:
+        await http_client.aclose()
+        with pytest.raises(ClientClosedError, match="Supplied"):
+            await route.call(client)
+
+    assert respx2_router.calls.call_count == 0
+
+
+async def test_closed_client_wins_over_a_bad_argument() -> None:
+    """The state is checked first."""
     with pytest.raises(ClientClosedError):
-        await client.healthz()
-    with pytest.raises(ClientClosedError):
+        await PachinkoClient(BASE_URL).publish_batch([])
+
+
+async def test_client_is_entered_once() -> None:
+    """An open client refuses a second entry, and a closed one stays closed."""
+    client = PachinkoClient(BASE_URL)
+    async with client:
+        with pytest.raises(InvalidArgumentError, match="already open"):
+            await client.__aenter__()
+    with pytest.raises(ClientClosedError, match="cannot be re-entered"):
         await client.__aenter__()
 
 
-async def _enter_and_raise(
-    client: PachinkoClient,
-    exc: Exception,
-    captured: list[httpx2.AsyncClient] | None = None,
-) -> None:
-    async with client:
-        if captured is not None:
-            owned = _owned_http_client(client)
-            is_closed_inside = owned.is_closed
-            assert not is_closed_inside
-            captured.append(owned)
-        raise exc
+async def test_client_does_not_open_over_a_closed_http_client() -> None:
+    """The supplied client must still be usable."""
+    http_client = httpx2.AsyncClient(trust_env=False)
+    await http_client.aclose()
+
+    with pytest.raises(ClientClosedError, match="closed supplied"):
+        await PachinkoClient(BASE_URL, http_client=http_client).__aenter__()
 
 
-async def test_owned_client_closes_when_body_raises() -> None:
-    """Owned httpx2.AsyncClient closes even when the context body raises."""
-    client = PachinkoClient(BASE_URL)
-    captured: list[httpx2.AsyncClient] = []
+@pytest.mark.parametrize("body_raises", [True, False])
+async def test_close_finishes_under_cancellation(*, body_raises: bool) -> None:
+    """A cancellation during close arrives after it, unless the body has its own error."""
+    closed: list[bool] = []
 
-    with pytest.raises(ValueError, match="body boom"):
-        await _enter_and_raise(client, ValueError("body boom"), captured)
-
-    assert len(captured) == 1
-    assert captured[0].is_closed
-    with pytest.raises(ClientClosedError):
-        await client.readyz()
-
-
-async def test_owned_client_closes_when_body_is_cancelled() -> None:
-    """Owned httpx2.AsyncClient closes inside shielded scope when the context body is cancelled."""
-    client = PachinkoClient(BASE_URL)
-    owned: httpx2.AsyncClient | None = None
-
-    with anyio.CancelScope() as scope:
-        async with client:
-            owned = _owned_http_client(client)
-            is_closed_inside = owned.is_closed
-            assert not is_closed_inside
-            scope.cancel()
+    class SlowToClose(httpx2.AsyncClient):
+        async def aclose(self) -> None:
+            outer.cancel()
             await anyio.lowlevel.checkpoint()
+            await super().aclose()
+            closed.append(self.is_closed)
 
-    assert scope.cancelled_caught is True
-    assert owned is not None
-    assert owned.is_closed
-    with pytest.raises(ClientClosedError):
-        await client.healthz()
+    class SlowClient(PachinkoClient):
+        def _new_http_client(self) -> httpx2.AsyncClient:
+            return SlowToClose(base_url=self.base_url, trust_env=False)
 
+    error = KeyError("body")
 
-async def test_supplied_http_client_not_closed_and_uses_absolute_prefix_url(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """Supplied http_client stays open across exits and routes absolute URLs with path prefix."""
-    route = respx2_router.get("http://service.invalid:8080/prefix/healthz").respond(
-        HTTPStatus.OK,
-        content=b"ok",
-    )
+    async def use_client() -> None:
+        async with SlowClient(BASE_URL):
+            if body_raises:
+                raise error
+        pytest.fail("the cancellation was lost")
 
-    async with httpx2.AsyncClient(base_url="http://other.invalid:9999") as supplied:
-        client = PachinkoClient(
-            "http://service.invalid:8080/prefix/",
-            http_client=supplied,
-        )
-        async with client:
-            assert await client.healthz() == HealthStatus(ok=True)
-        assert supplied.is_closed is False
-        with pytest.raises(ClientClosedError):
-            await client.healthz()
-
-        # Also stays open after body raises and after body cancellation.
-        with pytest.raises(RuntimeError, match="boom"):
-            await _enter_and_raise(
-                PachinkoClient(BASE_URL, http_client=supplied),
-                RuntimeError("boom"),
-            )
-        assert supplied.is_closed is False
-
-        with anyio.CancelScope() as scope:
-            async with PachinkoClient(BASE_URL, http_client=supplied):
-                scope.cancel()
-                await anyio.lowlevel.checkpoint()
-        assert scope.cancelled_caught is True
-        assert supplied.is_closed is False
-
-    assert route.call_count == 1
-
-
-async def test_supplied_http_client_enforces_timeout_and_no_redirects(
-    respx2_router: respx2.MockRouter,
-) -> None:
-    """Supplied http_client gets per-request timeout and follow_redirects=False."""
-    observed_timeouts: list[object] = []
-
-    async def _record_request(request: httpx2.Request) -> None:
-        observed_timeouts.append(request.extensions.get("timeout"))
-
-    redirect_route = respx2_router.get(f"{BASE_URL}/healthz").respond(
-        HTTP_TEMPORARY_REDIRECT,
-        headers={"Location": f"{BASE_URL}/elsewhere"},
-    )
-
-    async with (
-        httpx2.AsyncClient(
-            timeout=1.0,
-            follow_redirects=True,
-            event_hooks={"request": [_record_request]},
-        ) as supplied,
-        PachinkoClient(BASE_URL, http_client=supplied) as client,
-    ):
-        with pytest.raises(ProtocolError) as exc_info:
-            await client.healthz()
-
-    assert exc_info.value.status_code == HTTP_TEMPORARY_REDIRECT
-    assert redirect_route.call_count == 1
-    assert observed_timeouts == [
-        {
-            "connect": DEFAULT_TIMEOUT.connect,
-            "read": DEFAULT_TIMEOUT.read,
-            "write": DEFAULT_TIMEOUT.write,
-            "pool": DEFAULT_TIMEOUT.pool,
-        }
-    ]
-
-
-async def test_closed_supplied_http_client_raises_client_closed_error() -> None:
-    """A supplied client closed before entry or before a request raises ClientClosedError."""
-    # 1. Closed before __aenter__
-    closed_supplied = httpx2.AsyncClient()
-    await closed_supplied.aclose()
-    unentered = PachinkoClient(BASE_URL, http_client=closed_supplied)
-    with pytest.raises(ClientClosedError):
-        async with unentered:
-            pytest.fail("closed supplied client must not enter")
-
-    # 2. Closed while PachinkoClient is OPEN, before calling healthz()
-    open_supplied = httpx2.AsyncClient()
-    async with PachinkoClient(BASE_URL, http_client=open_supplied) as client:
-        await open_supplied.aclose()
-        with pytest.raises(ClientClosedError) as err:
-            await client.healthz()
-    assert "Supplied" in str(err.value)
-
-
-@pytest.mark.parametrize("owns_client", [False, True], ids=["supplied", "owned"])
-@pytest.mark.parametrize(
-    "wire_exc",
-    [
-        pytest.param(httpx2.ReadError("connection closed in flight"), id="read-error"),
-        pytest.param(httpx2.ReadTimeout("timed out after close"), id="read-timeout"),
-        pytest.param(
-            RuntimeError("Cannot send a request, as the client has been closed."),
-            id="runtime-error",
-        ),
-    ],
-)
-async def test_closing_client_while_request_in_flight_raises_client_closed_error(
-    respx2_router: respx2.MockRouter,
-    *,
-    owns_client: bool,
-    wire_exc: Exception,
-) -> None:
-    """Closing a client during an in-flight request maps ReadError/ReadTimeout/RuntimeError.
-
-    Measured on httpx2 2.18.1: closing an AsyncClient during a real in-flight request raises
-    `httpx2.ReadError` on both `asyncio` and `trio`.
-    """
-    started = anyio.Event()
-    closed = anyio.Event()
-
-    async def _fail_after_close(_request: httpx2.Request) -> httpx2.Response:
-        started.set()
-        await closed.wait()
-        raise wire_exc
-
-    respx2_router.get(f"{BASE_URL}/healthz").mock(side_effect=_fail_after_close)
-
-    async with anyio.create_task_group() as tg:
-        if owns_client:
-            owned_client = PachinkoClient(BASE_URL)
-
-            async def _close_owned() -> None:
-                await started.wait()
-                await owned_client.__aexit__(None, None, None)
-                closed.set()
-
-            tg.start_soon(_close_owned)
-            async with owned_client:
-                with pytest.raises(ClientClosedError) as exc_info:
-                    await owned_client.healthz()
-            assert "Supplied" not in str(exc_info.value)
+    with anyio.CancelScope() as outer:
+        if body_raises:
+            with pytest.raises(KeyError) as caught:
+                await use_client()
+            assert caught.value is error
         else:
-            supplied = httpx2.AsyncClient(trust_env=False)
+            await use_client()
 
-            async def _close_supplied() -> None:
-                await started.wait()
-                await supplied.aclose()
-                closed.set()
-
-            tg.start_soon(_close_supplied)
-            async with PachinkoClient(BASE_URL, http_client=supplied) as client:
-                with pytest.raises(ClientClosedError) as exc_info:
-                    await client.healthz()
-            assert "Supplied" in str(exc_info.value)
-
-    assert exc_info.value.__cause__ is wire_exc
+    assert closed == [True]
+    assert outer.cancelled_caught is not body_raises
 
 
-async def test_healthz_accepts_exact_ok_bytes(respx2_router: respx2.MockRouter) -> None:
-    """GET /healthz returns HealthStatus(ok=True) on 200 with exact raw bytes b'ok'."""
-    route = respx2_router.get(f"{BASE_URL}/healthz").respond(
-        HTTP_OK,
-        content=b"ok",
-        headers={"Content-Type": "text/plain"},
-    )
-    async with PachinkoClient(BASE_URL) as client:
-        status = await client.healthz()
-    assert status == HealthStatus(ok=True)
-    assert status.ok is True
-    assert route.call_count == 1
+# ----------------------------------------------------------- lost requests ---
 
 
 @pytest.mark.parametrize(
-    ("content", "content_type"),
+    ("raised", "error"),
     [
-        (b"ok\n", "text/plain"),
-        (b"", "text/plain"),
-        (b"OK", "text/plain"),
-        (b'{"ok": true}', "application/json"),
-        ("ok".encode("utf-16"), "text/plain; charset=utf-16"),
-        (b"\xef\xbb\xbfok", "text/plain; charset=utf-8-sig"),
-        (b"bad", "text/plain; charset=hex"),
-        (b"bad", "text/plain; charset=zlib"),
-        (b"x", "text/plain; charset=utf-16"),
+        (httpx2.ConnectError("x"), TransportError),
+        (httpx2.RemoteProtocolError("x"), TransportError),
+        (httpx2.DecodingError("x"), TransportError),
+        (httpx2.TooManyRedirects("x"), TransportError),
+        (httpx2.StreamClosed(), TransportError),
+        (httpx2.HTTPError("x"), TransportError),
+        (httpx2.CookieConflict("x"), TransportError),
+        (httpx2.ReadTimeout("x"), TransportTimeoutError),
+        (httpx2.PoolTimeout("x"), TransportTimeoutError),
+        (httpx2.InvalidURL("x"), InvalidArgumentError),
     ],
 )
-async def test_healthz_rejects_non_exact_ok_raw_bytes(
-    respx2_router: respx2.MockRouter,
-    content: bytes,
-    content_type: str,
+@ownership
+async def test_http_errors_become_ours(
+    raised: Exception, error: type[Exception], respx2_router: respx2.MockRouter, *, owned: bool
 ) -> None:
-    """GET /healthz fails closed on any 200 raw bytes other than b'ok' (including bad charsets)."""
-    respx2_router.get(f"{BASE_URL}/healthz").respond(
-        HTTP_OK,
-        content=content,
-        headers={"Content-Type": content_type},
-    )
-    async with PachinkoClient(BASE_URL) as client:
-        with pytest.raises(ProtocolError) as exc_info:
+    """No httpx2 error gets out, and none is retried."""
+    respx2_router.route().side_effect = raised
+
+    async with opened(owned=owned) as client:
+        with pytest.raises(error) as caught:
             await client.healthz()
-    assert exc_info.value.status_code == HTTP_OK
+
+    assert type(caught.value) is error
+    assert caught.value.__cause__ is raised
+    assert respx2_router.calls.call_count == 1
 
 
 @pytest.mark.parametrize(
-    ("raw_prefix", "expected_prefix"),
-    [
-        ("/a%2Fb/", "/a%2Fb"),
-        ("/a%2541/", "/a%2541"),
-        ("/x%3Fy/", "/x%3Fy"),
-        ("/a%20b/", "/a%20b"),
-        ("//x", "//x"),
-        ("//x/", "//x"),
-    ],
+    "raised", [KeyError("x"), RuntimeError("x"), UnicodeEncodeError("idna", "a..b", 2, 3, "empty")]
 )
-async def test_base_url_preserves_encoded_prefix_for_owned_and_supplied_clients(
-    respx2_router: respx2.MockRouter,
-    raw_prefix: str,
-    expected_prefix: str,
+async def test_foreign_errors_are_left_alone(
+    raised: Exception, respx2_router: respx2.MockRouter
 ) -> None:
-    """Encoded and double-slash path prefixes are preserved verbatim on base_url and raw_path."""
-    expected_base = f"{BASE_URL}{expected_prefix}"
-    expected_raw_path = f"{expected_prefix}/readyz".encode("ascii")
-    route = respx2_router.route(method="GET", host="pachinko.invalid").respond(HTTP_NO_CONTENT)
+    """What a caller's own transport or hook raises is the caller's."""
+    respx2_router.route().side_effect = raised
 
-    async with PachinkoClient(f"{BASE_URL}{raw_prefix}") as owned_client:
-        assert owned_client.base_url == expected_base
-        assert await owned_client.readyz() == ReadinessStatus(ready=True, message=None)
+    async with PachinkoClient(BASE_URL) as client:
+        with pytest.raises(type(raised)) as caught:
+            await client.healthz()
 
-    async with (
-        httpx2.AsyncClient() as supplied,
-        PachinkoClient(f"{BASE_URL}{raw_prefix}", http_client=supplied) as supplied_client,
-    ):
-        assert supplied_client.base_url == expected_base
-        assert await supplied_client.readyz() == ReadinessStatus(ready=True, message=None)
-
-    assert [call.request.url.raw_path for call in route.calls] == [
-        expected_raw_path,
-        expected_raw_path,
-    ]
+    assert caught.value is raised
 
 
 @pytest.mark.parametrize(
-    ("content", "content_type"),
+    "raised",
     [
-        (b"bad", "text/plain; charset=hex"),
-        (b"bad", "text/plain; charset=zlib"),
-        (b"x", "text/plain; charset=utf-16"),
+        httpx2.ReadTimeout("x"),
+        httpx2.StreamClosed(),
+        httpx2.HTTPError("x"),
+        httpx2.CookieConflict("x"),
+        RuntimeError("x"),
     ],
 )
-async def test_readyz_non_empty_204_ignores_hostile_charset_headers(
-    respx2_router: respx2.MockRouter,
-    content: bytes,
-    content_type: str,
+@ownership
+async def test_closing_during_a_request_reads_as_closed(
+    raised: Exception, respx2_router: respx2.MockRouter, *, owned: bool
 ) -> None:
-    """Non-empty 204 responses with hostile charsets fail closed with ProtocolError."""
-    respx2_router.get(f"{BASE_URL}/readyz").respond(
-        HTTP_NO_CONTENT,
-        content=content,
-        headers={"Content-Type": content_type},
-    )
-    async with PachinkoClient(BASE_URL) as client:
-        with pytest.raises(ProtocolError) as exc_info:
-            await client.readyz()
-    assert exc_info.value.status_code == HTTP_NO_CONTENT
+    """However the lost request fails, the reason is the closed client."""
+    http_client = None if owned else httpx2.AsyncClient(trust_env=False)
+    client = PachinkoClient(BASE_URL, http_client=http_client)
 
+    async def close_and_fail(_request: httpx2.Request) -> httpx2.Response:
+        if http_client is None:
+            await client.__aexit__(None, None, None)
+        else:
+            await http_client.aclose()
+        raise raised
 
-async def test_readyz_maps_204_and_503_not_ready(respx2_router: respx2.MockRouter) -> None:
-    """GET /readyz maps 204 empty to ready=True and 503 not_ready to ready=False with message."""
-    respx2_router.get(f"{BASE_URL}/readyz").mock(
-        side_effect=[
-            httpx2.Response(HTTP_NO_CONTENT),
-            httpx2.Response(
-                HTTP_SERVICE_UNAVAILABLE,
-                json={"error": "not_ready", "message": "starting"},
-            ),
-            httpx2.Response(
-                HTTP_SERVICE_UNAVAILABLE,
-                json={"error": "not_ready", "message": "stopping", "extra": 1},
-            ),
-        ]
-    )
-    async with PachinkoClient(BASE_URL) as client:
-        assert await client.readyz() == ReadinessStatus(ready=True, message=None)
-        assert await client.readyz() == ReadinessStatus(ready=False, message="starting")
-        assert await client.readyz() == ReadinessStatus(ready=False, message="stopping")
+    respx2_router.route().side_effect = close_and_fail
 
-
-async def test_readyz_fail_closed_and_other_refusals(respx2_router: respx2.MockRouter) -> None:
-    """GET /readyz fails closed on malformed 204/503 or bad status and maps other refusals."""
-    respx2_router.get(f"{BASE_URL}/readyz").mock(
-        side_effect=[
-            httpx2.Response(HTTP_NO_CONTENT, content=b"unexpected"),
-            httpx2.Response(
-                HTTP_SERVICE_UNAVAILABLE,
-                json={"error": "bad_request", "message": "wrong"},
-            ),
-            httpx2.Response(HTTP_SERVICE_UNAVAILABLE, text="plain error"),
-            httpx2.Response(
-                HTTP_BAD_REQUEST,
-                json={"error": "not_ready", "message": "wrong status"},
-            ),
-            httpx2.Response(
-                HTTP_REQUEST_TIMEOUT,
-                json={"error": "request_timeout", "message": "busy"},
-            ),
-        ]
-    )
-    async with PachinkoClient(BASE_URL) as client:
-        with pytest.raises(ProtocolError) as non_empty_204:
-            await client.readyz()
-        assert non_empty_204.value.status_code == HTTP_NO_CONTENT
-
-        with pytest.raises(ProtocolError) as wrong_503:
-            await client.readyz()
-        assert wrong_503.value.status_code == HTTP_SERVICE_UNAVAILABLE
-
-        with pytest.raises(ProtocolError) as non_json_503:
-            await client.readyz()
-        assert non_json_503.value.status_code == HTTP_SERVICE_UNAVAILABLE
-
-        with pytest.raises(ProtocolError) as wrong_status_not_ready:
-            await client.readyz()
-        assert wrong_status_not_ready.value.status_code == HTTP_BAD_REQUEST
-
-        with pytest.raises(RequestTimeoutError) as timeout_err:
-            await client.readyz()
-        assert timeout_err.value.status_code == HTTP_REQUEST_TIMEOUT
-        assert timeout_err.value.code == "request_timeout"
-
-
-@pytest.mark.parametrize("constant", [b"NaN", b"Infinity", b"-Infinity"])
-async def test_readyz_rejects_non_standard_json_constants(
-    respx2_router: respx2.MockRouter,
-    constant: bytes,
-) -> None:
-    """GET /readyz 503 bodies containing NaN, Infinity, or -Infinity fail closed."""
-    body = b'{"error": "not_ready", "message": "starting", "extra": ' + constant + b"}"
-    respx2_router.get(f"{BASE_URL}/readyz").respond(
-        HTTP_SERVICE_UNAVAILABLE,
-        content=body,
-        headers={"Content-Type": "application/json"},
-    )
-    async with PachinkoClient(BASE_URL) as client:
-        with pytest.raises(ProtocolError) as exc_info:
-            await client.readyz()
-    assert exc_info.value.status_code == HTTP_SERVICE_UNAVAILABLE
-    assert exc_info.value.body_excerpt == body.decode("utf-8")
-
-
-@pytest.mark.parametrize(
-    ("env_var", "env_val", "cause_type"),
-    [
-        pytest.param(
-            "HTTP_PROXY",
-            "http://127.0.0.1:abc",
-            httpx2.InvalidURL,
-            id="malformed-proxy",
-        ),
-        pytest.param("HTTP_PROXY", "ftp://127.0.0.1:8080", ValueError, id="unsupported-scheme"),
-        pytest.param("HTTP_PROXY", "socks5://127.0.0.1:1080", ImportError, id="socks-no-socksio"),
-        pytest.param(
-            "SSL_CERT_FILE",
-            "/nonexistent/pachinko-missing-ca.pem",
-            OSError,
-            id="missing-ssl-cert-file",
-        ),
-    ],
-)
-async def test_trust_env_invalid_proxy_or_cert_env_raises_invalid_argument_and_stays_unopened(
-    monkeypatch: pytest.MonkeyPatch,
-    env_var: str,
-    env_val: str,
-    cause_type: type[Exception],
-) -> None:
-    """With trust_env=True, bad proxy/CA env vars fail __aenter__ with InvalidArgumentError."""
-    for name in (
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "no_proxy",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv(env_var, env_val)
-
-    client = PachinkoClient(BASE_URL, trust_env=True)
-    with pytest.raises(InvalidArgumentError) as exc_info:
-        async with client:
-            pytest.fail("bad trust_env config must fail __aenter__")
-    assert isinstance(exc_info.value.__cause__, cause_type)
-
-    # Client stayed unopened (NEW): route call raises ClientClosedError and re-entry works
-    # once the invalid environment variable is cleared.
-    with pytest.raises(ClientClosedError):
-        await client.healthz()
-    monkeypatch.delenv(env_var, raising=False)
     async with client:
-        assert client.base_url == BASE_URL
+        with pytest.raises(ClientClosedError) as caught:
+            await client.pull("c", 1)
+
+    assert caught.value.__cause__ is raised
 
 
-@pytest.mark.parametrize(
-    ("env_var", "env_val"),
-    [
-        pytest.param("HTTP_PROXY", "http://127.0.0.1:abc", id="malformed-proxy"),
-        pytest.param("HTTP_PROXY", "ftp://127.0.0.1:8080", id="unsupported-scheme"),
-        pytest.param("HTTP_PROXY", "socks5://127.0.0.1:1080", id="socks-no-socksio"),
-        pytest.param(
-            "SSL_CERT_FILE",
-            "/nonexistent/pachinko-missing-ca.pem",
-            id="missing-ssl-cert-file",
-        ),
-    ],
-)
-async def test_trust_env_false_ignores_bad_proxy_and_cert_env_vars(
-    respx2_router: respx2.MockRouter,
-    monkeypatch: pytest.MonkeyPatch,
-    env_var: str,
-    env_val: str,
-) -> None:
-    """With trust_env=False, bad proxy and CA env vars are ignored and healthz succeeds."""
-    for name in (
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "no_proxy",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv(env_var, env_val)
-
-    respx2_router.get(f"{BASE_URL}/healthz").respond(HTTP_OK, content=b"ok")
-    async with PachinkoClient(BASE_URL, trust_env=False) as client:
-        assert await client.healthz() == HealthStatus(ok=True)
-
-
-@pytest.mark.parametrize(
-    "bad_host_url",
-    [
-        pytest.param("http://a..b", id="empty-middle-label"),
-        pytest.param("http://" + ("a" * 64) + ".invalid", id="overlong-64-char-label"),
-    ],
-)
-@pytest.mark.parametrize("owns_client", [True, False], ids=["owned", "supplied"])
-async def test_unencodable_idna_host_raises_transport_error_on_both_backends(
-    bad_host_url: str,
-    *,
-    owns_client: bool,
-) -> None:
-    """Hosts DNS cannot represent raise exact chained TransportError on asyncio and trio."""
-    if owns_client:
-        async with PachinkoClient(bad_host_url) as client:
-            with pytest.raises(TransportError) as exc_info:
-                await client.healthz()
-    else:
-        async with (
-            httpx2.AsyncClient(trust_env=False) as supplied,
-            PachinkoClient(bad_host_url, http_client=supplied) as client,
-        ):
-            with pytest.raises(TransportError) as exc_info:
-                await client.healthz()
-    assert type(exc_info.value) is TransportError
-    assert exc_info.value.__cause__ is not None
-
-
-async def test_supplied_client_with_unencodable_proxy_host_raises_transport_error() -> None:
-    """A supplied client with an unencodable proxy host raises exact chained TransportError."""
-    async with (
-        httpx2.AsyncClient(proxy="http://a..b:8080", trust_env=False) as supplied,
-        PachinkoClient(BASE_URL, http_client=supplied) as client,
-    ):
-        with pytest.raises(TransportError) as exc_info:
+@pytest.mark.parametrize("host", ["a..b", "a" * 64 + ".invalid"])
+@ownership
+async def test_host_that_dns_cannot_carry_is_a_transport_error(host: str, *, owned: bool) -> None:
+    """The lookup fails alike on both backends, though trio raises a bare `UnicodeError`."""
+    async with opened(f"http://{host}", owned=owned) as client:
+        with pytest.raises(TransportError) as caught:
             await client.healthz()
-    assert type(exc_info.value) is TransportError
-    assert exc_info.value.__cause__ is not None
+
+    assert caught.value.__cause__ is not None
+
+
+async def test_proxy_that_dns_cannot_carry_is_a_transport_error() -> None:
+    """A proxy's host is looked up in the same way."""
+    async with (
+        httpx2.AsyncClient(proxy="http://a..b:8080", trust_env=False) as http_client,
+        PachinkoClient(BASE_URL, http_client=http_client) as client,
+    ):
+        with pytest.raises(TransportError):
+            await client.healthz()
+
+
+async def _raise_for_status(response: httpx2.Response) -> None:
+    response.raise_for_status()
+
+
+async def _read_twice(response: httpx2.Response) -> None:
+    await response.aclose()
+    await response.aread()
+
+
+async def _look_up_a_bad_host(_response: httpx2.Response) -> None:
+    "a..b".encode("idna")
+
+
+@pytest.mark.parametrize(
+    ("hook", "error"),
+    [
+        (_raise_for_status, ProtocolError),
+        (_read_twice, TransportError),
+        (_look_up_a_bad_host, UnicodeError),
+    ],
+)
+async def test_response_hook_errors(
+    hook: Callable[[httpx2.Response], Awaitable[None]],
+    error: type[Exception],
+    respx2_router: respx2.MockRouter,
+) -> None:
+    """A hook's httpx2 error is mapped like any other; its `UnicodeError` is not a lookup."""
+
+    async def body() -> AsyncIterator[bytes]:
+        yield b"unread"
+
+    respx2_router.route().respond(500, content=body())
+
+    async with (
+        httpx2.AsyncClient(event_hooks={"response": [hook]}, trust_env=False) as http_client,
+        PachinkoClient(BASE_URL, http_client=http_client) as client,
+    ):
+        with pytest.raises(error) as caught:
+            await client.healthz()
+
+    if isinstance(caught.value, ProtocolError):
+        assert caught.value.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+        assert caught.value.body_excerpt is None
+        assert isinstance(caught.value.__cause__, httpx2.HTTPStatusError)

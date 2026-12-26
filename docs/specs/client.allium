@@ -3,18 +3,6 @@
 -- Root behavioural specification for pachinko-client: existing package version
 -- and CLI version/help surfaces, plus the MVP client lifecycle, shared wire
 -- error/refusal mapping, and shared CLI runtime conventions (decision 0018).
---
--- AHEAD-OF-IMPLEMENTATION NOTE: `LibrarySurface` (`release.version` and
--- `LibraryImportIsolation`) and `CliSurface` (`RequestVersion`, `RequestHelp`,
--- `InvokeWithoutArguments`, `InvokeUnknownCommand`, `VersionBannerOutput`,
--- `HelpContent`, `UnknownCommandErrorContent`, `ColourOptOut`) describe
--- existing behaviour. `LibrarySurface`'s `PayloadCodec` and MVP public-surface
--- guarantees, `CliSurface`'s route-help and `anyio.run` guarantees,
--- `ClientLifecycleSurface`, `InternalWireCodecSurface`,
--- `WireRefusalMappingSurface`, and `CliRuntimeSurface` are specified ahead of
--- implementation (ticket 03 implements the client lifecycle, shared codecs,
--- refusal/error mapping, and CLI runner; tickets 04-09 add the remaining route
--- and helper slices). Ticket 10 removes this note.
 
 use "./wire.allium" as wire
 
@@ -23,8 +11,8 @@ use "./wire.allium" as wire
 ------------------------------------------------------------
 
 -- Per-phase client timeouts in seconds (`None` disables a phase).
--- `DEFAULT_TIMEOUT` sets `read=35.0` to give a 5 s margin above the service's
--- default 30 s `--request-timeout-ms`.
+-- `DEFAULT_TIMEOUT` sets `read=35.0`; the service applies no request timeout of
+-- its own, so the read timeout is the only bound on a slow answer.
 value ClientTimeout {
     connect: Decimal?
     read: Decimal?
@@ -52,11 +40,13 @@ enum CliCommand {
 }
 
 -- Every data-result and error exit classification in decision 0018 Section 9
--- (`ERROR_EXIT_CODES` plus data results). `ClientClosedError` is not imported
--- by the CLI, so it maps to `internal_error` (exit `1`).
+-- as amended by decision 0021 (`ERROR_EXIT_CODES` plus data results).
+-- `ClientClosedError` is not imported by the CLI, so it maps to
+-- `internal_error` (exit `1`).
 enum CliExitClass {
     succeeded | internal_error | invalid_argument
     | not_ready_data | no_pocket_data | no_lease_data | batch_equal_rank_data
+    | nothing_claimed_data
     | transport_error | transport_timeout | protocol_error
     | bad_request | equal_rank | lease_not_active | lease_not_yours
     | record_not_held | mark_conflict | too_many_rows | payload_too_large
@@ -172,6 +162,10 @@ entity CliRouteInvocation {
         exit_class = batch_equal_rank_data implies exit_code = 6 and stdout_json and not stderr_json
     }
 
+    invariant NothingClaimedDataExitsSeven {
+        exit_class = nothing_claimed_data implies exit_code = 7 and stdout_json and not stderr_json
+    }
+
     invariant TransportErrorExitsTen {
         exit_class = transport_error implies exit_code = 10 and not stdout_json and stderr_json
     }
@@ -238,6 +232,10 @@ entity CliRouteInvocation {
 
     invariant NoPocketDataOnlyOnPull {
         exit_class = no_pocket_data implies command = pull
+    }
+
+    invariant NothingClaimedDataOnlyOnPull {
+        exit_class = nothing_claimed_data implies command = pull
     }
 
     invariant NoLeaseDataOnlyOnLease {
@@ -409,9 +407,9 @@ surface ClientLifecycleSurface {
 
     @guarantee UnexposedOperatorLimits
         -- Operator-configurable service limits and timers (`--lease-ttl-ms`,
-        -- `--sweep-ms`, `--request-timeout-ms`, `--shutdown-grace-ms`,
-        -- `--max-batch-rows`, `--max-payload-bytes`, `--max-body-bytes`,
-        -- `--max-pull-batch`) are never hard-coded as client invariants.
+        -- `--max-consecutive-expiries`, `--max-pull-batch`,
+        -- `--superseded-ttl-ms`, `--dead-letter-ttl-ms`, `--max-body-bytes`,
+        -- `--sweep-ms`) are never hard-coded as client invariants.
 }
 
 -- Internal shared wire-codec boundary: internal to `pachinko_client`, not
@@ -482,18 +480,21 @@ surface WireRefusalMappingSurface {
     @guarantee FailClosedProtocolAndTransportMapping
         -- No raw `httpx2` exception escapes a public `PachinkoClient` method:
         -- when `http_client.is_closed` is `True` on an `httpx2.RequestError`
-        -- (including `TimeoutException`), `httpx2.StreamError`, or
-        -- `RuntimeError`, `ClientClosedError` wins (chained as `__cause__`)
-        -- for both supplied and owned clients (a `pull` interrupted this way
-        -- may still hold a lease, so callers must check `get_lease` with a
-        -- working client before pulling again). Otherwise:
+        -- (including `TimeoutException`), `httpx2.StreamError`, a bare
+        -- `httpx2.HTTPError`, `httpx2.CookieConflict`, or `RuntimeError`,
+        -- `ClientClosedError` wins (chained as `__cause__`) for both supplied
+        -- and owned clients (a `pull` interrupted this way may still hold a
+        -- lease, so callers must check `get_lease` with a working client
+        -- before pulling again). Otherwise:
         -- `httpx2.TimeoutException` maps to `TransportTimeoutError`, every
         -- other `httpx2.RequestError` maps to `TransportError`,
         -- `httpx2.StreamError` (for example from a caller response hook
         -- reading, iterating, or closing an unread body) maps to
-        -- `TransportError` (CLI exit `10`), a `UnicodeError` from the
-        -- transport's socket host resolution (for an unencodable base URL or
-        -- proxy host) maps to `TransportError` on both `asyncio` and `trio`,
+        -- `TransportError` (CLI exit `10`), as do a bare `httpx2.HTTPError`
+        -- and `httpx2.CookieConflict` from a caller-supplied transport or
+        -- hook, a `UnicodeError` from the transport's socket host resolution
+        -- (for an unencodable base URL or proxy host) maps to
+        -- `TransportError` on both `asyncio` and `trio`,
         -- `httpx2.InvalidURL` maps to `InvalidArgumentError`, and
         -- `httpx2.HTTPStatusError` from a caller-supplied hook maps to
         -- `ProtocolError` (each chained as `__cause__`). Any other
@@ -589,8 +590,8 @@ surface CliRuntimeSurface {
 
     @guarantee CliJsonStreamsAndErrorShapes
         -- Every route command writes single-line UTF-8 JSON to stdout (with
-        -- empty stderr) for data results (exits `0`, `3`, `4`, `5`, `6`), and
-        -- writes a single JSON object to stderr (with empty stdout) for errors:
+        -- empty stderr) for data results (exits `0`, `3`, `4`, `5`, `6`, `7`),
+        -- and writes a single JSON object to stderr (with empty stdout) for errors:
         -- `RefusalError` writes `{"error": "<code>", "status_code": <int>, "message": "<text>"}`
         -- (plus `"consumer_id": "<id>"` on `PullTimeoutError`);
         -- transport errors write `{"error": "transport_timeout" | "transport_error", "message": "<detail>"}`;

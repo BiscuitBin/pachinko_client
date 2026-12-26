@@ -1,8 +1,9 @@
 # Copyright 2026 Steven Cutting
 # SPDX-License-Identifier: Apache-2.0
-"""CLI behaviour tests, in-process via CliRunner and out-of-process as installed."""
+"""The `pachinko-client` command: output, exit codes and input."""
 
 import importlib.metadata
+import json
 import os
 import re
 import shutil
@@ -10,107 +11,548 @@ import subprocess
 import sys
 from pathlib import Path
 
+import httpx2
 import pytest
+import respx2
 from inline_snapshot import snapshot
 from typer import rich_utils
-from typer.testing import CliRunner
+from typer.testing import CliRunner, Result
 
 from pachinko_client.cli import app
-from snapshot_views import HELP_WIDTH, cli_transcript
+from routes import BASE_URL, BY_NAME, LEASE_ID, REFUSALS, ROUTES, Route
+from snapshot_views import HELP_WIDTH, case_name, cli_transcript
 
-USAGE_ERROR = 2
+VERSION = importlib.metadata.version("pachinko-client")
+ROW = b'{"pocket_key": "a/b", "record_key": "k", "rank": 7, "payload": "/wA="}'
+PUBLISH = ("publish", "a", "k", "--rank", "1")
+COLOUR = (
+    "FORCE_COLOR",
+    "PY_COLORS",
+    "GITHUB_ACTIONS",
+    "NO_COLOR",
+    "_TYPER_FORCE_DISABLE_TERMINAL",
+)
+STDIN = {"publish": b"\xff\x00", "publish-batch": ROW + b"\n\r\n" + ROW}
+needs_posix = pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX descriptors")
 
 
 @pytest.fixture(autouse=True)
-def plain_help_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Force plain help of one width regardless of terminal size or CI color settings."""
-    monkeypatch.setattr(rich_utils, "FORCE_TERMINAL", False)
+def _plain_surroundings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hide the caller's settings, and render help as the snapshots expect."""
     monkeypatch.setattr(rich_utils, "MAX_WIDTH", HELP_WIDTH)
-
-
-def runner() -> CliRunner:
-    """Build a CliRunner with fixed columns; `plain_help_output` sets the width of help."""
-    return CliRunner(env={"COLUMNS": "200", "TERMINAL_WIDTH": "200"})
-
-
-def version_line() -> str:
-    """Return the expected version output from installed package metadata."""
-    return f"pachinko-client {importlib.metadata.version('pachinko-client')}\n"
-
-
-@pytest.mark.parametrize("args", [["--version"], ["version"]])
-def test_version_prints_installed_version(
-    args: list[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Both `--version` and `version` print `pachinko-client <version>` without a base URL."""
+    monkeypatch.setattr(rich_utils, "FORCE_TERMINAL", False)
     monkeypatch.delenv("PACHINKO_BASE_URL", raising=False)
-    result = runner().invoke(app, args, prog_name="pachinko-client")
 
-    assert result.exit_code == 0, result.output
-    assert result.stdout == version_line()
+
+def run(*args: str, stdin: bytes = b"", base_url: str = BASE_URL) -> Result:
+    """Run the command in this process."""
+    return CliRunner().invoke(
+        app, args, input=stdin, prog_name="pachinko-client", env={"PACHINKO_BASE_URL": base_url}
+    )
+
+
+def run_installed(
+    *args: str, env: dict[str, str] | None = None, stdin: int = subprocess.DEVNULL
+) -> subprocess.CompletedProcess[str]:
+    """Run the installed console script with no colour setting but those in `env`."""
+    script = shutil.which("pachinko-client", path=str(Path(sys.executable).parent))
+    assert script is not None
+    clean = {name: value for name, value in os.environ.items() if name not in COLOUR}
+    return subprocess.run(
+        [script, *args],
+        env=clean | (env or {}),
+        stdin=stdin,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def error_of(result: Result, exit_code: int) -> dict[str, object]:
+    """Return the one JSON object that a failed command printed, on standard error alone."""
+    assert result.exit_code == exit_code, result.output
+    assert result.stdout == ""
+    (line,) = result.stderr.splitlines()
+    error: dict[str, object] = json.loads(line)
+    return error
+
+
+# ------------------------------------------------------------------ routes ---
+
+
+@pytest.mark.parametrize("route", ROUTES, ids=lambda route: route.name)
+def test_command_sends_its_request_and_prints_the_answer(
+    route: Route, respx2_router: respx2.MockRouter, request: pytest.FixtureRequest
+) -> None:
+    """Each command is its library call: same request, one line of JSON on standard output."""
+    respx2_router.route().respond(route.status, content=route.reply_bytes)
+    stdin = STDIN.get(route.name, b"")
+
+    result = run(*route.command, stdin=stdin)
+
+    (sent,) = respx2_router.calls
+    assert sent.request.method == route.method
+    assert sent.request.url.raw_path.decode() == route.path
+    assert (json.loads(sent.request.content) if sent.request.content else None) == route.body
     assert result.stderr == ""
+    assert len(result.stdout.splitlines()) == 1
+    printed = json.loads(result.stdout)
+    if route.name == "healthz":
+        assert printed == {"ok": True}
+    elif route.name == "readyz":
+        assert printed == {"ready": True}
+    else:
+        assert printed == ({"lease": route.reply} if route.name == "lease" else route.reply)
+    assert result.exit_code == (6 if route.name == "publish-batch" else 0)
+    assert (
+        cli_transcript(route.command, result, stdin=stdin or None)
+        == snapshot(
+            {
+                "healthz": """\
+$ pachinko-client healthz
+out| {"ok": true}
+exit 0
+""",
+                "readyz": """\
+$ pachinko-client readyz
+out| {"ready": true}
+exit 0
+""",
+                "publish": """\
+$ pachinko-client publish 'a//./é' 'k/ ?' --rank -7
+stdin| b'\\xff\\x00'
+out| {"outcome": "superseded"}
+exit 0
+""",
+                "publish-batch": """\
+$ pachinko-client publish-batch
+stdin| b'{"pocket_key": "a/b", "record_key": "k", "rank": 7, "payload":
+...|  "/wA="}\\n\\r\\n{"pocket_key": "a/b", "record_key": "k", "rank": 7, "payload": "/wA="}'
+out| {"outcomes": ["created", "equal_rank"]}
+exit 6
+""",
+                "pull": """\
+$ pachinko-client pull c/1 --limit 1267650600228229401496703205376
+out| {"outcome": "batch", "lease_id": "0197c2f0-0000-7000-8000-000000000001", "pocket_key":
+...|  "a/b", "expires_at": 9, "records": [{"record_key": "k", "rank": 7, "payload": "/wA="}]}
+exit 0
+""",
+                "lease": """\
+$ pachinko-client lease ..
+out| {"lease": {"lease_id": "0197c2f0-0000-7000-8000-000000000001", "pocket_key": "a/b",
+...|  "expires_at": 9, "records": [{"record_key": "k", "rank": 7, "payload": "/wA=", "mark":
+...|  "nacked"}]}}
+exit 0
+""",
+                "ack": """\
+$ pachinko-client ack 0197c2f0-0000-7000-8000-000000000001 c/1 a/b ''
+out| {"expires_at": 9}
+exit 0
+""",
+                "nack": """\
+$ pachinko-client nack 0197c2f0-0000-7000-8000-000000000001 c/1 a/b ''
+out| {"expires_at": 9}
+exit 0
+""",
+                "renew": """\
+$ pachinko-client renew 0197c2f0-0000-7000-8000-000000000001 c/1
+out| {"expires_at": 0}
+exit 0
+""",
+                "release": """\
+$ pachinko-client release 0197c2f0-0000-7000-8000-000000000001 c/1
+out| {"pocket": "idle", "lease_id": "0197c2f0-0000-7000-8000-000000000001"}
+exit 0
+""",
+            }
+        )[case_name(request)]
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "status", "reply", "printed", "exit_code"),
+    [
+        (
+            "readyz",
+            503,
+            b'{"error": "not_ready", "message": "why"}',
+            {"ready": False, "message": "why"},
+            3,
+        ),
+        ("pull", 200, b'{"outcome": "no_pocket"}', {"outcome": "no_pocket"}, 4),
+        ("pull", 200, b'{"outcome": "nothing_claimed"}', {"outcome": "nothing_claimed"}, 7),
+        ("lease", 204, b"", {"lease": None}, 5),
+        (
+            "publish-batch",
+            200,
+            b'{"outcomes": ["stale", "created"]}',
+            {"outcomes": ["stale", "created"]},
+            0,
+        ),
+    ],
+)
+def test_answer_that_is_data_has_its_own_exit_code(  # noqa: PLR0913 -- one row of a table.
+    *,
+    name: str,
+    status: int,
+    reply: bytes,
+    printed: object,
+    exit_code: int,
+    respx2_router: respx2.MockRouter,
+) -> None:
+    """These are answers, so they go to standard output."""
+    respx2_router.route().respond(status, content=reply)
+
+    result = run(*BY_NAME[name].command, stdin=STDIN.get(name, b""))
+
+    assert (result.exit_code, result.stderr) == (exit_code, "")
+    assert json.loads(result.stdout) == printed
+
+
+@pytest.mark.parametrize(
+    ("code", "status", "_error", "exit_code"), REFUSALS, ids=[row[0] for row in REFUSALS]
+)
+def test_refusal_has_its_own_exit_code(
+    code: str, status: int, _error: str, exit_code: int, respx2_router: respx2.MockRouter
+) -> None:
+    """The service's words are printed as they came; a pull that timed out names its consumer."""
+    respx2_router.route().respond(status, json={"error": code, "message": "why: é"})
+    printed = {"error": code, "status_code": status, "message": "why: é"}
+
+    assert error_of(run("healthz"), exit_code) == printed
+    if code == "request_timeout":
+        assert error_of(run("pull", "c"), 31) == {**printed, "consumer_id": "c"}
+
+
+def test_output_is_utf_8_even_with_a_lone_surrogate(respx2_router: respx2.MockRouter) -> None:
+    """Text that UTF-8 cannot carry is printed as the JSON escape it came in."""
+    respx2_router.route().respond(
+        400, content=b'{"error": "bad_request", "message": "\\ud800 \xc3\xa9"}'
+    )
+
+    result = run("healthz")
+
+    assert error_of(result, 20)["message"] == "\ud800 é"
+    assert "\\ud800 é" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("raised", "error", "exit_code"),
+    [
+        (httpx2.ConnectError("x"), "transport_error", 10),
+        (httpx2.ReadTimeout("x"), "transport_timeout", 11),
+        (httpx2.InvalidURL("x"), "invalid_argument", 2),
+        (KeyError("x"), "internal_error", 1),
+    ],
+)
+def test_failure_has_its_own_exit_code(
+    raised: Exception, error: str, exit_code: int, respx2_router: respx2.MockRouter
+) -> None:
+    """Whatever goes wrong is one JSON object on standard error."""
+    respx2_router.route().side_effect = raised
+
+    printed = error_of(run("healthz"), exit_code)
+
+    assert printed["error"] == error
+    assert printed.keys() == {"error", "message"}
+
+
+def test_protocol_error_has_its_own_exit_code(respx2_router: respx2.MockRouter) -> None:
+    """The status is all that is known of a reply outside the contract."""
+    respx2_router.route().respond(502, content=b"Bad gateway")
+
+    result = run("healthz")
+
+    printed = error_of(result, 12)
+    assert (printed["error"], printed["status_code"]) == ("protocol_error", 502)
+    assert cli_transcript(["healthz"], result) == snapshot("""\
+$ pachinko-client healthz
+err| {"error": "protocol_error", "status_code": 502, "message": "Unexpected HTTP 502 reply: the
+...|  body is not UTF-8 JSON"}
+exit 12
+""")
+
+
+# ------------------------------------------------------------ root options ---
+
+
+@pytest.mark.parametrize(
+    "args", [("healthz",), PUBLISH, ("publish-batch",), ("--base-url", "", "healthz")]
+)
+def test_base_url_is_needed_before_any_input_is_read(args: tuple[str, ...]) -> None:
+    """A missing base URL is reported without waiting on standard input."""
+    if "publish" in args[0]:
+        args = (*args, "--payload-file" if args[0] == "publish" else "--input", "/nonexistent")
+
+    printed = error_of(run(*args, base_url=""), 2)
+
+    assert printed == {
+        "error": "invalid_argument",
+        "message": "Missing --base-url option or PACHINKO_BASE_URL.",
+    }
+
+
+def test_root_options_reach_the_client(respx2_router: respx2.MockRouter) -> None:
+    """The option wins over the variable, and one timeout stands for all phases."""
+    respx2_router.route().respond(200, content=b"ok")
+
+    run("healthz")
+    run("--base-url", "http://option.invalid/x", "--timeout", "60", "healthz")
+
+    first, second = (call.request for call in respx2_router.calls)
+    assert first.extensions["timeout"]["read"] == 35.0  # noqa: PLR2004 -- the default.
+    assert str(second.url) == "http://option.invalid/x/healthz"
+    assert set(second.extensions["timeout"].values()) == {60.0}
+
+
+def test_environment_is_trusted_only_on_request(
+    monkeypatch: pytest.MonkeyPatch, respx2_router: respx2.MockRouter
+) -> None:
+    """A bad proxy setting is an invalid argument with `--trust-env`, and nothing without."""
+    respx2_router.route().respond(200, content=b"ok")
+    monkeypatch.setenv("HTTP_PROXY", "ftp://proxy.invalid")
+
+    assert run("healthz").exit_code == 0
+    assert run("--no-trust-env", "healthz").exit_code == 0
+    assert error_of(run("--trust-env", "healthz"), 2)["error"] == "invalid_argument"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--timeout", "0", "healthz"),
+        ("--base-url", "ftp://h", "healthz"),
+        ("pull", ""),
+        ("pull", "c", "--limit", "-1"),
+        ("renew", "odd", "c"),
+        ("publish", "a", "", "--rank", "1"),
+        ("publish", "a", "k", "--rank", str(2**63)),
+    ],
+)
+def test_bad_argument_sends_nothing(
+    args: tuple[str, ...], respx2_router: respx2.MockRouter
+) -> None:
+    """What the library refuses exits 2 with JSON."""
+    assert error_of(run(*args), 2)["error"] == "invalid_argument"
+    assert respx2_router.calls.call_count == 0
+
+
+# ------------------------------------------------------------------- input ---
+
+
+def test_payload_file_is_sent_byte_for_byte(
+    tmp_path: Path, respx2_router: respx2.MockRouter
+) -> None:
+    """A payload is bytes, not text."""
+    respx2_router.route().respond(200, json={"outcome": "created"})
+    payload = tmp_path / "payload"
+    payload.write_bytes(b"\xff\x00\r\n")
+
+    assert run(*PUBLISH, "--payload-file", str(payload)).exit_code == 0
+
+    assert json.loads(respx2_router.calls.last.request.content)["payload"] == "/wANCg=="
+
+
+@pytest.mark.parametrize(
+    "command",
+    [(*PUBLISH, "--payload-file"), ("publish-batch", "--input")],
+    ids=["publish", "batch"],
+)
+@pytest.mark.parametrize(
+    ("path", "reason"),
+    [
+        ("./no//file", "No such file or directory"),
+        ("", "Is a directory"),
+        ("bad\0path", "embedded null byte"),
+    ],
+    ids=["missing", "directory", "nul"],
+)
+def test_unreadable_file_is_named_as_given(
+    command: tuple[str, ...], path: str, reason: str
+) -> None:
+    """The message has the path as it was typed, and why it cannot be read."""
+    message = error_of(run(*command, path), 2)["message"]
+
+    assert isinstance(message, str)
+    assert repr(path) in message
+    assert reason in message
+
+
+@needs_posix
+@pytest.mark.parametrize("command", [PUBLISH, ("publish-batch",)], ids=["publish", "batch"])
+@pytest.mark.parametrize("state", ["closed", "write-only", "non-blocking"])
+def test_unreadable_standard_input_is_refused(
+    command: tuple[str, ...], state: str, tmp_path: Path
+) -> None:
+    """A closed, unreadable or non-blocking standard input never becomes a cut payload."""
+    args = ("--base-url", "http://127.0.0.1:1", *command)
+    if state == "closed":
+        closing = "import os, sys; os.close(0); os.execv(sys.argv[1], sys.argv[1:])"
+        script = shutil.which("pachinko-client", path=str(Path(sys.executable).parent))
+        assert script is not None
+        result = subprocess.run(
+            [sys.executable, "-c", closing, script, *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    elif state == "write-only":
+        with (tmp_path / "out").open("wb") as stream:
+            result = run_installed(*args, stdin=stream.fileno())
+    else:
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as stream, os.fdopen(writer, "wb"):
+            os.set_blocking(reader, False)
+            os.write(writer, b"part")
+            result = run_installed(*args, stdin=reader)
+            assert stream.read() == b"part"
+
+    assert (result.returncode, result.stdout) == (2, "")
+    printed = json.loads(result.stderr)
+    assert printed["error"] == "invalid_argument"
+    assert "Cannot read '-'" in printed["message"]
+
+
+@needs_posix
+def test_named_pipe_is_read_whole(tmp_path: Path, respx2_router: respx2.MockRouter) -> None:
+    """A blocking pipe is read to its end, across a pause."""
+    respx2_router.route().respond(200, json={"outcome": "created"})
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    write = (
+        "import sys, time; pipe = open(sys.argv[1], 'wb', 0);"
+        "pipe.write(b'a'); time.sleep(0.05); pipe.write(b'b')"
+    )
+
+    with subprocess.Popen([sys.executable, "-c", write, str(pipe)]):
+        assert run(*PUBLISH, "--payload-file", str(pipe)).exit_code == 0
+
+    assert json.loads(respx2_router.calls.last.request.content)["payload"] == "YWI="
+
+
+# ------------------------------------------------------------- batch input ---
+
+
+def test_batch_lines_end_only_at_a_line_feed(respx2_router: respx2.MockRouter) -> None:
+    """Blank lines are skipped, and other line separators belong to the row."""
+    respx2_router.route().respond(200, json={"outcomes": ["created", "created"]})
+    row = ROW.replace(b"a/b", "a\u2028\u0085b".encode()).replace(b", ", b",\r")
+
+    assert run("publish-batch", stdin=b"\n \t\r\n" + row + b"\r\n" + ROW).exit_code == 0
+
+    sent = json.loads(respx2_router.calls.last.request.content)["records"]
+    assert [record["pocket_key"] for record in sent] == ["a\u2028\u0085b", "a/b"]
+
+
+BAD_ROWS = {
+    "utf-8": b'{"pocket_key": "\xff"}',
+    "json": b"{",
+    "bom": b"\xef\xbb\xbf" + ROW,
+    "vertical-tab": b"\x0b",
+    "no-break-space": "\u00a0".encode(),
+    "deep": b"[" * 200_000,
+    "long-integer": ROW.replace(b"7", b"7" * 5000),
+    "constant": ROW.replace(b"7", b"NaN"),
+    "repeated-key": ROW.replace(b"{", b'{"rank": 1, '),
+    "array": b"[1]",
+    "missing-key": b'{"pocket_key": "a"}',
+    "extra-key": ROW.replace(b"{", b'{"new": 1, '),
+    "rank-bool": ROW.replace(b"7", b"true"),
+    "rank-range": ROW.replace(b"7", str(2**63).encode()),
+    "key-type": ROW.replace(b'"k"', b"1"),
+    "empty-key": ROW.replace(b'"k"', b'""'),
+    "surrogate": ROW.replace(b'"k"', b'"\\ud800"'),
+    "payload-type": ROW.replace(b'"/wA="', b"null"),
+    "payload-base64": ROW.replace(b"/wA=", b"/wB="),
+}
+
+
+@pytest.mark.parametrize("name", BAD_ROWS)
+def test_first_bad_row_is_named_and_nothing_is_sent(
+    name: str, respx2_router: respx2.MockRouter, request: pytest.FixtureRequest
+) -> None:
+    """The message counts blank lines, and does not depend on the Python version."""
+    result = run("publish-batch", stdin=b"\n".join([ROW, b"", BAD_ROWS[name], b"\xff"]))
+
+    printed = error_of(result, 2)
+    message = printed["message"]
+    assert isinstance(message, str)
+    assert printed["error"] == "invalid_argument"
+    assert message.startswith("Line 3: ")
+    assert name != "repeated-key" or "'rank'" in message
+    assert respx2_router.calls.call_count == 0
     expected = snapshot(
         {
-            "--version": """\
-$ pachinko-client --version
-out| pachinko-client <version>
-exit 0
-""",
-            "version": """\
-$ pachinko-client version
-out| pachinko-client <version>
-exit 0
-""",
+            "utf-8": "Line 3: not valid UTF-8.",
+            "json": "Line 3: not valid JSON.",
+            "bom": "Line 3: not valid JSON.",
+            "vertical-tab": "Line 3: not valid JSON.",
+            "no-break-space": "Line 3: not valid JSON.",
+            "deep": "Line 3: not valid JSON.",
+            "long-integer": "Line 3: not valid JSON.",
+            "constant": "Line 3: NaN is not JSON.",
+            "repeated-key": "Line 3: repeated key 'rank'.",
+            "array": "Line 3: expected a JSON object.",
+            "missing-key": "Line 3: expected exactly pocket_key, record_key, rank and payload.",
+            "extra-key": "Line 3: expected exactly pocket_key, record_key, rank and payload.",
+            "rank-bool": "Line 3: rank must be int, not bool.",
+            "rank-range": "Line 3: rank must fit a signed 64-bit integer.",
+            "key-type": "Line 3: record_key must be str, not int.",
+            "empty-key": "Line 3: record_key must not be empty.",
+            "surrogate": "Line 3: record_key must be valid UTF-8 without lone surrogates.",
+            "payload-type": "Line 3: payload must be str, not NoneType.",
+            "payload-base64": "Line 3: payload is not canonical base64.",
         }
     )
-    replace = {importlib.metadata.version("pachinko-client"): "<version>"}
-    assert cli_transcript(args, result, replace=replace) == expected[args[0]]
+    assert message == expected[case_name(request)]
 
 
-def _has_help_token(text: str, token: str) -> bool:
-    """Return True iff `token` appears in `text` as a whole token (not inside another word)."""
-    return re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", text) is not None
+@pytest.mark.parametrize("stdin", [b"", b"\n \t\r\n"])
+def test_batch_without_rows_is_refused(stdin: bytes) -> None:
+    """There is nothing to send."""
+    assert error_of(run("publish-batch", stdin=stdin), 2)["error"] == "invalid_argument"
 
 
-def _has_command_row(text: str, command: str) -> bool:
-    """Return True iff `command` starts a row of a Rich panel.
-
-    In the root help only the Commands panel can match, because option rows start with `--`.
-    """
-    return re.search(rf"^│ {re.escape(command)}(?!\S)", text, re.MULTILINE) is not None
+# -------------------------------------------------------- help and version ---
 
 
-def test_help_lists_version_option_and_command() -> None:
-    """`--help` prints usage naming shared options, version, and shipped commands, and exits 0."""
-    result = runner().invoke(app, ["--help"], prog_name="pachinko-client")
+@pytest.mark.parametrize("arg", ["--version", "version"])
+def test_version_needs_no_base_url_and_no_colour(arg: str) -> None:
+    """The version is plain text wherever it is printed."""
+    result = run_installed(arg, env={"FORCE_COLOR": "1"})
 
-    assert result.exit_code == 0, result.output
-    assert "Usage: pachinko-client [OPTIONS] COMMAND [ARGS]..." in result.stdout
-    for token in (
+    assert (result.returncode, result.stdout) == (0, f"pachinko-client {VERSION}\n")
+    assert result.stderr == ""
+
+
+def test_module_runs_like_the_script() -> None:
+    """`python -m pachinko_client` is the same command."""
+    command = [sys.executable, "-I", "-m", "pachinko_client", "--version"]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+
+    assert (result.returncode, result.stdout) == (0, f"pachinko-client {VERSION}\n")
+
+
+@pytest.mark.parametrize(("args", "exit_code"), [((), 2), (("--help",), 0)])
+def test_help_lists_every_option_and_command(args: tuple[str, ...], exit_code: int) -> None:
+    """With no arguments the help is printed too."""
+    result = run(*args)
+
+    assert (result.exit_code, result.stderr) == (exit_code, "")
+    assert "Usage: pachinko-client" in result.stdout
+    for option in (
         "--version",
+        "--help",
         "--base-url",
         "--timeout",
         "--trust-env",
         "--no-trust-env",
-        "Print the version.",
     ):
-        assert _has_help_token(result.stdout, token), f"missing whole token {token!r}"
-    for command in (
-        "healthz",
-        "publish",
-        "publish-batch",
-        "readyz",
-        "pull",
-        "lease",
-        "ack",
-        "nack",
-        "renew",
-        "release",
-    ):
-        assert _has_command_row(result.stdout, command), f"missing command row {command!r}"
-    assert result.stderr == ""
-    assert cli_transcript(["--help"], result) == snapshot("""\
+        assert option in result.stdout
+    for command in ("version", *BY_NAME):
+        assert re.search(rf"^│ {command} ", result.stdout, re.MULTILINE), command
+    if args:
+        assert cli_transcript(args, result) == snapshot("""\
 $ pachinko-client --help
 out|
 out|  Usage: pachinko-client [OPTIONS] COMMAND [ARGS]...
@@ -119,320 +561,188 @@ out|  Pure-Python client CLI for the pachinko work queue.
 out|
 out| ╭─ Options ────────────────────────────────────────────────────────────────────────────╮
 out| │ --version                        <bool>   Print the version and exit.                │
-out| │ --base-url                       <str>    Base URL of the pachinko service (or set   │
-out| │                                           PACHINKO_BASE_URL).                        │
+out| │ --base-url                       <str>    Base URL of the pachinko service.          │
 out| │                                           [env var: PACHINKO_BASE_URL]               │
-out| │ --timeout                        <float>  Uniform timeout in seconds for all HTTP    │
-out| │                                           phases.                                    │
-out| │ --trust-env    --no-trust-env    <bool>   Respect HTTP(S)_PROXY and related          │
-out| │                                           environment variables.                     │
+out| │ --timeout                        <float>  Seconds allowed for each phase of a        │
+out| │                                           request, a whole upload included. By       │
+out| │                                           default 35 to read, 10 to write, and 5 to  │
+out| │                                           connect.                                   │
+out| │ --trust-env    --no-trust-env    <bool>   Honour proxy and certificate environment   │
+out| │                                           variables.                                 │
 out| │                                           [default: no-trust-env]                    │
 out| │ --help                           <bool>   Show this message and exit.                │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 out| ╭─ Commands ───────────────────────────────────────────────────────────────────────────╮
 out| │ version        Print the version.                                                    │
-out| │ healthz        Check whether the pachinko service process is alive.                  │
-out| │ readyz         Check whether the pachinko service is ready to serve requests.        │
-out| │ publish        Publish one record to a pocket.                                       │
-out| │ publish-batch  Publish many records from JSON Lines input.                           │
-out| │ pull           Pull a batch of records for a consumer.                               │
-out| │ lease          Read a consumer's active lease without extending it.                  │
-out| │ ack            Ack a held record.                                                    │
-out| │ nack           Nack a held record.                                                   │
-out| │ renew          Extend a consumer's active lease.                                     │
-out| │ release        Release a consumer's active lease and reconcile its held records.     │
+out| │ healthz        Check that the service process is alive.                              │
+out| │ readyz         Ask whether the service takes requests. Exits 3 if it does not.       │
+out| │ publish        Publish one record.                                                   │
+out| │ publish-batch  Publish many records. Exits 6 if any row has an equal rank.           │
+out| │ pull           Take records under the consumer's lease.                              │
+out| │ lease          Read the consumer's active lease, without extending it. Exits 5 if it │
+out| │                has none.                                                             │
+out| │ ack            Mark a held record as done.                                           │
+out| │ nack           Mark a held record as not done.                                       │
+out| │ renew          Extend a lease.                                                       │
+out| │ release        End a lease and settle what it held.                                  │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
 out|
 exit 0
 """)
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
-        "healthz",
-        "readyz",
-        "publish",
-        "publish-batch",
-        "pull",
-        "lease",
-        "ack",
-        "nack",
-        "renew",
-        "release",
-    ],
-)
-def test_command_row_check_catches_any_missing_route_command(command: str) -> None:
-    """Dropping any route command's row from real `--help` causes `_has_command_row` to fail."""
-    result = runner().invoke(app, ["--help"], prog_name="pachinko-client")
-    assert result.exit_code == 0, result.output
-    lines = result.stdout.splitlines(keepends=True)
-    row_pattern = re.compile(rf"^│ {re.escape(command)}(?!\S)")
-    kept = [line for line in lines if not row_pattern.match(line)]
-    assert len(kept) == len(lines) - 1, f"expected one help row for {command!r}"
-    without_command = "".join(kept)
-    assert not _has_command_row(without_command, command)
+@pytest.mark.parametrize("command", ["publish", "publish-batch", "pull", "ack"])
+def test_command_help(command: str) -> None:
+    """The help of the commands with something to warn about."""
+    result = run(command, "--help")
 
-
-def test_command_row_check_ignores_command_name_in_other_summary() -> None:
-    """A command name only in another command's summary does not satisfy `_has_command_row`."""
-    help_text = (
-        "╭─ Commands ──────────────────────────────────────────────────────────────────╮\n"
-        "│ renew          Extend a consumer's active lease.                            │\n"
-        "│ release        Release a consumer's active lease and reconcile its records. │\n"
-        "│ publish-batch  Publish multiple records to a pocket.                        │\n"
-        "╰─────────────────────────────────────────────────────────────────────────────╯\n"
-    )
-    assert _has_help_token(help_text, "lease")
-    assert not _has_command_row(help_text, "lease")
-    assert not _has_command_row(help_text, "publish")
-    assert _has_command_row(help_text, "renew")
-    assert _has_command_row(help_text, "release")
-    assert _has_command_row(help_text, "publish-batch")
-
-
-def test_no_arguments_prints_help_and_exits_2() -> None:
-    """Bare `pachinko-client` prints help naming shared options and shipped commands, exits 2."""
-    result = runner().invoke(app, [], prog_name="pachinko-client")
-
-    assert result.exit_code == USAGE_ERROR, result.output
-    assert "Usage: pachinko-client [OPTIONS] COMMAND [ARGS]..." in result.stdout
-    for token in (
-        "--base-url",
-        "--timeout",
-        "--trust-env",
-    ):
-        assert _has_help_token(result.stdout, token), f"missing whole token {token!r}"
-    for command in (
-        "healthz",
-        "publish",
-        "publish-batch",
-        "readyz",
-        "pull",
-        "lease",
-        "ack",
-        "nack",
-        "renew",
-        "release",
-    ):
-        assert _has_command_row(result.stdout, command), f"missing command row {command!r}"
-    assert result.stderr == ""
-    assert cli_transcript([], result) == snapshot("""\
-$ pachinko-client
+    assert result.exit_code == 0
+    assert "Usage: pachinko-client " + command in result.stdout
+    assert (
+        cli_transcript([command, "--help"], result)
+        == snapshot(
+            {
+                "publish": """\
+$ pachinko-client publish --help
 out|
-out|  Usage: pachinko-client [OPTIONS] COMMAND [ARGS]...
+out|  Usage: pachinko-client publish [OPTIONS] {POCKET_KEY} {RECORD_KEY}
 out|
-out|  Pure-Python client CLI for the pachinko work queue.
+out|  Publish one record.
+out|
+out|  For a large payload on a slow link, raise the time allowed for the upload before the
+out|  command:
+out|  `pachinko-client --timeout 60 publish ...`.
+out|
+out| ╭─ Arguments ──────────────────────────────────────────────────────────────────────────╮
+out| │ *    POCKET_KEY      <str>  Pocket key. [required]                                   │
+out| │ *    RECORD_KEY      <str>  Record key in the pocket. [required]                     │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out| ╭─ Options ────────────────────────────────────────────────────────────────────────────╮
+out| │ *  --rank                INT     Signed 64-bit rank. [required]                      │
+out| │    --payload-file        PATH    File holding the payload, or - for stdin.           │
+out| │                                  [default: -]                                        │
+out| │    --help                <bool>  Show this message and exit.                         │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out|
+exit 0
+""",
+                "publish-batch": """\
+$ pachinko-client publish-batch --help
+out|
+out|  Usage: pachinko-client publish-batch [OPTIONS]
+out|
+out|  Publish many records. Exits 6 if any row has an equal rank.
+out|
+out|  Each line is an object with exactly `pocket_key`, `record_key`, `rank` and `payload`
+out|  (base64).
+out|  For a large batch on a slow link, raise the time allowed for the upload before the
+out|  command:
+out|  `pachinko-client --timeout 60 publish-batch ...`.
 out|
 out| ╭─ Options ────────────────────────────────────────────────────────────────────────────╮
-out| │ --version                        <bool>   Print the version and exit.                │
-out| │ --base-url                       <str>    Base URL of the pachinko service (or set   │
-out| │                                           PACHINKO_BASE_URL).                        │
-out| │                                           [env var: PACHINKO_BASE_URL]               │
-out| │ --timeout                        <float>  Uniform timeout in seconds for all HTTP    │
-out| │                                           phases.                                    │
-out| │ --trust-env    --no-trust-env    <bool>   Respect HTTP(S)_PROXY and related          │
-out| │                                           environment variables.                     │
-out| │                                           [default: no-trust-env]                    │
-out| │ --help                           <bool>   Show this message and exit.                │
+out| │ --input        PATH    JSON Lines file, or - for stdin. [default: -]                 │
+out| │ --help         <bool>  Show this message and exit.                                   │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
-out| ╭─ Commands ───────────────────────────────────────────────────────────────────────────╮
-out| │ version        Print the version.                                                    │
-out| │ healthz        Check whether the pachinko service process is alive.                  │
-out| │ readyz         Check whether the pachinko service is ready to serve requests.        │
-out| │ publish        Publish one record to a pocket.                                       │
-out| │ publish-batch  Publish many records from JSON Lines input.                           │
-out| │ pull           Pull a batch of records for a consumer.                               │
-out| │ lease          Read a consumer's active lease without extending it.                  │
-out| │ ack            Ack a held record.                                                    │
-out| │ nack           Nack a held record.                                                   │
-out| │ renew          Extend a consumer's active lease.                                     │
-out| │ release        Release a consumer's active lease and reconcile its held records.     │
+out|
+exit 0
+""",
+                "pull": """\
+$ pachinko-client pull --help
+out|
+out|  Usage: pachinko-client pull [OPTIONS] {CONSUMER_ID}
+out|
+out|  Take records under the consumer's lease.
+out|
+out|  Exits 4 if no pocket is queued, and 7 if `--limit 0` found no lease to extend. After a
+out|  timeout
+out|  or a transport or protocol error, run `lease` before pulling again: the pull may have
+out|  worked.
+out|
+out| ╭─ Arguments ──────────────────────────────────────────────────────────────────────────╮
+out| │ *    CONSUMER_ID      <str>  Consumer id. [required]                                 │
 out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
-exit 2
-""")
-
-
-def test_unknown_command_reports_usage_error() -> None:
-    """An unknown command exits 2 and reports the error on stderr."""
-    result = runner().invoke(app, ["no-such-command"], prog_name="pachinko-client")
-
-    assert result.exit_code == USAGE_ERROR, result.output
-    assert "No such command 'no-such-command'." in result.stderr
-    assert result.stdout == ""
-    assert cli_transcript(["no-such-command"], result) == snapshot("""\
-$ pachinko-client no-such-command
-err| Usage: pachinko-client [OPTIONS] COMMAND [ARGS]...
-err| Try 'pachinko-client --help' for help.
-err| ╭─ Error ──────────────────────────────────────────────────────────────────────────────╮
-err| │ No such command 'no-such-command'.                                                   │
-err| ╰──────────────────────────────────────────────────────────────────────────────────────╯
-exit 2
-""")
-
-
-def run_cli(command: list[str]) -> subprocess.CompletedProcess[str]:
-    """Run a CLI invocation out of process without a shell, forcing plain output."""
-    env = os.environ.copy()
-    for var in ("GITHUB_ACTIONS", "FORCE_COLOR", "PY_COLORS", "CLICOLOR_FORCE"):
-        env.pop(var, None)
-    env.update(
-        {
-            "NO_COLOR": "1",
-            "_TYPER_FORCE_DISABLE_TERMINAL": "1",
-            "COLUMNS": "200",
-            "TERMINAL_WIDTH": "200",
-        }
-    )
-    return subprocess.run(
-        command,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+out| ╭─ Options ────────────────────────────────────────────────────────────────────────────╮
+out| │ --limit        INT     Most records to take. [default: 1]                            │
+out| │ --help         <bool>  Show this message and exit.                                   │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out|
+exit 0
+""",
+                "ack": """\
+$ pachinko-client ack --help
+out|
+out|  Usage: pachinko-client ack [OPTIONS] {LEASE_ID} {CONSUMER_ID} {POCKET_KEY}
+out|                             {RECORD_KEY}
+out|
+out|  Mark a held record as done.
+out|
+out|  Put `--` before the arguments if one of them starts with `-`.
+out|
+out| ╭─ Arguments ──────────────────────────────────────────────────────────────────────────╮
+out| │ *    LEASE_ID         <str>  Id of an active lease. [required]                       │
+out| │ *    CONSUMER_ID      <str>  Consumer id. [required]                                 │
+out| │ *    POCKET_KEY       <str>  Pocket key. [required]                                  │
+out| │ *    RECORD_KEY       <str>  Record key in the pocket. [required]                    │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out| ╭─ Options ────────────────────────────────────────────────────────────────────────────╮
+out| │ --help        <bool>  Show this message and exit.                                    │
+out| ╰──────────────────────────────────────────────────────────────────────────────────────╯
+out|
+exit 0
+""",
+            }
+        )[command]
     )
 
 
-def test_installed_console_script_version_and_help() -> None:
-    """The installed `pachinko-client` console script handles `--version` and `--help`."""
-    script = shutil.which("pachinko-client", path=str(Path(sys.executable).parent))
-    assert script is not None, f"no pachinko-client console script beside {sys.executable}"
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("no-such-command",),
+        ("publish", "a", "k"),
+        ("healthz", "x"),
+        *(("pull", "c", "--limit", text) for text in ("x", "1.0", "1_0", " 1 ", "٣")),
+        *(("publish", "a", "k", "--rank", text) for text in ("1.0", "1_000", "", "9" * 5000)),
+    ],
+)
+def test_usage_error_is_typers_own(args: tuple[str, ...]) -> None:
+    """A command line that does not parse exits 2 with text, not JSON."""
+    result = run(*args)
 
-    version_result = run_cli([script, "--version"])
-    assert version_result.returncode == 0, version_result.stderr
-    assert version_result.stdout == version_line()
-
-    help_result = run_cli([script, "--help"])
-    assert help_result.returncode == 0, help_result.stderr
-    assert "--version" in help_result.stdout
-
-
-def test_python_m_pachinko_client_prints_version() -> None:
-    """`python -I -m pachinko_client --version` prints the version line."""
-    result = run_cli([sys.executable, "-I", "-m", "pachinko_client", "--version"])
-
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == version_line()
-
-
-def test_run_cli_forces_plain_help_under_ci_color_env(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Out-of-process `--help` stays plain text even when CI color env vars are set."""
-    monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    monkeypatch.setenv("FORCE_COLOR", "1")
-    monkeypatch.setenv("PY_COLORS", "1")
-    script = shutil.which("pachinko-client", path=str(Path(sys.executable).parent))
-    assert script is not None, f"no pachinko-client console script beside {sys.executable}"
-
-    result = run_cli([script, "--help"])
-
-    assert result.returncode == 0, result.stderr
-    assert "\x1b[" not in result.stdout
-    assert "--version" in result.stdout
-
-
-ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
-
-
-def _run_installed_with_raw_env(
-    args: list[str],
-    *,
-    extra_env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    """Run installed `pachinko-client` without stripping or suppressing terminal colour vars."""
-    script = shutil.which("pachinko-client", path=str(Path(sys.executable).parent))
-    assert script is not None, f"no pachinko-client console script beside {sys.executable}"
-
-    env = os.environ.copy()
-    for var in (
-        "GITHUB_ACTIONS",
-        "FORCE_COLOR",
-        "PY_COLORS",
-        "CLICOLOR",
-        "CLICOLOR_FORCE",
-        "NO_COLOR",
-        "_TYPER_FORCE_DISABLE_TERMINAL",
-    ):
-        env.pop(var, None)
-    env.update({"COLUMNS": "200", "TERMINAL_WIDTH": "200"})
-    if extra_env is not None:
-        env.update(extra_env)
-    return subprocess.run([script, *args], env=env, capture_output=True, text=True, check=False)
+    assert (result.exit_code, result.stdout) == (2, "")
+    assert "Usage: pachinko-client" in result.stderr
+    if args == ("no-such-command",):
+        assert "No such command 'no-such-command'." in result.stderr
 
 
 @pytest.mark.parametrize(
-    ("env_name", "env_value"),
+    ("env", "coloured"),
     [
-        ("FORCE_COLOR", "1"),
-        ("PY_COLORS", "1"),
-        ("GITHUB_ACTIONS", "true"),
+        ({}, False),
+        ({"NO_COLOR": "1"}, False),
+        ({"FORCE_COLOR": "1", "_TYPER_FORCE_DISABLE_TERMINAL": "1"}, False),
+        ({"FORCE_COLOR": "1"}, True),
+        ({"PY_COLORS": "1"}, True),
+        ({"GITHUB_ACTIONS": "true"}, True),
     ],
 )
-def test_installed_help_and_errors_emit_ansi_with_expected_content_under_color_env(
-    env_name: str,
-    env_value: str,
+def test_help_and_errors_follow_the_colour_settings(
+    env: dict[str, str], *, coloured: bool
 ) -> None:
-    """Under color env vars, help/error emit ANSI with full content while version stays plain."""
-    extra = {env_name: env_value}
+    """Colour is for terminals and for who asks for it."""
+    helped, failed = run_installed("--help", env=env), run_installed("no-such-command", env=env)
 
-    help_proc = _run_installed_with_raw_env(["--help"], extra_env=extra)
-    assert help_proc.returncode == 0, help_proc.stderr
-    assert help_proc.stderr == ""
-    assert "\x1b[" in help_proc.stdout
-    plain_help = ANSI_ESCAPE_RE.sub("", help_proc.stdout)
-    assert len(plain_help.splitlines()) > 1
-    for expected in ("Usage: pachinko-client", "--version", "--help", "version"):
-        assert expected in plain_help
-
-    bare_proc = _run_installed_with_raw_env([], extra_env=extra)
-    assert bare_proc.returncode == USAGE_ERROR, bare_proc.stderr
-    assert bare_proc.stderr == ""
-    assert "\x1b[" in bare_proc.stdout
-    plain_bare = ANSI_ESCAPE_RE.sub("", bare_proc.stdout)
-    assert len(plain_bare.splitlines()) > 1
-    for expected in ("Usage: pachinko-client", "--version", "--help", "version"):
-        assert expected in plain_bare
-
-    for ver_args in (["--version"], ["version"]):
-        ver_proc = _run_installed_with_raw_env(ver_args, extra_env=extra)
-        assert ver_proc.returncode == 0, ver_proc.stderr
-        assert ver_proc.stderr == ""
-        assert "\x1b[" not in ver_proc.stdout
-        assert ver_proc.stdout == version_line()
-
-    unknown_proc = _run_installed_with_raw_env(["no-such-command"], extra_env=extra)
-    assert unknown_proc.returncode == USAGE_ERROR
-    assert unknown_proc.stdout == ""
-    assert "\x1b[" in unknown_proc.stderr
-    plain_err = ANSI_ESCAPE_RE.sub("", unknown_proc.stderr)
-    assert "Usage: pachinko-client" in plain_err
-    assert "No such command 'no-such-command'." in plain_err
+    assert (helped.returncode, helped.stderr) == (0, "")
+    assert (failed.returncode, failed.stdout) == (2, "")
+    for text in (helped.stdout, failed.stderr):
+        assert ("\x1b[" in text) is coloured
+        assert "Usage: pachinko-client" in re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 
-@pytest.mark.parametrize(
-    "extra_env",
-    [
-        None,
-        {"NO_COLOR": "1"},
-        {"FORCE_COLOR": "1", "_TYPER_FORCE_DISABLE_TERMINAL": "1"},
-    ],
-)
-def test_installed_help_and_errors_are_plain_when_colour_disabled(
-    extra_env: dict[str, str] | None,
-) -> None:
-    """Non-TTY clean runs and colour opt-out vars emit plain multi-line help and error text."""
-    help_proc = _run_installed_with_raw_env(["--help"], extra_env=extra_env)
-    assert help_proc.returncode == 0, help_proc.stderr
-    assert help_proc.stderr == ""
-    assert "\x1b[" not in help_proc.stdout
-    assert len(help_proc.stdout.splitlines()) > 1
-    for expected in ("Usage: pachinko-client", "--version", "--help", "version"):
-        assert expected in help_proc.stdout
+def test_values_that_start_with_a_dash_follow_two(respx2_router: respx2.MockRouter) -> None:
+    """`--` ends the options."""
+    respx2_router.route().respond(200, json={"expires_at": 1})
 
-    unknown_proc = _run_installed_with_raw_env(["no-such-command"], extra_env=extra_env)
-    assert unknown_proc.returncode == USAGE_ERROR
-    assert unknown_proc.stdout == ""
-    assert "\x1b[" not in unknown_proc.stderr
-    assert "Usage: pachinko-client" in unknown_proc.stderr
-    assert "No such command 'no-such-command'." in unknown_proc.stderr
+    assert run("ack", "--", LEASE_ID, "-c", "-a", "-k").exit_code == 0
+
+    assert json.loads(respx2_router.calls.last.request.content)["record_key"] == "-k"

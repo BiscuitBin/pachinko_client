@@ -1,10 +1,12 @@
 # Copyright 2026 Steven Cutting
 # SPDX-License-Identifier: Apache-2.0
-"""Shared pytest fixtures for HTTP harnesses and structured-concurrency enforcement."""
+"""Shared pytest fixtures for the service, HTTP fakes, and structured-concurrency enforcement."""
 
 import functools
 import gc
 import inspect
+import os
+import subprocess
 import sys
 import warnings
 from collections import Counter
@@ -17,11 +19,6 @@ import anyio.lowlevel
 import pytest
 import respx2
 
-from pact_harness import PactHarness, managed_pact_harness
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-PACTS_DIR = REPO_ROOT / "pacts"
-_CALL_PASSED_KEY: pytest.StashKey[bool] = pytest.StashKey()
 _ACTUAL_BACKEND_KEY: pytest.StashKey[str] = pytest.StashKey()
 
 EXPECTED_BACKENDS: frozenset[str] = frozenset({"asyncio", "trio"})
@@ -33,6 +30,8 @@ _BACKEND_CLASS_NAMES: dict[str, str] = {
     "AsyncIOBackend": "asyncio",
     "TrioBackend": "trio",
 }
+
+INSTALLED_SERVICE = Path(__file__).resolve().parent.parent / ".tools" / "bin" / "pachinko"
 
 AsyncFuncKey = tuple[str, str, int]
 ParamRowKey = tuple[tuple[str, int], ...]
@@ -278,14 +277,12 @@ def pytest_runtest_makereport(
     item: pytest.Item,
     call: pytest.CallInfo[None],
 ) -> Generator[None, pytest.TestReport, pytest.TestReport]:
-    """Record call outcome for Pact publishing and executed backend for async tests."""
+    """Record the backend each async test really ran on."""
     report = yield
-    if call.when == "call":
-        item.stash[_CALL_PASSED_KEY] = report.passed and not hasattr(report, "wasxfail")
-        if _is_async_test_item(item) and not report.skipped:
-            actual_backend = item.stash.get(_ACTUAL_BACKEND_KEY, None)
-            if actual_backend is not None:
-                _state(item.session).items_executed[id(item)] = actual_backend
+    if call.when == "call" and _is_async_test_item(item) and not report.skipped:
+        actual_backend = item.stash.get(_ACTUAL_BACKEND_KEY, None)
+        if actual_backend is not None:
+            _state(item.session).items_executed[id(item)] = actual_backend
     return report
 
 
@@ -327,27 +324,49 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
-@pytest.fixture(scope="session")
-def pacts_dir() -> Path:
-    """Prepare the gitignored pacts directory once per test session."""
-    PACTS_DIR.mkdir(parents=True, exist_ok=True)
-    for stale_file in PACTS_DIR.glob("*.json"):
-        stale_file.unlink()
-    return PACTS_DIR
-
-
-@pytest.fixture
-def pact_server(pacts_dir: Path, request: pytest.FixtureRequest) -> Iterator[PactHarness]:
-    """Provide a per-test Pact contract harness that manages the mock server."""
-    with managed_pact_harness(
-        pacts_dir,
-        should_publish=lambda: request.node.stash.get(_CALL_PASSED_KEY, False),
-    ) as harness:
-        yield harness
-
-
 @pytest.fixture
 def respx2_router() -> Iterator[respx2.MockRouter]:
     """Provide an isolated respx2 router asserting every route is called and matched."""
     with respx2.MockRouter(assert_all_called=True, assert_all_mocked=True) as router:
         yield router
+
+
+def service_binary() -> str:
+    """Return the `pachinko` binary to test against, and fail the test when there is none."""
+    binary = Path(os.environ.get("PACHINKO_BIN") or INSTALLED_SERVICE)
+    if not os.access(binary, os.X_OK) or binary.is_dir():
+        pytest.fail(
+            f"no pachinko binary at {binary}: run `just install-service`, or set PACHINKO_BIN"
+        )
+    return str(binary)
+
+
+@pytest.fixture
+def start_service() -> Iterator[Callable[..., str]]:
+    """Return a function that starts a real, empty service with the given flags.
+
+    It answers the service's base URL. Every service started is stopped when the test ends.
+    """
+    services: list[subprocess.Popen[str]] = []
+
+    def start(*flags: str) -> str:
+        command = [service_binary(), "serve", "--listen", "127.0.0.1:0", *flags]
+        service = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+        services.append(service)
+        assert service.stdout is not None
+        line = service.stdout.readline()
+        assert line.startswith("listening on "), f"{command} did not start: {line!r}"
+        return f"http://{line.removeprefix('listening on ').strip()}"
+
+    try:
+        yield start
+    finally:
+        for service in services:
+            service.kill()
+            service.communicate()
+
+
+@pytest.fixture
+def service_url(start_service: Callable[..., str]) -> str:
+    """Start a service with its default settings and return its base URL."""
+    return start_service()

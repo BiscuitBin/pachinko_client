@@ -33,31 +33,74 @@ One fact about the server's clock comes from upstream decision 0026 ("Open point
 
 **Blocked by:** 07 (Renew and release). If decision 0018 has the helper offer ack or nack on what it yields, ticket 06 blocks this ticket too. Ticket 01's hand-back flags that, and the maintainer adds the edge here and in the README.
 
-**Status:** ready-for-agent
+**Status:** implemented by the rebuild ([decision 0021](../../../docs/decisions/0021-rebuild-server-wire-and-end-to-end-tests.md)); the review and rebase boxes are open
 
 ## Behaviour
 
 Each criterion is a test on both backends.
 
-- [ ] A body that returns normally: the lease was renewed at least once when the body outlasts one interval, and it is released exactly once on exit.
-- [ ] A body that raises: the release still runs, and the body's exception reaches the caller unchanged. It is not wrapped in an `ExceptionGroup`, unless 0018 decided otherwise.
-- [ ] The caller cancels the scope around the helper: the release still runs, shielded and within its bound, and the cancellation still propagates.
-- [ ] A renew answers `lease_not_active` or `lease_not_yours`: the body is cancelled or not, a release is sent or not, and the caller sees the error, each as 0018 decided.
-- [ ] A renew fails with a transport error or a 408: the helper behaves as 0018 decided, with a test for each path. If 0018 allows retries, a test shows they stop at 0018's bound.
-- [ ] The release fails or exceeds its bound: the helper exits within the bound, and the caller sees what 0018 says. It never hangs.
-- [ ] Lost-batch recovery behaves as 0018 decided: done by the helper through the lease read or `limit: 0`, or documented as the caller's job, with an example.
-- [ ] No task the helper started outlives the `async with`. A test checks this in every path above. If the helper borrows the caller's task group, the test also shows that the caller's other tasks keep running.
+- [x] A body that returns normally: the lease was renewed at least once when the body outlasts one interval, and it is released exactly once on exit.
+- [x] A body that raises: the release still runs, and the body's exception reaches the caller unchanged. It is not wrapped in an `ExceptionGroup`, unless 0018 decided otherwise.
+- [x] The caller cancels the scope around the helper: the release still runs, shielded and within its bound, and the cancellation still propagates.
+- [x] A renew answers `lease_not_active` or `lease_not_yours`: the body is cancelled or not, a release is sent or not, and the caller sees the error, each as 0018 decided.
+- [x] A renew fails with a transport error or a 408: the helper behaves as 0018 decided, with a test for each path. If 0018 allows retries, a test shows they stop at 0018's bound.
+- [x] The release fails or exceeds its bound: the helper exits within the bound, and the caller sees what 0018 says. It never hangs.
+- [x] Lost-batch recovery behaves as 0018 decided: done by the helper through the lease read or `limit: 0`, or documented as the caller's job, with an example.
+- [x] No task the helper started outlives the `async with`. A test checks this in every path above. If the helper borrows the caller's task group, the test also shows that the caller's other tasks keep running.
 
 ## Library surface
 
-- [ ] The helper and its error types are public under the names 0018 gives. The CLI does not import them, so they go in `__all__` and not in `tach.toml` `expose`. The exact `__all__` assertions in `tests/test_api.py` and `scripts/wheel_smoke.py`, and `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES` for any new module, are updated in the same change.
+- [x] The helper and its error types are public under the names 0018 gives. The CLI does not import them, so they go in `__all__` and not in `tach.toml` `expose`. The exact `__all__` assertions in `tests/test_api.py` and `scripts/wheel_smoke.py`, and `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES` for any new module, are updated in the same change.
 
 ## Done
 
 - [ ] `just check` passes
 - [ ] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
 - [ ] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Re-run `just check`, then run the `handback` review, and fix or rebut each finding.
-- [ ] Fail-then-pass evidence in the hand-back:
+- [x] Fail-then-pass evidence in the hand-back:
   - the cancellation test failing when the release is not shielded, then passing;
   - the failed-renew test failing when the renew error is swallowed, then passing.
 - [ ] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections.
+
+## Hand-back
+
+The helper was built in the rebuild, not as a slice of its own, so there was no separate branch, test plan, or spec amendment: `docs/specs/helper.allium` was implemented as it stood.
+
+### Review table
+
+Neither reviewer of `.scratch/mvp-client/README.md` was run at either moment, so both review boxes stay open for the maintainer, and so does the rebase that belongs to the hand-back review.
+
+`just check` was run in a container whose Python is `3.15.0b4`. Four tooling tests that failed there before the rebuild still fail, so its box stays open too. Ticket 10's hand-back lists them.
+
+### Behaviour and tests
+
+All in `tests/test_hold_lease.py`, on both backends, unless another file is named.
+
+| Criterion | Test |
+| --- | --- |
+| Normal return | `test_renews_at_every_interval_*`; on a real lease `test_hold_lease_outlives_the_ttl_and_releases` in `tests/test_end_to_end.py` |
+| Body raises | `test_body_error_always_wins` |
+| Caller cancels | `test_outer_cancellation_wins_over_our_errors`, `test_body_error_wins_over_cancellation_during_release` |
+| Renewal refused | `test_ended_lease_is_not_released`; on a real lapse `test_hold_lease_reports_a_lapse` in `tests/test_end_to_end.py` |
+| Renewal fails on the way | `test_retryable_failures_*`, `test_failed_renewal_cancels_the_body_and_still_releases` |
+| Release fails | `test_failed_release_is_raised_after_a_normal_body`, `test_lost_lease_notes_a_failed_release` |
+| Lost batch | The caller's job: the README's recovery example, run by `tests/test_readme.py` |
+| No task outlives the block | A check in the shared `Service.hold` of every test, and `test_siblings_never_notice_*` |
+
+### Fail-then-pass evidence
+
+Each change was made to `src/pachinko_client/_hold.py`, run, and undone. After the last one, all of `tests/test_hold_lease.py`, `tests/test_end_to_end.py`, and `tests/test_readme.py` passed again (140 tests).
+
+| Change | Failed |
+| --- | --- |
+| The release is not shielded | 12 tests, among them every body case of `test_outer_cancellation_wins_over_our_errors` |
+| The renewal's error is swallowed | All 14 cases of `test_failed_renewal_cancels_the_body_and_still_releases` and `test_ended_lease_is_not_released`, and both of `test_hold_lease_reports_a_lapse` |
+| The lease is never renewed | Both cases of `test_hold_lease_outlives_the_ttl_and_releases` and of `test_hold_lease_reports_a_lapse` |
+
+### Wire facts relied on
+
+Renew and release as decision 0021 states them, checked against the service itself rather than read from `http-api.md`: a renewal extends `expires_at`, a lapsed lease answers `lease_not_active`, and a release answers the pocket's fate and the lease id.
+
+### Spec divergence
+
+None. On trio, a cancelled scope rebuilds an `ExceptionGroup` that the body raised, so the helper carries the body's exception past the scope to keep it unchanged, as the specification asks.

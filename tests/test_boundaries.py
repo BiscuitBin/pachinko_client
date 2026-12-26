@@ -44,6 +44,7 @@ EXPECTED_CLI_EXPORTS: list[str] = [
     "LeaseNotYoursError",
     "MarkConflictError",
     "NoPocket",
+    "NothingClaimed",
     "NotReadyError",
     "PachinkoClient",
     "PachinkoError",

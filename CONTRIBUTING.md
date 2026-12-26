@@ -7,6 +7,7 @@ Install these tools once on your machine:
 - `git`
 - [uv](https://docs.astral.sh/uv/) — manages Python interpreters, `.venv`, and `uv.lock`
 - [just](https://just.systems/) — runs recipes defined in [Justfile](Justfile)
+- [Rust](https://rustup.rs/) 1.99 or later — builds the `pachinko` service that the end-to-end tests run (not needed if you have a `pachinko` binary, see [The service under test](#the-service-under-test))
 
 You do not need to pre-install Python; `uv` downloads the version specified in [.python-version](.python-version) automatically.
 
@@ -20,7 +21,7 @@ cd pachinko_client
 just initialize
 ```
 
-`just initialize` prepares this worktree's `.venv` synced to `uv.lock` (it needs the network and leaves tracked files untouched).
+`just initialize` prepares this worktree's `.venv` synced to `uv.lock` and builds the pinned service into `.tools/` (it needs the network and leaves tracked files untouched).
 
 Run `just --list` to view all available recipes.
 
@@ -39,6 +40,21 @@ just format
 ```
 
 Then rerun `just check`. You can also run individual recipes from `just --list` while iterating.
+
+### The service under test
+
+`tests/test_end_to_end.py` and `tests/test_readme.py` run the library and the CLI against the real [`pachinko`](https://github.com/BiscuitBin/pachinko) service, which each test starts on a free loopback port. Without a binary they fail; they are never skipped.
+
+`just install-service` (part of `just initialize`) builds the service with `cargo` at the commit in [.service-commit](.service-commit) and puts it in the gitignored `.tools/`. To test against another build, such as one from a neighbouring checkout, name it:
+
+```sh
+export PACHINKO_BIN=/path/to/pachinko/target/release/pachinko
+just check
+```
+
+With `PACHINKO_BIN` set, `just initialize` builds nothing.
+
+[.service-commit](.service-commit) is the one pin of the service. It moves only with a new decision record that amends the specifications first ([decision 0021](docs/decisions/0021-rebuild-server-wire-and-end-to-end-tests.md)). In the same change, update the commit in [docs/specs/wire.allium](docs/specs/wire.allium), which a test compares with it, and the Rust version in [.github/actions/setup/action.yml](.github/actions/setup/action.yml), which follows the service's own `rust-toolchain.toml`. Renovate tracks neither.
 
 ### Updating snapshots
 
@@ -90,7 +106,7 @@ git worktree add ../pachinko_client-example -b ticket/example main \
   && just check
 ```
 
-Each worktree gets its own `.venv` when you run `just initialize` ([Justfile](Justfile) pins `UV_PROJECT_ENVIRONMENT` to the worktree's `.venv` and unexports `VIRTUAL_ENV`), so two worktrees never share an environment. When a branch is done, remove the worktree from the primary checkout:
+Each worktree gets its own `.venv` and `.tools` when you run `just initialize` ([Justfile](Justfile) pins `UV_PROJECT_ENVIRONMENT` to the worktree's `.venv` and unexports `VIRTUAL_ENV`), so two worktrees never share an environment. When a branch is done, remove the worktree from the primary checkout:
 
 ```sh
 git worktree remove ../pachinko_client-example
@@ -98,7 +114,7 @@ git worktree remove ../pachinko_client-example
 
 ## Layout and conventions
 
-- **Source and tests:** Package code lives in `src/pachinko_client/` and tests in `tests/`. Keep Typer out of `import pachinko_client` ([decision 0007](docs/decisions/0007-typer-out-of-library-import.md)).
+- **Source and tests:** Package code lives in `src/pachinko_client/` and tests in `tests/`. The specifications in `docs/specs/` decide behaviour. Keep Typer out of `import pachinko_client` ([decision 0007](docs/decisions/0007-typer-out-of-library-import.md)).
 - **Copyright headers:** Every Python file (source, tests, scripts, and fixtures) opens with the Apache-2.0 copyright header ([decision 0001](docs/decisions/0001-copyright-headers.md)).
 - **Tickets:** Work tickets live in `.scratch/<feature>/issues/NN-slug.md` and are committed.
 - **Scratch space:** Keep disposable notes and temporary files in `ai_tmp/` (gitignored).
