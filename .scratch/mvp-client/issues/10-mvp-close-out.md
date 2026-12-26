@@ -53,7 +53,7 @@
 
 ## Done
 
-- [ ] `just check` passes
+- [x] `just check` passes
 - [ ] Before the whole-MVP review, rebase onto the current `main` and re-run `just check`
 - [x] Fail-then-pass evidence in the hand-back: a docs example test failing when the example calls a method that does not exist, then passing.
 - [ ] The hand-back has the review table, the audit tables and the follow-up list.
@@ -63,7 +63,7 @@
 - **Reviews:** the two-reviewer reviews of tickets 09 and 10 were not run.
 - **Rulings:** decision 0021 names four choices of the rebuild that the maintainer has not ruled on: exit code `7` for `NothingClaimed`, name rules left to the service, the four unsent refusal codes kept, and the new shape of `ack` and `nack`.
 - **Lost refusal:** a body far over the service's `--max-body-bytes` can end in `TransportError`, because the service closes on an upload it stops reading. Only the service can change that.
-- **Not run:** the CI workflow with its Rust and service-cache steps, macOS, and Windows. The gate ran on Python `3.15.0b4` only; the library, CLI, end-to-end, and README tests also passed on `3.11.18`.
+- **Not run:** the CI workflow with its Rust and service-cache steps, macOS, and Windows. The gate ran on Python `3.15.2` only; the library, CLI, end-to-end, and README tests also passed on `3.11.18`.
 - **Ticket 11:** the test files that its first two boxes name are gone. It needs rewording or closing.
 - **Closed by the rebuild:** provider verification (the end-to-end tests replace Pact), and T46, T51, and T60, which the new pin absorbs.
 
@@ -82,10 +82,18 @@ Neither reviewer was run, so the review boxes stay open for the maintainer.
 
 ### `just check`
 
-It stops at `coverage` in the container the rebuild was made in, on four tests that failed there before the rebuild:
+At `40cdf83`, on Python `3.15.2`, with `PACHINKO_BIN` set to a release build of the pinned service commit:
 
-- both cases of `test_check_runner_logs_python_version_and_forwards_github_actions`, which expect a Python version such as `3.15.0` and get `3.15.0b4`;
-- `test_shared_hook_two_worktrees_and_sibling_on_pre_ticket_branch` and `test_shared_hook_two_worktrees_shim_mode_under_pre_254_git`.
+```text
+================= 1592 passed, 1 skipped in 319.30s (0:05:19) ==================
+TOTAL                               819      0    136      0  100.00%
+wheel_smoke cli: pachinko-client 0.0.0 verified via console script and python -m
+exit 0
+```
+
+The skip is `tests/test_specs.py:325`, which cannot take a file's permissions away from root. `just install-service` was run against an earlier pushed commit of the service, not this pin, which was not yet pushed.
+
+Two things in a development machine make four tooling tests fail, and neither is a fault in the code: a pre-release Python, whose version `test_check_runner_logs_python_version_and_forwards_github_actions` does not accept, and a `prek` on `PATH`, which lets the two `test_shared_hook_two_worktrees_*` tests commit from a worktree that has no `.venv`.
 
 ### Fail-then-pass evidence
 

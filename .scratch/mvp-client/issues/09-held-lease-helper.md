@@ -70,7 +70,7 @@ The helper was built in the rebuild, not as a slice of its own, so there was no 
 
 Neither reviewer of `.scratch/mvp-client/README.md` was run at either moment, so both review boxes stay open for the maintainer, and so does the rebase that belongs to the hand-back review.
 
-`just check` was run in a container whose Python is `3.15.0b4`. Four tooling tests that failed there before the rebuild still fail, so its box stays open too. Ticket 10's hand-back lists them.
+`just check` passes at `40cdf83`; ticket 10's hand-back quotes the run.
 
 ### Behaviour and tests
 
