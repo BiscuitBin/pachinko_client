@@ -91,7 +91,7 @@ wheel_smoke cli: pachinko-client 0.0.0 verified via console script and python -m
 exit 0
 ```
 
-The skip is `tests/test_specs.py:325`, which cannot take a file's permissions away from root. `just install-service` was run against an earlier pushed commit of the service, not this pin, which was not yet pushed.
+The skip is `tests/test_specs.py:325`, which cannot take a file's permissions away from root. The first CI run then showed that `just install-service` failed at the pin: cargo found two packages in the service's repository, the service and its load generator. The recipe now names `pachinko`, and the gate passed again with the service it built at the pin: `1592 passed, 1 skipped`, exit 0.
 
 Two things in a development machine make four tooling tests fail, and neither is a fault in the code: a pre-release Python, whose version `test_check_runner_logs_python_version_and_forwards_github_actions` does not accept, and a `prek` on `PATH`, which lets the two `test_shared_hook_two_worktrees_*` tests commit from a worktree that has no `.venv`.
 

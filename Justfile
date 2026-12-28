@@ -26,7 +26,7 @@ sync:
 
 # Build the pachinko service that the end-to-end tests run, at the commit in .service-commit.
 install-service:
-    cargo install --git https://github.com/BiscuitBin/pachinko --rev "$(cat .service-commit)" --locked --root .tools
+    cargo install --git https://github.com/BiscuitBin/pachinko --rev "$(cat .service-commit)" --locked --root .tools pachinko
 
 # Re-resolve uv.lock from pyproject.toml.
 lock:
