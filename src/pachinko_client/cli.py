@@ -138,7 +138,13 @@ def _describe(exc: Exception) -> Answer:
 def _print(answer: dict[str, object], *, err: bool = False) -> None:
     """Print one line of UTF-8 JSON; a lone surrogate is written as its JSON escape."""
     line = json.dumps(answer, ensure_ascii=False, default=encode_payload)
-    typer.echo(line.encode(errors="backslashreplace"), err=err)
+    try:
+        typer.echo(line.encode(errors="backslashreplace"), err=err)
+    except OSError:
+        # What could not be written is still buffered, and Python would fail on it again at exit.
+        with suppress(OSError, ValueError):  # An in-memory stream has no descriptor.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), (sys.stderr if err else sys.stdout).fileno())
+        raise
 
 
 # ------------------------------------------------------------------- input ---

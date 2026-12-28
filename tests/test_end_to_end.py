@@ -404,9 +404,15 @@ def test_cli_works_through_a_pocket(service_url: str) -> None:
     assert cli("release", lease_id, "c/1") == (0, {"pocket": "idle", "lease_id": lease_id})
 
 
+@pytest.mark.parametrize("unbuffered", ["", "1"], ids=["buffered", "unbuffered"])
 @pytest.mark.parametrize("state", ["read-only", "broken-pipe"])
-def test_cli_reports_an_answer_it_cannot_print(state: str, service_url: str) -> None:
-    """The request was made, but losing its answer is an error like any other."""
+def test_cli_reports_an_answer_it_cannot_print(
+    state: str, unbuffered: str, service_url: str
+) -> None:
+    """The request was made, but losing its answer is an error like any other.
+
+    Buffered, the write fails again when Python exits, which must not change what is reported.
+    """
     script = Path(sys.executable).with_name("pachinko-client")
     reader, writer = os.pipe()
     with os.fdopen(reader, "rb") as read_end, os.fdopen(writer, "wb") as write_end:
@@ -416,6 +422,7 @@ def test_cli_reports_an_answer_it_cannot_print(state: str, service_url: str) -> 
             [script, "--base-url", service_url, "healthz"],
             stdout=read_end if state == "read-only" else write_end,
             stderr=subprocess.PIPE,
+            env={**os.environ, "PYTHONUNBUFFERED": unbuffered},
             check=False,
         )
 
