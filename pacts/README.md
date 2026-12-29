@@ -19,13 +19,13 @@ Each interaction names the states it needs, in order. Before a verifier sends th
 | State | Parameters | Setting it up | Returns |
 | --- | --- | --- | --- |
 | `the queue is empty` | `max_body_bytes` (optional) | Start a new service. With `max_body_bytes`, start it with `--max-body-bytes` at that value, else with its default flags. | |
-| `records are queued` | `records` | Publish the rows in order, as the body of `POST /records`. | |
+| `records are queued` | `records` | Publish the array in order as the JSON body `{"records": [...]}` of `POST /records`. | |
 | `a consumer holds a lease` | `consumer_id`, `limit` | Pull as the consumer with that limit. The answer is a batch. | `lease_id`: the batch's lease id |
-| `a held record is marked` | `consumer_id`, `pocket_key`, `record_key`, `mark` | Ack (`acked`) or nack (`nacked`) the record under the consumer's lease, whose id is in `GET /consumers/{consumer_id}/lease`. Fail if there is none. | |
-| `the lease is released` | `consumer_id` | Release the consumer's lease, found the same way. Fail if there is none. | |
+| `a held record is marked` | `consumer_id`, `pocket_key`, `record_key`, `mark` | Ack (`acked`) or nack (`nacked`) the record under the consumer's lease, whose id is in `GET /consumers/{consumer_id}/lease` (`consumer_id` percent-encoded as one segment). Fail if there is none. | |
+| `the lease is released` | `consumer_id` | Release the consumer's lease, found the same way (`consumer_id` percent-encoded as one segment). Fail if there is none. Keep the `lease_id` returned by `a consumer holds a lease`. | |
 
 - **Every interaction begins with `the queue is empty`.** A pull takes the front pocket of the whole queue, so a record left over from one interaction changes the next. No route clears the queue or changes a flag, so the verifier needs control of the service: a new process, or a new queue behind the same listener, for each interaction.
-- **Return `lease_id`.** The service makes up its lease ids, so a request that names a lease from these states, still held or already released, has the path `/leases/${lease_id}/...`, and the verifier fills in what the state returned. A state-change endpoint returns it as a JSON object.
+- **Return `lease_id`.** The service makes up its lease ids, so a request that names a lease from these states, still held or already released, has the path `/leases/${lease_id}/...`, and the verifier fills in what the state returned. A state-change endpoint returns it as a JSON object; a later state such as `the lease is released` must not drop or overwrite it.
 - **Every other state can be set up over HTTP,** with requests the service already answers. No test hook is needed.
 
 ## What is matched, and what is not

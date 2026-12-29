@@ -27,11 +27,11 @@ from routes import LEASE_ID
 PACTS_README = CONTRACT_PATH.parent / "README.md"
 
 
-def _documented_states() -> dict[str, tuple[frozenset[str], frozenset[str]]]:
-    """Parse `pacts/README.md`'s state table into required and optional parameter names."""
+def _documented_states() -> dict[str, tuple[frozenset[str], frozenset[str], frozenset[str]]]:
+    """Parse `pacts/README.md`'s state table into required params, optional params, and returns."""
     text = PACTS_README.read_text(encoding="utf-8")
     body = text.split("| State | Parameters |", 1)[1].split("\n\n", 1)[0]
-    states: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
+    states: dict[str, tuple[frozenset[str], frozenset[str], frozenset[str]]] = {}
     for line in body.splitlines():
         if not line.startswith("| `"):
             continue
@@ -47,8 +47,31 @@ def _documented_states() -> dict[str, tuple[frozenset[str], frozenset[str]]]:
                 optional.add(found.group(1))
             else:
                 required.add(found.group(1))
-        states[name] = (frozenset(required), frozenset(optional))
+        returns = frozenset(re.findall(r"`([^`]+)`", cells[3]))
+        states[name] = (frozenset(required), frozenset(optional), returns)
     return states
+
+
+def _generator_vars(interaction: dict[str, object]) -> set[str]:
+    """Return every `${name}` provider-state variable referenced by `interaction`'s generators."""
+    request = interaction.get("request")
+    if not isinstance(request, dict):
+        return set()
+    generators = request.get("generators")
+    if not isinstance(generators, dict):
+        return set()
+    names: set[str] = set()
+    stack: list[object] = [generators]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            expr = current.get("expression")
+            if isinstance(expr, str):
+                names.update(re.findall(r"\$\{([^}]+)\}", expr))
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return names
 
 
 def test_pact_telemetry_is_disabled() -> None:
@@ -191,7 +214,7 @@ def test_every_interaction_starts_from_an_empty_queue() -> None:
 
 
 def test_provider_states_match_pacts_readme() -> None:
-    """The states and parameter names used match `pacts/README.md` exactly in both directions."""
+    """The states, parameters, and returns used match `pacts/README.md` in both directions."""
     documented = _documented_states()
     assert documented
     used_params: dict[str, set[str]] = {}
@@ -199,7 +222,7 @@ def test_provider_states_match_pacts_readme() -> None:
     for row in INTERACTIONS:
         for name, params in row.states:
             assert name in documented, f"Undocumented state {name!r} in {row.description!r}"
-            required, optional = documented[name]
+            required, optional, _ = documented[name]
             keys = frozenset(params or {})
             assert required <= keys <= (required | optional), (
                 f"State {name!r} in {row.description!r} has params {sorted(keys)}, "
@@ -212,7 +235,7 @@ def test_provider_states_match_pacts_readme() -> None:
     assert set(used_params) == set(documented), (
         f"Unused documented states: {sorted(set(documented) - set(used_params))}"
     )
-    for name, (required, optional) in documented.items():
+    for name, (required, optional, _) in documented.items():
         expected_params = required | optional
         assert used_params[name] == expected_params, (
             f"State {name!r} unused documented params: "
@@ -222,3 +245,21 @@ def test_provider_states_match_pacts_readme() -> None:
             assert name in used_without_optional, (
                 f"State {name!r} always passes optional params {sorted(optional)}"
             )
+
+    parsed = json.loads(render_contract())
+    used_returns: set[str] = set()
+    for interaction in parsed["interactions"]:
+        referenced = _generator_vars(interaction)
+        available: set[str] = set()
+        for state in interaction["providerStates"]:
+            available.update(documented[state["name"]][2])
+        assert referenced <= available, (
+            f"Interaction {interaction['description']!r} references {sorted(referenced)}, "
+            f"but its states return {sorted(available)}"
+        )
+        used_returns.update(referenced)
+    documented_returns = {var for _, _, returns in documented.values() for var in returns}
+    assert used_returns == documented_returns, (
+        f"Returns mismatch: contract uses {sorted(used_returns)}, "
+        f"pacts/README.md lists {sorted(documented_returns)}"
+    )

@@ -233,7 +233,7 @@ BAD_BATCH_ROWS: list[dict[str, object]] = [
     {"pocket_key": "a", "record_key": "..", "rank": 1, "payload": ""},
 ]
 OVERSIZE_BATCH_ROWS: list[dict[str, object]] = [
-    {"pocket_key": "a", "record_key": "k", "rank": 1, "payload": OVERSIZE_B64},
+    {"pocket_key": "a", "record_key": "..", "rank": 1, "payload": OVERSIZE_B64},
 ]
 
 SLASH_CONSUMER_RECORD: dict[str, object] = {
@@ -567,10 +567,10 @@ INTERACTIONS: tuple[Interaction, ...] = (
         _request_template(
             "publish refuses a body over max_body_bytes",
             (empty_queue(MAX_BODY_BYTES),),
-            ("PUT", "/records/a/k", {"rank": 1, "payload": OVERSIZE_B64}),
+            ("PUT", "/records/a/b%2Fc", {"rank": 1, "payload": OVERSIZE_B64}),
             (
-                lambda client: client.publish("a", "k", 1, OVERSIZE_PAYLOAD),
-                ("publish", "a", "k", "--rank", "1"),
+                lambda client: client.publish("a", "b/c", 1, OVERSIZE_PAYLOAD),
+                ("publish", "a", "b/c", "--rank", "1"),
                 OVERSIZE_PAYLOAD,
             ),
         ),
@@ -651,7 +651,7 @@ INTERACTIONS: tuple[Interaction, ...] = (
             ("POST", "/records", {"records": OVERSIZE_BATCH_ROWS}),
             (
                 lambda client: client.publish_batch(
-                    [PublishRecord("a", "k", 1, OVERSIZE_PAYLOAD)]
+                    [PublishRecord("a", "..", 1, OVERSIZE_PAYLOAD)]
                 ),
                 ("publish-batch",),
                 jsonl(OVERSIZE_BATCH_ROWS),
@@ -966,10 +966,10 @@ INTERACTIONS: tuple[Interaction, ...] = (
         _request_template(
             "renew refuses a released lease",
             (EMPTY, queued(README_RECORD_7), leased("consumer-1", 10), released("consumer-1")),
-            ("POST", lease_path("renew"), {"consumer_id": "consumer-1"}),
+            ("POST", lease_path("renew"), {"consumer_id": "other"}),
             (
-                lambda client: client.renew(LEASE_ID, "consumer-1"),
-                ("renew", LEASE_ID, "consumer-1"),
+                lambda client: client.renew(LEASE_ID, "other"),
+                ("renew", LEASE_ID, "other"),
                 b"",
             ),
         ),
@@ -1064,10 +1064,10 @@ INTERACTIONS: tuple[Interaction, ...] = (
         _request_template(
             "release refuses a released lease",
             (EMPTY, queued(README_RECORD_7), leased("consumer-1", 10), released("consumer-1")),
-            ("POST", lease_path("release"), {"consumer_id": "consumer-1"}),
+            ("POST", lease_path("release"), {"consumer_id": "other"}),
             (
-                lambda client: client.release(LEASE_ID, "consumer-1"),
-                ("release", LEASE_ID, "consumer-1"),
+                lambda client: client.release(LEASE_ID, "other"),
+                ("release", LEASE_ID, "other"),
                 b"",
             ),
         ),

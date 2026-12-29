@@ -151,6 +151,7 @@ DEV_ONLY_MODULES = (
     "coverage",
     "trio",
     "respx2",
+    "pact",
     "alliumpy",
     "tach",
 )
