@@ -20,7 +20,7 @@ if lease is not None:
 
 **Blocked by:** nothing.
 
-**Status:** in progress
+**Status:** ready for the maintainer to review and merge (PR 25)
 
 ## Interface
 
@@ -114,8 +114,8 @@ Each behaviour has a test on both backends.
 - [x] No test waits on the real clock for more than a small bound.
 - [x] The CLI's output is the same as `main`'s for every contract row, and `git diff origin/main -- pacts/` is empty.
 - [x] `git grep -nE 'hold_lease\(|LeaseHoldPolicy|HeldLease|LEASE_HOLD_POLICY' -- src tests scripts README.md AGENTS.md docs/specs` finds nothing.
-- [ ] `just check` passes and leaves the worktree unchanged.
-- [ ] Against the real service at `896f335` with a 3 s lease: `hold()` outlives the lease time, a lapse raises `LeaseLostError`, and both README lease examples work.
+- [x] `just check` passes and leaves the worktree unchanged.
+- [x] Against the real service at `896f335` with a 3 s lease: `hold()` outlives the lease time, a lapse raises `LeaseLostError`, and both README lease examples work.
 
 ## Not included
 
@@ -123,4 +123,17 @@ Tracking consumers and the leases they have outstanding. That is a proposed foll
 
 ## Hand-back
 
-To be written.
+Checked at `91e052b`; the commits after it change only this ticket and the README's list of limits.
+
+- **`just check`:** passes with 1559 tests and 100% coverage, and leaves the worktree unchanged. `_lease.py` is 300 lines, with the only `create_task_group` call in `src/`.
+- **The wire and the CLI:** `git diff origin/main -- pacts/` is empty, and the CLI's expected output for every contract row is the same as on `main`.
+- **Deliberate breaks:** each of the five above fails a test on both backends. So do eleven more, among them an unshielded release in `pull()`, a held mark that is never cleared, and an interrupt in the renewal task that leaves inside a group.
+- **Real service at `896f335`, 3 s lease, both backends:** `hold()` outlives the lease time, a lapse raises `LeaseLostError` from `hold()` and from `pull()`, a lease held by another task survives, and both README lease examples work.
+
+For the maintainer:
+
+- **An assumption:** `lease.pull(0)` answered with a different lease follows the same rule as any other limit: that lease is released unless this client holds it.
+- **Added in review:** a `KeyboardInterrupt` or `SystemExit` in the renewal task comes out bare, ahead of the body's error, which is then lost.
+- **Three limits, documented and left as designed:** a stalled `pull()` delays renewals; the first renewal attempt may take 10 s; and a lease that one of your own calls shows to be over ends `hold()` quietly. Decision 0024 has the numbers.
+- **A lease longer than two days** renews later than half time, but with at least half a day left, because a wait is taken one day at a time.
+- **A wrong commit message:** `e5bc597` rewrote this ticket but carries the message of the merge before it. Correcting it would need a force-push.

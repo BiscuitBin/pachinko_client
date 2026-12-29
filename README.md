@@ -190,7 +190,8 @@ Shared options go before the command: `--base-url URL` (or `PACHINKO_BASE_URL`),
 - No route shows superseded records or dead letters, so the client cannot either.
 - `expires_at` comes from the service's clock, and `hold()` compares it with the local wall clock. A service clock more than one lease lifetime ahead of the client's loses the lease; one that far behind renews every second, without retries.
 - `pull()` on a live `Batch` or `Lease` knows only the leases that this client is holding via `hold()`. One held by another client or process, or one that is not inside `hold()`, can be released by mistake after a lapse.
-- Renewals wait behind an in-flight `pull()` on the same object and allow 10 s for the first renewal attempt, so a lease much shorter than the 300 s default (under ~70 s for a stalled pull at the 35 s read timeout, or ~20 s for a stalled renewal) or with no read timeout can lapse before `hold()` notices; any live call that sees the lease end stops renewals quietly whichever task made it, leaving `hold()` silent and `release_result` as `None` if that error is caught.
+- `hold()` is built for leases much longer than its own timeouts, such as the service's 300 s default. A renewal waits for a `pull()` in flight on the same object, and its first attempt may take 10 s. So a lease can lapse before `hold()` notices if it is under about 70 s and a pull stalls, if it is under about 20 s and a renewal stalls, or if there is no read timeout.
+- If a call on a live `Batch` or `Lease` shows that the lease has ended, its renewals stop, whichever task made the call. If you catch that error, `hold()` raises nothing more and `release_result` stays `None`.
 
 ## Development
 
