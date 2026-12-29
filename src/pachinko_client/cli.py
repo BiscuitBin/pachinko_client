@@ -1,17 +1,18 @@
 # Copyright 2026 Steven Cutting
 # SPDX-License-Identifier: Apache-2.0
-"""Command-line interface for pachinko-client."""
+"""The `pachinko-client` command: one subcommand for each service route."""
 
 import io
 import json
 import os
+import re
 import sys
-from collections.abc import Awaitable, Callable, Mapping
-from contextlib import suppress
-from dataclasses import dataclass
-from enum import Enum
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import asdict
+from functools import partial
 from pathlib import Path
-from typing import Annotated, BinaryIO, NoReturn
+from typing import Annotated, BinaryIO, NoReturn, TypeAlias
 
 import anyio
 import typer
@@ -26,6 +27,7 @@ from pachinko_client import (
     LeaseNotYoursError,
     MarkConflictError,
     NoPocket,
+    NothingClaimed,
     NotReadyError,
     PachinkoClient,
     PachinkoError,
@@ -46,26 +48,13 @@ from pachinko_client import (
 
 app = typer.Typer(name="pachinko-client", no_args_is_help=True, add_completion=False)
 
+# What a command prints, and the code it exits with.
+Answer: TypeAlias = tuple[dict[str, object], int]
 
-class _DataOutcome(Enum):
-    """Non-error CLI data outcomes mapped alongside error classes in `ERROR_EXIT_CODES`."""
-
-    OK = "ok"
-    NOT_READY = "not_ready"
-    NO_POCKET = "no_pocket"
-    NO_LEASE = "no_lease"
-    BATCH_EQUAL_RANK = "batch_equal_rank"
-
-
-_INTERNAL_ERROR_EXIT_CODE: int = 1
-
-ERROR_EXIT_CODES: dict[type[PachinkoError] | _DataOutcome, int] = {
-    _DataOutcome.OK: 0,
+OK, NOT_READY, NO_POCKET, NO_LEASE, BATCH_EQUAL_RANK, NOTHING_CLAIMED = 0, 3, 4, 5, 6, 7
+INTERNAL_ERROR = 1
+ERROR_EXIT_CODES: dict[type[PachinkoError], int] = {
     InvalidArgumentError: 2,
-    _DataOutcome.NOT_READY: 3,
-    _DataOutcome.NO_POCKET: 4,
-    _DataOutcome.NO_LEASE: 5,
-    _DataOutcome.BATCH_EQUAL_RANK: 6,
     TransportError: 10,
     TransportTimeoutError: 11,
     ProtocolError: 12,
@@ -82,132 +71,177 @@ ERROR_EXIT_CODES: dict[type[PachinkoError] | _DataOutcome, int] = {
     RequestTimeoutError: 30,
     PullTimeoutError: 31,
 }
+# Refusals go by their own code.
+ERROR_NAMES: dict[type[PachinkoError], str] = {
+    InvalidArgumentError: "invalid_argument",
+    TransportError: "transport_error",
+    TransportTimeoutError: "transport_timeout",
+    ProtocolError: "protocol_error",
+}
+
+ConsumerId = Annotated[str, typer.Argument(metavar="CONSUMER_ID", help="Consumer id.")]
+LeaseIdText = Annotated[str, typer.Argument(metavar="LEASE_ID", help="Id of an active lease.")]
+PocketKey = Annotated[str, typer.Argument(metavar="POCKET_KEY", help="Pocket key.")]
+RecordKey = Annotated[str, typer.Argument(metavar="RECORD_KEY", help="Record key in the pocket.")]
 
 
-@dataclass(frozen=True, slots=True)
-class _CliOptions:
-    """Raw shared root CLI options stored on `ctx.obj`."""
-
-    base_url: str | None
-    timeout: float | None
-    trust_env: bool
+# ----------------------------------------------------------------- running ---
 
 
-@dataclass(frozen=True, slots=True)
-class _ValidatedCliOptions:
-    """Shared root CLI options after requiring a non-empty base URL."""
+def _run(ctx: typer.Context, ask: Callable[[PachinkoClient], Awaitable[Answer]]) -> NoReturn:
+    """Open the client, `ask` it one thing, print the answer and exit."""
 
-    base_url: str
-    timeout: float | None
-    trust_env: bool
+    async def main() -> Answer:
+        async with ctx.obj() as client:
+            return await ask(client)
+
+    with _reported_errors():
+        answer, exit_code = anyio.run(main)
+        _print(answer)
+    raise typer.Exit(exit_code)
 
 
-def _dump_json_line_bytes(payload: Mapping[str, object]) -> bytes:
-    """Serialize `payload` to one valid UTF-8 JSON line as raw `bytes`."""
-    rendered = json.dumps(payload, ensure_ascii=False)
+@contextmanager
+def _reported_errors() -> Iterator[None]:
+    """Print any error as JSON on standard error, and exit with its code."""
     try:
-        return rendered.encode("utf-8", errors="strict")
-    except UnicodeEncodeError:
-        return json.dumps(payload, ensure_ascii=True).encode("utf-8", errors="strict")
-
-
-def _write_json_stdout(payload: Mapping[str, object]) -> None:
-    """Write a single valid UTF-8 JSON object line to stdout."""
-    typer.echo(_dump_json_line_bytes(payload))
-
-
-def _write_json_stderr(payload: Mapping[str, object]) -> None:
-    """Write a single valid UTF-8 JSON object line to stderr."""
-    typer.echo(_dump_json_line_bytes(payload), err=True)
-
-
-def _format_error_payload(exc: Exception) -> dict[str, object]:
-    """Format a `PachinkoError` or unexpected exception into its documented stderr JSON schema."""
-    if isinstance(exc, RefusalError):
-        payload: dict[str, object] = {
-            "error": exc.code,
-            "status_code": exc.status_code,
-            "message": exc.message,
-        }
-        if isinstance(exc, PullTimeoutError):
-            payload["consumer_id"] = exc.consumer_id
-        return payload
-    if isinstance(exc, ProtocolError):
-        return {
-            "error": "protocol_error",
-            "status_code": exc.status_code,
-            "message": str(exc),
-        }
-    if isinstance(exc, TransportTimeoutError):
-        return {"error": "transport_timeout", "message": str(exc)}
-    if isinstance(exc, TransportError):
-        return {"error": "transport_error", "message": str(exc)}
-    if isinstance(exc, InvalidArgumentError):
-        return {"error": "invalid_argument", "message": str(exc)}
-    return {"error": "internal_error", "message": str(exc)}
-
-
-def _require_cli_options(ctx: typer.Context) -> _ValidatedCliOptions:
-    """Require a non-empty base URL from root options or exit with `invalid_argument`."""
-    options = ctx.obj
-    if not isinstance(options, _CliOptions) or not options.base_url:
-        _write_json_stderr(
-            {
-                "error": "invalid_argument",
-                "message": "Missing required --base-url option or PACHINKO_BASE_URL.",
-            }
-        )
-        raise typer.Exit(code=ERROR_EXIT_CODES[InvalidArgumentError])
-    return _ValidatedCliOptions(
-        base_url=options.base_url,
-        timeout=options.timeout,
-        trust_env=options.trust_env,
-    )
-
-
-def _build_client(options: _ValidatedCliOptions) -> PachinkoClient:
-    """Construct `PachinkoClient`, omitting `timeout` when `--timeout` was not given."""
-    if options.timeout is None:
-        return PachinkoClient(options.base_url, trust_env=options.trust_env)
-    return PachinkoClient(
-        options.base_url,
-        timeout=options.timeout,
-        trust_env=options.trust_env,
-    )
-
-
-def _run_client_command(
-    ctx: typer.Context,
-    operation: Callable[[PachinkoClient], Awaitable[tuple[dict[str, object], _DataOutcome]]],
-) -> None:
-    """Execute one async client command through the CLI's single `anyio.run` call site."""
-    options = _require_cli_options(ctx)
-
-    async def _runner() -> tuple[dict[str, object], _DataOutcome]:
-        async with _build_client(options) as client:
-            return await operation(client)
-
-    try:
-        payload, outcome = anyio.run(_runner)
-    except typer.Exit:
-        raise
-    except PachinkoError as exc:
-        _write_json_stderr(_format_error_payload(exc))
-        exit_code = ERROR_EXIT_CODES.get(type(exc), _INTERNAL_ERROR_EXIT_CODE)
-        raise typer.Exit(code=exit_code) from exc
+        yield
     except Exception as exc:
-        _write_json_stderr(_format_error_payload(exc))
-        raise typer.Exit(code=_INTERNAL_ERROR_EXIT_CODE) from exc
-
-    _write_json_stdout(payload)
-    raise typer.Exit(code=ERROR_EXIT_CODES[outcome])
+        error, exit_code = _describe(exc)
+        _print(error, err=True)
+        raise typer.Exit(exit_code) from exc
 
 
-def _print_version(*, requested: bool) -> None:
-    """Print the package version and exit when `--version` is passed."""
+def _connect(base_url: str | None, timeout: float | None, *, trust_env: bool) -> PachinkoClient:
+    if not base_url:
+        msg = "Missing --base-url option or PACHINKO_BASE_URL."
+        raise InvalidArgumentError(msg)
+    if timeout is None:
+        return PachinkoClient(base_url, trust_env=trust_env)
+    return PachinkoClient(base_url, timeout=timeout, trust_env=trust_env)
+
+
+def _describe(exc: Exception) -> Answer:
+    """Return the JSON object and the exit code that report an error."""
+    if not isinstance(exc, PachinkoError) or type(exc) not in ERROR_EXIT_CODES:
+        return {"error": "internal_error", "message": str(exc)}, INTERNAL_ERROR
+    name = exc.code if isinstance(exc, RefusalError) else ERROR_NAMES[type(exc)]
+    error: dict[str, object] = {"error": name}
+    if isinstance(exc, (RefusalError, ProtocolError)):
+        error["status_code"] = exc.status_code
+    error["message"] = exc.message if isinstance(exc, RefusalError) else exc.detail
+    if isinstance(exc, PullTimeoutError):
+        error["consumer_id"] = exc.consumer_id
+    return error, ERROR_EXIT_CODES[type(exc)]
+
+
+def _print(answer: dict[str, object], *, err: bool = False) -> None:
+    """Print one line of UTF-8 JSON; a lone surrogate is written as its JSON escape."""
+    line = json.dumps(answer, ensure_ascii=False, default=encode_payload)
+    try:
+        typer.echo(line.encode(errors="backslashreplace"), err=err)
+    except OSError:
+        # What could not be written is still buffered, and Python would fail on it again at exit.
+        with suppress(OSError, ValueError):  # An in-memory stream has no descriptor.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), (sys.stderr if err else sys.stdout).fileno())
+        raise
+
+
+# ------------------------------------------------------------------- input ---
+
+
+def _integer(given: str | int) -> int:
+    """Read a plain decimal integer; Typer's own `int` also takes `1.0` and `1_000`."""
+    text = str(given)  # An option's default comes through here too, as the `int` it is.
+    if not re.fullmatch(r"[+-]?[0-9]+", text):
+        msg = f"{text!r} is not a valid integer."
+        raise typer.BadParameter(msg)
+    return int(text)
+
+
+def _read(path: str) -> bytes:
+    """Read a whole file, or standard input for `-`."""
+    try:
+        if path == "-":
+            return _drain(sys.stdin.buffer if sys.stdin else None)
+        with Path(path).open("rb") as stream:
+            return _drain(stream)
+    except (OSError, ValueError) as exc:
+        msg = f"Cannot read {path!r}: {getattr(exc, 'strerror', None) or exc}"
+        raise InvalidArgumentError(msg) from exc
+
+
+def _drain(stream: BinaryIO | None) -> bytes:
+    if stream is None:
+        msg = "standard input is closed"
+        raise ValueError(msg)
+    # A read from a non-blocking stream stops at the first gap and would send a cut payload.
+    with suppress(io.UnsupportedOperation):  # An in-memory stream has no descriptor.
+        if sys.platform != "win32" and not os.get_blocking(stream.fileno()):
+            msg = "the stream is non-blocking"
+            raise ValueError(msg)
+    return stream.read()
+
+
+def _parse_batch(raw: bytes) -> list[PublishRecord]:
+    """Parse JSON Lines, naming the first bad line."""
+    records: list[PublishRecord] = []
+    for number, line in enumerate(raw.split(b"\n"), start=1):
+        if not line.strip(b" \t\r"):
+            continue
+        try:
+            records.append(_parse_row(line))
+        except InvalidArgumentError as exc:
+            msg = f"Line {number}: {exc}"
+            raise InvalidArgumentError(msg) from exc
+    if not records:
+        msg = "The batch input has no records."
+        raise InvalidArgumentError(msg)
+    return records
+
+
+def _parse_row(line: bytes) -> PublishRecord:
+    try:
+        row = json.loads(
+            line.decode(), object_pairs_hook=_unique_keys, parse_constant=_refuse_constant
+        )
+    except UnicodeDecodeError as exc:
+        msg = "not valid UTF-8."
+        raise InvalidArgumentError(msg) from exc
+    except (ValueError, RecursionError) as exc:
+        msg = "not valid JSON."
+        raise InvalidArgumentError(msg) from exc
+    if not isinstance(row, dict):
+        msg = "expected a JSON object."
+        raise InvalidArgumentError(msg)
+    if row.keys() != {"pocket_key", "record_key", "rank", "payload"}:
+        msg = "expected exactly pocket_key, record_key, rank and payload."
+        raise InvalidArgumentError(msg)
+    return PublishRecord(**{**row, "payload": decode_payload(row["payload"])})
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    unique: dict[str, object] = {}
+    for key, value in pairs:
+        if key in unique:
+            msg = f"repeated key {key!r}."
+            raise InvalidArgumentError(msg)
+        unique[key] = value
+    return unique
+
+
+def _refuse_constant(constant: str) -> NoReturn:
+    msg = f"{constant} is not JSON."
+    raise InvalidArgumentError(msg)
+
+
+# ---------------------------------------------------------------- commands ---
+
+
+def _print_version(*, requested: bool = True) -> None:
     if requested:
         typer.echo(f"pachinko-client {__version__}")
-        raise typer.Exit(code=ERROR_EXIT_CODES[_DataOutcome.OK])
+        raise typer.Exit
 
 
 @app.callback()
@@ -225,493 +259,206 @@ def main(
     ] = False,
     base_url: Annotated[
         str | None,
-        typer.Option(
-            "--base-url",
-            envvar="PACHINKO_BASE_URL",
-            help="Base URL of the pachinko service (or set PACHINKO_BASE_URL).",
-        ),
+        typer.Option(envvar="PACHINKO_BASE_URL", help="Base URL of the pachinko service."),
     ] = None,
     timeout: Annotated[
         float | None,
         typer.Option(
-            "--timeout",
-            help="Uniform timeout in seconds for all HTTP phases.",
+            help="Seconds allowed for each phase of a request, a whole upload included."
+            " By default 35 to read, 10 to write, and 5 to connect."
         ),
     ] = None,
     trust_env: Annotated[
         bool,
         typer.Option(
             "--trust-env/--no-trust-env",
-            help="Respect HTTP(S)_PROXY and related environment variables.",
+            help="Honour proxy and certificate environment variables.",
         ),
     ] = False,
 ) -> None:
     """Pure-Python client CLI for the pachinko work queue."""
     del version
-    ctx.obj = _CliOptions(base_url=base_url, timeout=timeout, trust_env=trust_env)
+    ctx.obj = partial(_connect, base_url, timeout, trust_env=trust_env)
 
 
 @app.command("version")
 def version_command() -> None:
     """Print the version."""
-    typer.echo(f"pachinko-client {__version__}")
+    _print_version()
 
 
-@app.command("healthz")
-def healthz_command(ctx: typer.Context) -> None:
-    """Check whether the pachinko service process is alive."""
+@app.command()
+def healthz(ctx: typer.Context) -> None:
+    """Check that the service process is alive."""
 
-    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
-        status = await client.healthz()
-        return {"ok": status.ok}, _DataOutcome.OK
+    async def ask(client: PachinkoClient) -> Answer:
+        return {"ok": (await client.healthz()).ok}, OK
 
-    _run_client_command(ctx, _op)
+    _run(ctx, ask)
 
 
-@app.command("readyz")
-def readyz_command(ctx: typer.Context) -> None:
-    """Check whether the pachinko service is ready to serve requests."""
+@app.command()
+def readyz(ctx: typer.Context) -> None:
+    """Ask whether the service takes requests. Exits 3 if it does not."""
 
-    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
+    async def ask(client: PachinkoClient) -> Answer:
         status = await client.readyz()
         if status.ready:
-            return {"ready": True}, _DataOutcome.OK
-        return {"ready": False, "message": status.message}, _DataOutcome.NOT_READY
+            return {"ready": True}, OK
+        return {"ready": False, "message": status.message}, NOT_READY
 
-    _run_client_command(ctx, _op)
-
-
-_BATCH_ROW_KEYS: frozenset[str] = frozenset({"pocket_key", "record_key", "rank", "payload"})
+    _run(ctx, ask)
 
 
-class _DuplicateJsonKeyError(Exception):
-    """Internal signal raised when a JSON object repeats a key."""
-
-    def __init__(self, key: str) -> None:
-        super().__init__(key)
-        self.key = key
-
-
-class _NonStandardJsonConstantError(Exception):
-    """Internal signal raised on `NaN`, `Infinity`, or `-Infinity` in JSON input."""
-
-    def __init__(self, constant: str) -> None:
-        super().__init__(constant)
-        self.constant = constant
-
-
-def _reject_batch_json_constant(constant: str) -> NoReturn:
-    """Reject non-standard JSON constants (`NaN`, `Infinity`, `-Infinity`)."""
-    raise _NonStandardJsonConstantError(constant)
-
-
-def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    """Build a JSON object dict, rejecting any repeated key."""
-    obj: dict[str, object] = {}
-    for key, value in pairs:
-        if key in obj:
-            raise _DuplicateJsonKeyError(key)
-        obj[key] = value
-    return obj
-
-
-def _parse_batch_json_object(line: str, *, line_no: int) -> dict[str, object]:
-    """Parse one non-blank NDJSON line as a strict JSON object with no repeated keys."""
-    try:
-        parsed: object = json.loads(
-            line,
-            parse_constant=_reject_batch_json_constant,
-            object_pairs_hook=_reject_duplicate_json_keys,
-        )
-    except _DuplicateJsonKeyError as exc:
-        msg = f"Line {line_no}: duplicate JSON key {exc.key!r}."
-        raise InvalidArgumentError(msg) from exc
-    except _NonStandardJsonConstantError as exc:
-        msg = f"Line {line_no}: non-standard JSON constant {exc.constant!r} is not allowed."
-        raise InvalidArgumentError(msg) from exc
-    except RecursionError as exc:
-        msg = f"Line {line_no}: JSON nesting is too deep."
-        raise InvalidArgumentError(msg) from exc
-    except ValueError as exc:
-        msg = f"Line {line_no}: invalid JSON."
-        raise InvalidArgumentError(msg) from exc
-    if not isinstance(parsed, dict):
-        msg = f"Line {line_no}: expected a JSON object."
-        raise InvalidArgumentError(msg)
-    return parsed
-
-
-def _build_batch_record(parsed: dict[str, object], *, line_no: int) -> PublishRecord:
-    """Validate exact batch row fields, decode canonical base64, and build `PublishRecord`."""
-    missing = sorted(_BATCH_ROW_KEYS - parsed.keys())
-    if missing:
-        msg = f"Line {line_no}: missing required field(s): {', '.join(missing)}."
-        raise InvalidArgumentError(msg)
-    extra = sorted(parsed.keys() - _BATCH_ROW_KEYS)
-    if extra:
-        msg = f"Line {line_no}: unknown field(s): {', '.join(extra)}."
-        raise InvalidArgumentError(msg)
-
-    pocket_key = parsed["pocket_key"]
-    if not isinstance(pocket_key, str):
-        msg = f"Line {line_no}: pocket_key must be a str."
-        raise InvalidArgumentError(msg)
-    record_key = parsed["record_key"]
-    if not isinstance(record_key, str):
-        msg = f"Line {line_no}: record_key must be a str."
-        raise InvalidArgumentError(msg)
-    rank = parsed["rank"]
-    if isinstance(rank, bool) or not isinstance(rank, int):
-        msg = f"Line {line_no}: rank must be an int, not bool or another type."
-        raise InvalidArgumentError(msg)
-    raw_payload = parsed["payload"]
-    if not isinstance(raw_payload, str):
-        msg = f"Line {line_no}: payload must be a str."
-        raise InvalidArgumentError(msg)
-
-    try:
-        payload = decode_payload(raw_payload)
-        return PublishRecord(
-            pocket_key=pocket_key,
-            record_key=record_key,
-            rank=rank,
-            payload=payload,
-        )
-    except InvalidArgumentError as exc:
-        msg = f"Line {line_no}: {exc}"
-        raise InvalidArgumentError(msg) from exc
-
-
-def _parse_batch_records(raw_bytes: bytes) -> list[PublishRecord]:
-    """Split raw NDJSON bytes on LF, decode strict UTF-8 in order, and buffer `PublishRecord`s."""
-    records: list[PublishRecord] = []
-    for line_no, raw_line in enumerate(raw_bytes.split(b"\n"), start=1):
-        try:
-            line = raw_line.decode("utf-8", errors="strict")
-        except UnicodeDecodeError as exc:
-            msg = f"Line {line_no}: input is not valid UTF-8."
-            raise InvalidArgumentError(msg) from exc
-        if line.strip(" \t\r") == "":
-            continue
-        parsed = _parse_batch_json_object(line, line_no=line_no)
-        records.append(_build_batch_record(parsed, line_no=line_no))
-    if not records:
-        msg = "Batch input contains no records."
-        raise InvalidArgumentError(msg)
-    return records
-
-
-def _read_binary_stream(stream: BinaryIO, *, source: str, label: str = "payload") -> bytes:
-    """Read a binary stream to end of file, refusing a non-blocking descriptor.
-
-    On a non-blocking stream `stream.read()` stops at the first gap, so a cut input would be
-    published as if it were whole.
-    """
-    with suppress(io.UnsupportedOperation):
-        if sys.platform != "win32" and not os.get_blocking(stream.fileno()):
-            if source == "-":
-                msg = f"Cannot read {label} from '-': stdin is non-blocking; pass a file instead."
-            else:
-                msg = f"Cannot read {label} from {source!r}: input is non-blocking."
-            raise InvalidArgumentError(msg)
-    return stream.read()
-
-
-def _read_payload_bytes(payload_file: str, *, label: str = "payload") -> bytes:
-    """Read raw input bytes from `payload_file`, or binary stdin when `payload_file == '-'`."""
-    stdin = sys.stdin if payload_file == "-" else None
-    if payload_file == "-" and stdin is None:
-        msg = f"Cannot read {label} from '-': stdin is closed."
-        raise InvalidArgumentError(msg)
-    try:
-        if stdin is not None:
-            return _read_binary_stream(stdin.buffer, source="-", label=label)
-        with Path(payload_file).open("rb") as handle:
-            return _read_binary_stream(handle, source=payload_file, label=label)
-    except (OSError, ValueError) as exc:
-        reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
-        msg = f"Cannot read {label} from {payload_file!r}: {reason}"
-        raise InvalidArgumentError(msg) from exc
-
-
-@app.command("publish")
-def publish_command(
+@app.command()
+def publish(
     ctx: typer.Context,
-    pocket_key: Annotated[
-        str,
-        typer.Argument(metavar="POCKET_KEY", help="Pocket key to publish into."),
-    ],
-    record_key: Annotated[
-        str,
-        typer.Argument(metavar="RECORD_KEY", help="Record key within the pocket."),
-    ],
+    pocket_key: PocketKey,
+    record_key: RecordKey,
     *,
-    rank: Annotated[
-        int,
-        typer.Option("--rank", metavar="INT", help="Signed 64-bit integer rank."),
-    ],
+    rank: Annotated[int, typer.Option(metavar="INT", help="Signed 64-bit rank.", parser=_integer)],
     payload_file: Annotated[
-        str,
-        typer.Option(
-            "--payload-file",
-            metavar="PATH",
-            help=(
-                "File path to read raw payload bytes from, or '-' for binary stdin. "
-                "For large payloads on slow links, pass the root --timeout option before the "
-                "command (e.g. `pachinko-client --timeout 60 publish ...`): it sets every HTTP "
-                "phase, including the whole-upload write timeout, and a value below 35 s also "
-                "lowers the 35 s read timeout sitting above the service's default 30 s request "
-                "timeout."
-            ),
-        ),
+        str, typer.Option(metavar="PATH", help="File holding the payload, or - for stdin.")
     ] = "-",
 ) -> None:
-    """Publish one record to a pocket.
+    """Publish one record.
 
-    The default write timeout (10 s) covers the whole JSON upload, not an idle stall. For large
-    payloads on slow links, pass the root `--timeout` option before the command (for example
-    `pachinko-client --timeout 60 publish ...`); it sets every HTTP phase, and a value below 35 s
-    also lowers the 35 s read timeout sitting above the service's default 30 s request timeout.
+    For a large payload on a slow link, raise the time allowed for the upload before the command:
+    `pachinko-client --timeout 60 publish ...`.
     """
-    _require_cli_options(ctx)
-    try:
-        payload = _read_payload_bytes(payload_file)
-    except InvalidArgumentError as exc:
-        _write_json_stderr(_format_error_payload(exc))
-        raise typer.Exit(code=ERROR_EXIT_CODES[InvalidArgumentError]) from exc
+    # The input is read outside the event loop, which would hold back Ctrl-C, and only once the
+    # client's settings are known to be good.
+    with _reported_errors():
+        ctx.obj()
+        payload = _read(payload_file)
 
-    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
-        outcome = await client.publish(pocket_key, record_key, rank, payload)
-        return {"outcome": outcome.value}, _DataOutcome.OK
+    async def ask(client: PachinkoClient) -> Answer:
+        return {"outcome": await client.publish(pocket_key, record_key, rank, payload)}, OK
 
-    _run_client_command(ctx, _op)
+    _run(ctx, ask)
 
 
-@app.command("publish-batch")
-def publish_batch_command(
+@app.command()
+def publish_batch(
     ctx: typer.Context,
     *,
     input_path: Annotated[
         str,
-        typer.Option(
-            "--input",
-            metavar="PATH",
-            help=(
-                "File path to read JSON Lines (NDJSON) records from, or '-' for binary stdin. "
-                "For large batches on slow links, pass the root --timeout option before the "
-                "command (e.g. `pachinko-client --timeout 60 publish-batch ...`): it sets every "
-                "HTTP phase, including the whole-upload write timeout, and a value below 35 s "
-                "also lowers the 35 s read timeout sitting above the service's default 30 s "
-                "request timeout."
-            ),
-        ),
+        typer.Option("--input", metavar="PATH", help="JSON Lines file, or - for stdin."),
     ] = "-",
 ) -> None:
-    """Publish many records from JSON Lines input.
+    """Publish many records. Exits 6 if any row has an equal rank.
 
-    The default write timeout (10 s) covers the whole JSON upload, not an idle stall, and batch
-    bodies are the largest requests the client sends. For large batches on slow links, pass the
-    root `--timeout` option before the command (for example `pachinko-client --timeout 60
-    publish-batch ...`); it sets every HTTP phase, and a value below 35 s also lowers the 35 s
-    read timeout sitting above the service's default 30 s request timeout.
+    Each line is an object with exactly `pocket_key`, `record_key`, `rank` and `payload` (base64).
+    For a large batch on a slow link, raise the time allowed for the upload before the command:
+    `pachinko-client --timeout 60 publish-batch ...`.
     """
-    _require_cli_options(ctx)
-    try:
-        raw_bytes = _read_payload_bytes(input_path, label="batch input")
-        records = _parse_batch_records(raw_bytes)
-    except InvalidArgumentError as exc:
-        _write_json_stderr(_format_error_payload(exc))
-        raise typer.Exit(code=ERROR_EXIT_CODES[InvalidArgumentError]) from exc
+    with _reported_errors():
+        ctx.obj()
+        records = _parse_batch(_read(input_path))
 
-    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
-        result = await client.publish_batch(records)
-        outcome = (
-            _DataOutcome.BATCH_EQUAL_RANK
-            if BatchPublishOutcome.EQUAL_RANK in result.outcomes
-            else _DataOutcome.OK
-        )
-        return {"outcomes": [row_outcome.value for row_outcome in result.outcomes]}, outcome
+    async def ask(client: PachinkoClient) -> Answer:
+        outcomes = (await client.publish_batch(records)).outcomes
+        equal_rank = BatchPublishOutcome.EQUAL_RANK in outcomes
+        return {"outcomes": outcomes}, BATCH_EQUAL_RANK if equal_rank else OK
 
-    _run_client_command(ctx, _op)
+    _run(ctx, ask)
 
 
-@app.command("pull")
-def pull_command(
+@app.command()
+def pull(
     ctx: typer.Context,
-    consumer_id: Annotated[
-        str,
-        typer.Argument(metavar="CONSUMER_ID", help="Consumer identifier."),
-    ],
+    consumer_id: ConsumerId,
     *,
     limit: Annotated[
-        int,
-        typer.Option("--limit", metavar="INT", help="Maximum number of records to pull."),
+        int, typer.Option(metavar="INT", help="Most records to take.", parser=_integer)
     ] = 1,
 ) -> None:
-    """Pull a batch of records for a consumer."""
+    """Take records under the consumer's lease.
 
-    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
+    Exits 4 if no pocket is queued, and 7 if `--limit 0` found no lease to extend. After a timeout
+    or a transport or protocol error, run `lease` before pulling again: the pull may have worked.
+    """
+
+    async def ask(client: PachinkoClient) -> Answer:
         result = await client.pull(consumer_id, limit)
         if isinstance(result, NoPocket):
-            return {"outcome": "no_pocket"}, _DataOutcome.NO_POCKET
-        return (
-            {
-                "outcome": "batch",
-                "lease_id": result.lease_id.value,
-                "pocket_key": result.pocket_key,
-                "expires_at": result.expires_at,
-                "records": [
-                    {
-                        "record_key": record.record_key,
-                        "rank": record.rank,
-                        "payload": encode_payload(record.payload),
-                    }
-                    for record in result.records
-                ],
-            },
-            _DataOutcome.OK,
-        )
+            return {"outcome": "no_pocket"}, NO_POCKET
+        if isinstance(result, NothingClaimed):
+            return {"outcome": "nothing_claimed"}, NOTHING_CLAIMED
+        batch = {**asdict(result), "lease_id": result.lease_id.value}
+        return {"outcome": "batch", **batch}, OK
 
-    _run_client_command(ctx, _op)
+    _run(ctx, ask)
 
 
-@app.command("lease")
-def lease_command(
+@app.command()
+def lease(ctx: typer.Context, consumer_id: ConsumerId) -> None:
+    """Read the consumer's active lease, without extending it. Exits 5 if it has none."""
+
+    async def ask(client: PachinkoClient) -> Answer:
+        held = await client.get_lease(consumer_id)
+        if held is None:
+            return {"lease": None}, NO_LEASE
+        return {"lease": {**asdict(held), "lease_id": held.lease_id.value}}, OK
+
+    _run(ctx, ask)
+
+
+@app.command()
+def ack(
     ctx: typer.Context,
-    consumer_id: Annotated[
-        str,
-        typer.Argument(metavar="CONSUMER_ID", help="Consumer identifier."),
-    ],
+    lease_id: LeaseIdText,
+    consumer_id: ConsumerId,
+    pocket_key: PocketKey,
+    record_key: RecordKey,
 ) -> None:
-    """Read a consumer's active lease without extending it."""
+    """Mark a held record as done.
 
-    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
-        lease = await client.get_lease(consumer_id)
-        if lease is None:
-            return {"lease": None}, _DataOutcome.NO_LEASE
-        return (
-            {
-                "lease": {
-                    "lease_id": lease.lease_id.value,
-                    "pocket_key": lease.pocket_key,
-                    "expires_at": lease.expires_at,
-                    "records": [
-                        {
-                            "record_key": record.record_key,
-                            "rank": record.rank,
-                            "payload": encode_payload(record.payload),
-                            "mark": record.mark.value,
-                        }
-                        for record in lease.records
-                    ],
-                }
-            },
-            _DataOutcome.OK,
-        )
-
-    _run_client_command(ctx, _op)
-
-
-@app.command("ack")
-def ack_command(
-    ctx: typer.Context,
-    lease_id: Annotated[
-        str,
-        typer.Argument(metavar="LEASE_ID", help="Active lease identifier."),
-    ],
-    consumer_id: Annotated[
-        str,
-        typer.Argument(metavar="CONSUMER_ID", help="Consumer identifier."),
-    ],
-    record_key: Annotated[
-        str,
-        typer.Argument(metavar="RECORD_KEY", help="Held record key (may be empty)."),
-    ],
-) -> None:
-    """Ack a held record.
-
-    If a value starts with `-`, put `--` first: `ack -- LEASE_ID CONSUMER_ID RECORD_KEY`.
-
-    Without `--`, it can be read as an option, and then nothing is sent.
+    Put `--` before the arguments if one of them starts with `-`.
     """
 
-    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
-        result = await client.ack(lease_id, consumer_id, record_key)
-        return {"expires_at": result.expires_at}, _DataOutcome.OK
+    async def ask(client: PachinkoClient) -> Answer:
+        return asdict(await client.ack(lease_id, consumer_id, pocket_key, record_key)), OK
 
-    _run_client_command(ctx, _op)
+    _run(ctx, ask)
 
 
-@app.command("nack")
-def nack_command(
+@app.command()
+def nack(
     ctx: typer.Context,
-    lease_id: Annotated[
-        str,
-        typer.Argument(metavar="LEASE_ID", help="Active lease identifier."),
-    ],
-    consumer_id: Annotated[
-        str,
-        typer.Argument(metavar="CONSUMER_ID", help="Consumer identifier."),
-    ],
-    record_key: Annotated[
-        str,
-        typer.Argument(metavar="RECORD_KEY", help="Held record key (may be empty)."),
-    ],
+    lease_id: LeaseIdText,
+    consumer_id: ConsumerId,
+    pocket_key: PocketKey,
+    record_key: RecordKey,
 ) -> None:
-    """Nack a held record.
+    """Mark a held record as not done.
 
-    If a value starts with `-`, put `--` first: `nack -- LEASE_ID CONSUMER_ID RECORD_KEY`.
-
-    Without `--`, it can be read as an option, and then nothing is sent.
+    Put `--` before the arguments if one of them starts with `-`.
     """
 
-    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
-        result = await client.nack(lease_id, consumer_id, record_key)
-        return {"expires_at": result.expires_at}, _DataOutcome.OK
+    async def ask(client: PachinkoClient) -> Answer:
+        return asdict(await client.nack(lease_id, consumer_id, pocket_key, record_key)), OK
 
-    _run_client_command(ctx, _op)
-
-
-@app.command("renew")
-def renew_command(
-    ctx: typer.Context,
-    lease_id: Annotated[
-        str,
-        typer.Argument(metavar="LEASE_ID", help="Active lease identifier (UUID)."),
-    ],
-    consumer_id: Annotated[
-        str,
-        typer.Argument(metavar="CONSUMER_ID", help="Consumer identifier."),
-    ],
-) -> None:
-    """Extend a consumer's active lease."""
-
-    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
-        result = await client.renew(lease_id, consumer_id)
-        return {"expires_at": result.expires_at}, _DataOutcome.OK
-
-    _run_client_command(ctx, _op)
+    _run(ctx, ask)
 
 
-@app.command("release")
-def release_command(
-    ctx: typer.Context,
-    lease_id: Annotated[
-        str,
-        typer.Argument(metavar="LEASE_ID", help="Active lease identifier (UUID)."),
-    ],
-    consumer_id: Annotated[
-        str,
-        typer.Argument(metavar="CONSUMER_ID", help="Consumer identifier."),
-    ],
-) -> None:
-    """Release a consumer's active lease and reconcile its held records."""
+@app.command()
+def renew(ctx: typer.Context, lease_id: LeaseIdText, consumer_id: ConsumerId) -> None:
+    """Extend a lease."""
 
-    async def _op(client: PachinkoClient) -> tuple[dict[str, object], _DataOutcome]:
+    async def ask(client: PachinkoClient) -> Answer:
+        return asdict(await client.renew(lease_id, consumer_id)), OK
+
+    _run(ctx, ask)
+
+
+@app.command()
+def release(ctx: typer.Context, lease_id: LeaseIdText, consumer_id: ConsumerId) -> None:
+    """End a lease and settle what it held."""
+
+    async def ask(client: PachinkoClient) -> Answer:
         result = await client.release(lease_id, consumer_id)
-        return (
-            {"pocket": result.pocket.value, "lease_id": result.lease_id.value},
-            _DataOutcome.OK,
-        )
+        return {"pocket": result.pocket, "lease_id": result.lease_id.value}, OK
 
-    _run_client_command(ctx, _op)
+    _run(ctx, ask)

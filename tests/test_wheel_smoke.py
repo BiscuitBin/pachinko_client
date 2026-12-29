@@ -512,7 +512,7 @@ def test_smoke_fails_on_missing_required_module(
 
 @pytest.mark.parametrize(
     "missing_sdist_file",
-    ["src/pachinko_client/_client.py", "src/pachinko_client/_refusals.py"],
+    ["src/pachinko_client/_client.py", "src/pachinko_client/_wire.py"],
 )
 def test_smoke_fails_on_sdist_missing_required_module(
     built_dist: tuple[Path, Path, Path],
@@ -610,7 +610,7 @@ def test_smoke_strips_hostile_proxy_env_vars_for_probe(
         '    if args == ["--help"]:\n'
         f'        sys.stdout.write("{help_line}\\n")\n'
         "        raise SystemExit(0)\n"
-        '    if "healthz" in args:\n'
+        '    if "--base-url" in args:\n'
         "        leaked = [k for k in FORBIDDEN if k in os.environ]\n"
         "        if leaked:\n"
         '            sys.stderr.write(f"leaked env vars: {leaked}\\n")\n'
@@ -648,16 +648,24 @@ def test_smoke_strips_hostile_proxy_env_vars_for_probe(
             ),
             "pachinko-client healthz offline probe wrote to stdout",
         ),
+        (
+            "only-healthz-works",
+            (
+                '        sys.stderr.write(\'{"error": "transport_error", "message": "x"}\\n\')\n'
+                "        raise SystemExit(10)\n"
+            ),
+            "pachinko-client readyz offline probe exited 2, expected 10",
+        ),
     ],
 )
-def test_smoke_fails_when_probe_exits_zero_or_writes_stdout(
+def test_smoke_fails_when_any_probe_does_not_report_a_transport_error(
     built_dist: tuple[Path, Path, Path],
     tmp_path: Path,
     label: str,
     healthz_body: str,
     expected_error: str,
 ) -> None:
-    """A wheel whose `healthz` probe exits 0 or writes to stdout fails the CLI smoke check."""
+    """A wheel with a command that exits otherwise or writes to stdout fails the smoke check."""
     _dist_dir, wheel, _sdist = built_dist
     help_line = (
         "--version --base-url --timeout --trust-env "

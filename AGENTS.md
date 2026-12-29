@@ -1,6 +1,6 @@
 # Agent instructions
 
-`pachinko-client` is an MVP pure-Python `anyio` client (`pachinko_client`) and Typer CLI (`pachinko-client`) for the `pachinko` work queue (`BiscuitBin/pachinko`). The shared client core (`PachinkoClient`, codecs, refusal decoder, error taxonomy) and the `healthz`, `readyz`, `publish`, `publish-batch`, `pull`, `lease`, `ack`, `nack`, `renew`, and `release` routes (library and CLI) are implemented alongside `--help`, `--version`, `version`, and developer tooling; the `hold_lease` library helper follows in `.scratch/mvp-client/` — do not add it unless a ticket asks for it.
+`pachinko-client` is an MVP pure-Python `anyio` client (`pachinko_client`) and Typer CLI (`pachinko-client`) for the `pachinko` work queue (`BiscuitBin/pachinko`). The library and the CLI cover every route of the service (`healthz`, `readyz`, `publish`, `publish-batch`, `pull`, `lease`, `ack`, `nack`, `renew`, and `release`), and the library adds the `hold_lease` helper, which has no CLI command. The specifications in [docs/specs/](docs/specs/) decide behaviour: change them first, then the code. The code stays small on purpose; prefer a dependency to code we own, and add no concept the specifications do not have ([decision 0021](docs/decisions/0021-rebuild-server-wire-and-end-to-end-tests.md)).
 
 ## Setup and definition of done
 
@@ -20,7 +20,8 @@ A change is done when `just check` passes. `just check` runs offline, stops at t
 
 - **Test-first:** Work test-first when adding or changing behaviour. Land behaviour, tests, and docs together.
 - **Structured concurrency on `anyio` only:** Async code uses `anyio` under structured concurrency — never import `asyncio` or `trio` directly, and never bypass import bans with dynamic imports (`importlib.import_module`, `__import__`) ([decision 0012](docs/decisions/0012-structured-concurrency.md)). Every task lives in an `anyio` task group owned by the caller, cancellation and timeouts use `anyio` cancel scopes, only `src/pachinko_client/cli.py` may call `anyio.run`, and every async test runs on both `asyncio` and `trio` through the `anyio` plugin's single shared `anyio_backend` fixture without overrides or local parametrization.
-- **`pytest` only — no `unittest` and no mock libraries:** Never use `unittest`, `unittest.mock`, `mock`, or `pytest-mock` ([decision 0011](docs/decisions/0011-banned-imports-and-no-mocks.md)). The only allowed HTTP test boundaries are Pact and `respx2` (ticket 07, against `httpx2`, never `httpx` or `respx`); fake all other collaborators with small hand-written fakes.
+- **`pytest` only — no `unittest` and no mock libraries:** Never use `unittest`, `unittest.mock`, `mock`, or `pytest-mock` ([decision 0011](docs/decisions/0011-banned-imports-and-no-mocks.md)). The only allowed HTTP test boundaries are Pact's mock server (`pact-python`) and `respx2` (against `httpx2`, never `httpx` or `respx`); fake all other collaborators with small hand-written fakes.
+- **Committed Pact contract:** The contract owns what the service must honour: it is defined once in `tests/contract.py`, run through the library (on both `anyio` backends) and the CLI in `tests/test_contract.py` against Pact's mock server, and written by `just pact` to the tracked [pacts/pachinko-client-pachinko.json](pacts/pachinko-client-pachinko.json) (never edited by hand; [decision 0022](docs/decisions/0022-committed-pact-contract.md)). The README examples in `tests/test_readme.py` run against rows of the same table. `respx2` covers what the client does with any reply; never fake a queue. The commit whose wire the specifications describe is recorded in `docs/specs/wire.allium` (and matched by `docs/terminology.md`), and only a new decision record moves it.
 - **Snapshots show, assertions prove:** Put an inline `snapshot(...)` beside ordinary assertions, never in place of one. Update with `just snapshots` and read the diff; never edit a snapshot by hand ([decision 0020](docs/decisions/0020-inline-snapshots.md)).
 - **No suppression workarounds:** Never add `# noqa` comments targeting `TID251` or `CPY001`, and never weaken positive controls or `ruff.toml` / `mypy.ini` / `pytest.ini`.
 - **Library boundary:** `import pachinko_client` must never import `typer`, `click`, or `rich`; only `pachinko_client.cli` imports Typer.
@@ -32,7 +33,7 @@ A change is done when `just check` passes. `just check` runs offline, stops at t
 Reviewers and automated reviews against `main` must inspect diffs for:
 
 - **Dynamic imports of banned modules:** `importlib.import_module(...)` or `__import__(...)` loading `asyncio`, `trio`, `unittest`, `unittest.mock`, `mock`, `pytest_mock`, `httpx`, or `respx`, which static `TID251` rules do not catch.
-- **HTTP test boundary violations:** any HTTP test double or patch outside Pact and `respx2` (ticket 07).
+- **HTTP test boundary violations:** any HTTP test double or patch other than Pact's mock server (`pact-python`) and `respx2`, any fake queue, and any contract test that can be skipped.
 - **Structured concurrency violations:** detached background tasks, custom event loops, `anyio.run` calls outside `src/pachinko_client/cli.py`, or local overrides/parametrization of `anyio_backend`.
 
 ## Authorization

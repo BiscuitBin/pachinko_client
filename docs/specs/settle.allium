@@ -2,12 +2,7 @@
 
 -- Ack and nack specification (`POST /leases/{lease_id}/ack` and
 -- `POST /leases/{lease_id}/nack`) for the `pachinko_client` library and
--- `pachinko-client` CLI (decision 0018; post-T51 wire pin
--- `2df967e4149c31a71b515d55093835d84905494e`).
---
--- AHEAD-OF-IMPLEMENTATION NOTE: `SettleLibrarySurface`, `AckWireSurface`,
--- `NackWireSurface`, and `SettleCliSurface` are specified ahead of
--- implementation and are implemented in ticket 06. Ticket 10 removes this note.
+-- `pachinko-client` CLI (decisions 0018 and 0021).
 
 use "./wire.allium" as wire
 use "./client.allium" as client
@@ -33,6 +28,7 @@ entity AckCall {
     session: client/PachinkoClient
     lease_id: wire/LeaseId
     consumer_id: String
+    pocket_key: String
     record_key: String
     result: MarkResult?
     ack_state: pending | succeeded | refused | failed
@@ -54,6 +50,7 @@ entity NackCall {
     session: client/PachinkoClient
     lease_id: wire/LeaseId
     consumer_id: String
+    pocket_key: String
     record_key: String
     result: MarkResult?
     nack_state: pending | succeeded | refused | failed
@@ -82,31 +79,33 @@ surface SettleLibrarySurface {
         session.base_url
 
     provides:
-        CallAck(caller, session, lease_id, consumer_id, record_key)
+        CallAck(caller, session, lease_id, consumer_id, pocket_key, record_key)
             when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         RejectInvalidAckInput(caller, session, detail)
             when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
-        CallNack(caller, session, lease_id, consumer_id, record_key)
+        CallNack(caller, session, lease_id, consumer_id, pocket_key, record_key)
             when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
         RejectInvalidNackInput(caller, session, detail)
             when session.state = open and (session.owns_http_client or not session.supplied_client_closed)
 
     @guarantee AckAndNackWireContract
-        -- `PachinkoClient.ack(lease_id, consumer_id, record_key) -> MarkResult`
+        -- `PachinkoClient.ack(lease_id, consumer_id, pocket_key, record_key) -> MarkResult`
         -- sends `POST /leases/{lease_id}/ack`;
-        -- `PachinkoClient.nack(lease_id, consumer_id, record_key) -> MarkResult`
+        -- `PachinkoClient.nack(lease_id, consumer_id, pocket_key, record_key) -> MarkResult`
         -- sends `POST /leases/{lease_id}/nack`. Each sends exact JSON body
-        -- `{"consumer_id": "...", "record_key": "..."}` with no extra fields
-        -- (no `pocket_key` in the MVP; T54 refuses unknown fields; JSON fields
+        -- `{"consumer_id": "...", "pocket_key": "...", "record_key": "..."}`
+        -- with no extra fields (the service refuses unknown fields; JSON fields
         -- are sent unencoded). `lease_id` (`LeaseId | str`) is shape-checked
         -- without inspecting version or variant bits (so well-formed non-v7
         -- UUIDs such as UUIDv4 reach the service for `409 lease_not_active`)
         -- and percent-encoded in the path; `consumer_id` must be non-empty
-        -- strict UTF-8; `record_key` must be strict UTF-8 and accepts `""` so
-        -- held records with empty keys can be settled. Invalid inputs raise
-        -- `InvalidArgumentError` before sending. Post-T51 HTTP `200` with
+        -- strict UTF-8; `pocket_key` and `record_key` must be strict UTF-8 and
+        -- are otherwise sent as given (`""` included), so the service answers a
+        -- pair the lease does not hold with `404 record_not_held`. Invalid
+        -- inputs raise
+        -- `InvalidArgumentError` before sending. HTTP `200` with
         -- `{"expires_at": <int>}` returns `MarkResult(expires_at=<int>)`;
-        -- pre-T51 `{"outcome": "acked"}` or `{"outcome": "nacked"}`, missing,
+        -- `{"outcome": "acked"}` or `{"outcome": "nacked"}`, missing,
         -- negative, boolean, or non-integer `expires_at`, or malformed JSON
         -- fails closed with `ProtocolError`. The first mark stands: repeating
         -- the same mark sets `expires_at` just as a first mark does, may
@@ -124,15 +123,17 @@ surface SettleLibrarySurface {
 
     @guarantee SettleRefusalCheckOrder
         -- Service refusal check order (`http-api.md`, "Routes"):
-        -- (1) `400 bad_request` (lease id shape checked first before reaching
-        -- the queue owner, or invalid JSON body / unknown field),
+        -- (1) `400 bad_request` (invalid JSON body / unknown field, then lease
+        -- id shape),
         -- (2) `409 lease_not_active` (ended or never-existed lease, including
         -- well-formed non-v7 UUIDs),
         -- (3) `403 lease_not_yours` (another consumer id's active lease),
-        -- (4) `404 record_not_held` (record not held under this lease's pocket),
+        -- (4) `404 record_not_held` (the lease does not hold this
+        -- `(pocket_key, record_key)` pair, including when `pocket_key` is not
+        -- the lease's pocket),
         -- (5) `409 mark_conflict` (record already marked the opposite way).
-        -- Cross-cutting refusals are `413 body_too_large`,
-        -- `408 request_timeout`, and `503 not_ready`; any refusal from the
+        -- The cross-cutting refusal is `413 body_too_large`, answered before
+        -- all of these; any refusal from the
         -- 11-row map maps to its typed `RefusalError` (never `PullTimeoutError`)
         -- through `client/WireRefusalMappingSurface`. The two `409` codes
         -- (`lease_not_active` and `mark_conflict`) are distinguished strictly
@@ -192,8 +193,8 @@ surface SettleCliSurface {
             when options.base_url != null and options.base_url != ""
 
     @guarantee SettleCliCommands
-        -- `pachinko-client [OPTIONS] ack LEASE_ID CONSUMER_ID RECORD_KEY` and
-        -- `pachinko-client [OPTIONS] nack LEASE_ID CONSUMER_ID RECORD_KEY`
+        -- `pachinko-client [OPTIONS] ack LEASE_ID CONSUMER_ID POCKET_KEY RECORD_KEY` and
+        -- `pachinko-client [OPTIONS] nack LEASE_ID CONSUMER_ID POCKET_KEY RECORD_KEY`
         -- print `{"expires_at": <int>}` on stdout (empty stderr) and exit `0`.
         -- Refusals and errors write stderr JSON (empty stdout) with exit codes
         -- per `client/CliRouteInvocation` (`20` `bad_request`, `22`
@@ -207,7 +208,7 @@ surface SettleCliSurface {
 ------------------------------------------------------------
 
 rule CallAck {
-    when: CallAck(caller, session, lease_id, consumer_id, record_key)
+    when: CallAck(caller, session, lease_id, consumer_id, pocket_key, record_key)
     requires: session.state = open
     requires: session.owns_http_client or not session.supplied_client_closed
     requires: consumer_id != ""
@@ -215,6 +216,7 @@ rule CallAck {
         session: session,
         lease_id: lease_id,
         consumer_id: consumer_id,
+        pocket_key: pocket_key,
         record_key: record_key,
         result: null,
         ack_state: pending
@@ -262,7 +264,7 @@ rule FailAckCall {
 }
 
 rule CallNack {
-    when: CallNack(caller, session, lease_id, consumer_id, record_key)
+    when: CallNack(caller, session, lease_id, consumer_id, pocket_key, record_key)
     requires: session.state = open
     requires: session.owns_http_client or not session.supplied_client_closed
     requires: consumer_id != ""
@@ -270,6 +272,7 @@ rule CallNack {
         session: session,
         lease_id: lease_id,
         consumer_id: consumer_id,
+        pocket_key: pocket_key,
         record_key: record_key,
         result: null,
         nack_state: pending

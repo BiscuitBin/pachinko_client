@@ -242,7 +242,7 @@ def test_request_view_tells_an_empty_content_type_from_none(
 
 def test_error_view_shows_class_message_fields_and_cause() -> None:
     """An error reads as its class and message, then its public fields, then its cause."""
-    refusal = EqualRankError(status_code=HTTPStatus.CONFLICT, code="equal_rank", message="taken")
+    refusal = EqualRankError("taken")
     chained = InvalidArgumentError("bad url")
     chained.__cause__ = httpx2.InvalidURL("too long")
 
@@ -258,10 +258,11 @@ def test_error_view_shows_class_message_fields_and_cause() -> None:
 
 def test_error_view_shows_a_detail_that_differs_from_the_message() -> None:
     """`detail` normally repeats `str(exc)`; when it stops doing so, the view says so."""
-    error = ProtocolError("odd", status_code=200)
+    error = ProtocolError("odd", status_code=HTTPStatus.CONFLICT)
     error.detail = "other"
 
     assert "detail| 'other'\n" in error_view(error)
+    assert "status_code| 409\n" in error_view(error)
 
 
 @pytest.mark.parametrize("value", [1, 2], ids=["one", "asyncio-two"])

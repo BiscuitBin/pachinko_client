@@ -179,7 +179,9 @@ def request_view(calls: Iterable[_Call]) -> str:
 def error_view(exc: BaseException) -> str:
     """Render an error's class, message, public fields, and the class of its cause."""
     lines = _labelled("raised| ", f"{type(exc).__name__}: {exc}")
-    for name, value in vars(exc).items():
+    # A refusal's status and code belong to its class, so `vars` alone would leave them out.
+    of_class = {name: getattr(exc, name) for name in ("status_code", "code") if hasattr(exc, name)}
+    for name, value in (of_class | vars(exc)).items():
         if name.startswith("_") or (name == "detail" and value == str(exc)):
             continue
         # `HTTPStatus` member names differ between Python versions; the number does not.

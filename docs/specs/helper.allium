@@ -3,10 +3,6 @@
 -- Held-lease structured-concurrency helper specification
 -- (`PachinkoClient.hold_lease`) for the `pachinko_client` library (decision
 -- 0018 Section 8; no CLI helper command).
---
--- AHEAD-OF-IMPLEMENTATION NOTE: `HeldLeaseLibrarySurface` and
--- `HeldLeaseServiceSurface` are specified ahead of implementation and are
--- implemented in ticket 09. Ticket 10 removes this note.
 
 use "./wire.allium" as wire
 use "./client.allium" as client

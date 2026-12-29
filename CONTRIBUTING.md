@@ -20,7 +20,7 @@ cd pachinko_client
 just initialize
 ```
 
-`just initialize` prepares this worktree's `.venv` synced to `uv.lock` (it needs the network and leaves tracked files untouched).
+`just initialize` prepares this worktree's `.venv` synced to `uv.lock` and warms the hook and wheel caches (it needs the network and leaves tracked files untouched).
 
 Run `just --list` to view all available recipes.
 
@@ -39,6 +39,20 @@ just format
 ```
 
 Then rerun `just check`. You can also run individual recipes from `just --list` while iterating.
+
+### The Pact contract
+
+What the [`pachinko`](https://github.com/BiscuitBin/pachinko) service must honour is written once in [tests/contract.py](tests/contract.py). `tests/test_contract.py` runs every row through the library (on both `anyio` backends) and the CLI against Pact's mock server on loopback, and `tests/test_readme.py` runs the README examples against rows of the same table.
+
+The tracked contract lives at [pacts/pachinko-client-pachinko.json](pacts/pachinko-client-pachinko.json) (with provider-state setup notes in [pacts/README.md](pacts/README.md)). Never edit it by hand. When you change `tests/contract.py`, regenerate it with:
+
+```sh
+just pact
+```
+
+`just check` regenerates the contract in memory and fails if the tracked file differs, so contract changes always show in the diff ([decision 0022](docs/decisions/0022-committed-pact-contract.md)).
+
+The commit whose wire the specifications describe is recorded in [docs/specs/wire.allium](docs/specs/wire.allium) and [docs/terminology.md](docs/terminology.md), which a test keeps in sync. It moves only with a new decision record that amends the specifications first.
 
 ### Updating snapshots
 
@@ -98,7 +112,7 @@ git worktree remove ../pachinko_client-example
 
 ## Layout and conventions
 
-- **Source and tests:** Package code lives in `src/pachinko_client/` and tests in `tests/`. Keep Typer out of `import pachinko_client` ([decision 0007](docs/decisions/0007-typer-out-of-library-import.md)).
+- **Source and tests:** Package code lives in `src/pachinko_client/` and tests in `tests/`. The specifications in `docs/specs/` decide behaviour. Keep Typer out of `import pachinko_client` ([decision 0007](docs/decisions/0007-typer-out-of-library-import.md)).
 - **Copyright headers:** Every Python file (source, tests, scripts, and fixtures) opens with the Apache-2.0 copyright header ([decision 0001](docs/decisions/0001-copyright-headers.md)).
 - **Tickets:** Work tickets live in `.scratch/<feature>/issues/NN-slug.md` and are committed.
 - **Scratch space:** Keep disposable notes and temporary files in `ai_tmp/` (gitignored).

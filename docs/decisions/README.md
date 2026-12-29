@@ -41,7 +41,7 @@ Add each new record to the index below.
 | [0005](0005-no-biscuit-games-tooling.md) | Self-contained tooling without `biscuit-games-tooling` |
 | [0006](0006-httpx2-over-httpx.md) | Use `httpx2` instead of `httpx` |
 | [0007](0007-typer-out-of-library-import.md) | Keep Typer out of the library import |
-| [0008](0008-pact-contract-testing.md) | Pact consumer contracts instead of a live server |
+| [0008](0008-pact-contract-testing.md) | Pact consumer contracts instead of a live server (superseded by [0021](0021-rebuild-server-wire-and-end-to-end-tests.md)) |
 | [0009](0009-respx2-for-client-http-faking.md) | `respx2` for client-side HTTP transport faking |
 | [0010](0010-coverage-and-wheel-smoke.md) | Coverage floor and offline wheel smoke test |
 | [0011](0011-banned-imports-and-no-mocks.md) | Banned imports and no mocks |
@@ -54,3 +54,5 @@ Add each new record to the index below.
 | [0018](0018-mvp-client-scope.md) | MVP client scope and wire contract |
 | [0019](0019-client-spec-layout-and-wire-imports.md) | Client specification layout, wire imports, and amendment rule |
 | [0020](0020-inline-snapshots.md) | Inline snapshots beside assertions |
+| [0021](0021-rebuild-server-wire-and-end-to-end-tests.md) | Rebuild, server wire, and end-to-end tests (section 4 superseded by [0022](0022-committed-pact-contract.md)) |
+| [0022](0022-committed-pact-contract.md) | A committed Pact contract instead of the service binary |

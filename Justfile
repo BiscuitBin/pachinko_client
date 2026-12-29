@@ -97,6 +97,10 @@ snapshots *args:
     uv run --frozen pytest --inline-snapshot=create,fix "$@" || [ "$?" -eq 1 ]
     uv run --frozen pytest --inline-snapshot=disable "$@"
 
+# Rewrite pacts/pachinko-client-pachinko.json from tests/contract.py.
+pact:
+    uv run --frozen python tests/contract.py
+
 # Run the test suite under coverage and enforce the floor in .coveragerc.
 coverage:
     #!/bin/sh
@@ -121,7 +125,7 @@ wheel-smoke *args:
 spec-gate *paths:
     UV_OFFLINE=1 uv run --frozen python scripts/spec_gate.py ${1+"$@"}
 
-# Run every check offline, stopping at the first failure or worktree change.
+# Run every check offline, contract tests included, stopping at the first failure or worktree change.
 check:
     UV_OFFLINE=1 uv run --frozen python scripts/check.py --just "{{just_executable()}}" \
         secret-scan \

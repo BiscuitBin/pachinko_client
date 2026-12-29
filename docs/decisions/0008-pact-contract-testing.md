@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (contract delivery mechanism open)
+Superseded by [0021: Rebuild, server wire, and end-to-end tests](0021-rebuild-server-wire-and-end-to-end-tests.md)
 
 ## Context
 

@@ -3,10 +3,6 @@
 -- Pull and lease-read specification (`POST /consumers/{consumer_id}/pull` and
 -- `GET /consumers/{consumer_id}/lease`) for the `pachinko_client` library and
 -- `pachinko-client` CLI (decision 0018).
---
--- AHEAD-OF-IMPLEMENTATION NOTE: `LeaseLibrarySurface`, `PullWireSurface`,
--- `LeaseReadWireSurface`, and `LeaseCliSurface` are specified ahead of
--- implementation and are implemented in ticket 05. Ticket 10 removes this note.
 
 use "./wire.allium" as wire
 use "./client.allium" as client
@@ -46,6 +42,10 @@ value HeldRecord {
 -- (`NoPocket()`, ticket 05; carries no fields).
 value NoPocket {}
 
+-- Data reply of `PachinkoClient.pull` when `limit == 0` and the consumer
+-- holds no active lease (`NothingClaimed()`; carries no fields).
+value NothingClaimed {}
+
 ------------------------------------------------------------
 -- Entities
 ------------------------------------------------------------
@@ -69,20 +69,24 @@ entity Batch {
     }
 }
 
--- Discriminated return type of `PachinkoClient.pull` (`PullResult = Batch | NoPocket`,
--- ticket 05), leaving room to add `NothingClaimed` additively when upstream
--- T46 lands.
+-- Discriminated return type of `PachinkoClient.pull`
+-- (`PullResult = Batch | NoPocket | NothingClaimed`, ticket 05).
 entity PullResult {
-    result_kind: has_batch | has_no_pocket
+    result_kind: has_batch | has_no_pocket | has_nothing_claimed
     batch: Batch?
     no_pocket: NoPocket?
+    nothing_claimed: NothingClaimed?
 
     invariant BatchPullResult {
-        result_kind = has_batch implies batch != null and no_pocket = null
+        result_kind = has_batch implies batch != null and no_pocket = null and nothing_claimed = null
     }
 
     invariant NoPocketPullResult {
-        result_kind = has_no_pocket implies no_pocket != null and batch = null
+        result_kind = has_no_pocket implies no_pocket != null and batch = null and nothing_claimed = null
+    }
+
+    invariant NothingClaimedPullResult {
+        result_kind = has_nothing_claimed implies nothing_claimed != null and batch = null and no_pocket = null
     }
 }
 
@@ -109,14 +113,15 @@ entity PullCall {
     consumer_id: String
     limit: Integer
     result: PullResult?
-    pull_state: pending | batch_returned | no_pocket_returned | refused | failed
+    pull_state: pending | batch_returned | no_pocket_returned | nothing_claimed_returned | refused | failed
 
     transitions pull_state {
         pending -> batch_returned
         pending -> no_pocket_returned
+        pending -> nothing_claimed_returned
         pending -> refused
         pending -> failed
-        terminal: batch_returned, no_pocket_returned, refused, failed
+        terminal: batch_returned, no_pocket_returned, nothing_claimed_returned, refused, failed
     }
 
     invariant ValidPullInputs {
@@ -149,6 +154,8 @@ entity LeaseReadCall {
 ------------------------------------------------------------
 
 default NoPocket empty_no_pocket = {}
+
+default NothingClaimed empty_nothing_claimed = {}
 
 ------------------------------------------------------------
 -- Surfaces
@@ -187,18 +194,19 @@ surface LeaseLibrarySurface {
         -- to bytes, signed 64-bit ranks, shape-checked `LeaseId`, non-negative
         -- `expires_at`, empty `pocket_key` and `record_key` accepted on
         -- decode). HTTP `200` with `{"outcome": "no_pocket"}` returns
-        -- `NoPocket()` as data. An unknown `"outcome"` (including unlanded T46
-        -- `"nothing_claimed"` at pin `2df967e4149c31a71b515d55093835d84905494e`),
+        -- `NoPocket()` as data. HTTP `200` with
+        -- `{"outcome": "nothing_claimed"}` returns `NothingClaimed()` as data.
+        -- An unknown `"outcome"`,
         -- bad `lease_id`, bad rank, bad base64 payload, or malformed JSON fails
-        -- closed with `ProtocolError`. Documented refusals are
-        -- `400 bad_request`, `413 body_too_large`, `408 request_timeout`
-        -- (raises `PullTimeoutError` carrying `consumer_id`), and
-        -- `503 not_ready`; any refusal from the 11-row map maps to its typed
+        -- closed with `ProtocolError`. The service's refusals on this route are
+        -- `400 bad_request` and `413 body_too_large`; any refusal from the
+        -- 11-row map maps to its typed
         -- `RefusalError` through `client/WireRefusalMappingSurface` (with
-        -- `408 request_timeout` always mapping to `PullTimeoutError`). Never
-        -- retried automatically. At pin `2df967e`, `limit == 0` with no active
-        -- lease claims a queued pocket and answers an empty `Batch` (or
-        -- `NoPocket` when none is queued); under an active lease it answers an
+        -- `408 request_timeout`, which the service does not send and a proxy
+        -- may, always mapping to `PullTimeoutError` carrying `consumer_id`).
+        -- Never retried automatically. `limit == 0` with no active lease claims
+        -- nothing and answers `NothingClaimed`, whether or not a pocket is
+        -- queued; under an active lease it answers an
         -- empty `Batch` and extends the lease.
 
     @guarantee PullRecoverFirstRule
@@ -227,8 +235,8 @@ surface LeaseLibrarySurface {
         -- retry after `408` or transport failure, though never automatic). HTTP
         -- `200` with empty body or missing `lease_id`, HTTP `204` with a
         -- non-empty body, unknown `mark`, invalid rank/payload/`lease_id`, or
-        -- malformed JSON fails closed with `ProtocolError`. Documented
-        -- refusals are `408 request_timeout` and `503 not_ready` (no request
+        -- malformed JSON fails closed with `ProtocolError`. The service refuses
+        -- no request the client can send on this route (no request
         -- body, so no `body_too_large`); any refusal from the 11-row map maps
         -- to its typed `RefusalError` (never `PullTimeoutError`) through
         -- `client/WireRefusalMappingSurface`.
@@ -247,6 +255,8 @@ surface PullWireSurface {
         DeliverPullBatch(service, call, lease_id, pocket_key, expires_at, records)
             when call.pull_state = pending
         DeliverPullNoPocket(service, call)
+            when call.pull_state = pending
+        DeliverPullNothingClaimed(service, call)
             when call.pull_state = pending
         DeliverPullRefusal(service, call, refusal)
             when call.pull_state = pending
@@ -288,6 +298,8 @@ surface LeaseCliSurface {
             when options.base_url != null and options.base_url != ""
         RunCliPullNoPocket(operator, options)
             when options.base_url != null and options.base_url != ""
+        RunCliPullNothingClaimed(operator, options)
+            when options.base_url != null and options.base_url != ""
         RunCliLeasePresent(operator, options)
             when options.base_url != null and options.base_url != ""
         RunCliLeaseNone(operator, options)
@@ -298,8 +310,9 @@ surface LeaseCliSurface {
         -- `--limit 1`) prints
         -- `{"outcome": "batch", "lease_id": "<uuid>", "pocket_key": "...", "expires_at": <int>, "records": [{"record_key": "...", "rank": <int>, "payload": "<base64>"}]}`
         -- (payloads encoded with `encode_payload`) on stdout (empty stderr) and
-        -- exits `0`, or prints `{"outcome": "no_pocket"}` on stdout (empty
-        -- stderr) and exits `4`. `PullTimeoutError` writes stderr JSON
+        -- exits `0`, prints `{"outcome": "no_pocket"}` on stdout (empty
+        -- stderr) and exits `4`, or prints `{"outcome": "nothing_claimed"}` on
+        -- stdout (empty stderr) and exits `7`. `PullTimeoutError` writes stderr JSON
         -- including `"consumer_id"` and exits `31`. Transport (`10`), transport
         -- timeout (`11`), and protocol (`12`) errors keep their uniform exit
         -- codes and require recover-first semantics; other refusals and errors
@@ -355,7 +368,8 @@ rule DeliverPullBatch {
         let pull_result = PullResult.created(
             result_kind: has_batch,
             batch: pulled_batch,
-            no_pocket: null
+            no_pocket: null,
+            nothing_claimed: null
         )
         call.result = pull_result
     ensures: call.pull_state = batch_returned
@@ -368,10 +382,25 @@ rule DeliverPullNoPocket {
         let pull_result = PullResult.created(
             result_kind: has_no_pocket,
             batch: null,
-            no_pocket: empty_no_pocket
+            no_pocket: empty_no_pocket,
+            nothing_claimed: null
         )
         call.result = pull_result
     ensures: call.pull_state = no_pocket_returned
+}
+
+rule DeliverPullNothingClaimed {
+    when: DeliverPullNothingClaimed(service, call)
+    requires: call.pull_state = pending
+    ensures:
+        let pull_result = PullResult.created(
+            result_kind: has_nothing_claimed,
+            batch: null,
+            no_pocket: null,
+            nothing_claimed: empty_nothing_claimed
+        )
+        call.result = pull_result
+    ensures: call.pull_state = nothing_claimed_returned
 }
 
 rule DeliverPullRefusal {
@@ -482,6 +511,18 @@ rule RunCliPullNoPocket {
         command: pull,
         exit_class: no_pocket_data,
         exit_code: 4,
+        stdout_json: true,
+        stderr_json: false
+    )
+}
+
+rule RunCliPullNothingClaimed {
+    when: RunCliPullNothingClaimed(operator, options)
+    requires: options.base_url != null and options.base_url != ""
+    ensures: client/CliRouteInvocation.created(
+        command: pull,
+        exit_class: nothing_claimed_data,
+        exit_code: 7,
         stdout_json: true,
         stderr_json: false
     )

@@ -40,6 +40,7 @@ expose = [
   "LeaseNotYoursError",
   "MarkConflictError",
   "NoPocket",
+  "NothingClaimed",
   "NotReadyError",
   "PachinkoClient",
   "PachinkoError",
