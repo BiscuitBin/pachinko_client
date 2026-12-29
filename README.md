@@ -19,7 +19,7 @@ pip install "pachinko-client @ git+https://github.com/BiscuitBin/pachinko_client
 It talks to a running service, which needs [Rust](https://rustup.rs/) to build:
 
 ```sh
-cargo install --git https://github.com/BiscuitBin/pachinko --locked pachinko
+cargo install --git https://github.com/BiscuitBin/pachinko --rev 896f3351e3d120f485a869c604dccabedc15d270 --locked pachinko
 pachinko serve
 ```
 
