@@ -4,7 +4,7 @@
 
 Accepted
 
-Supersedes section 4 of [0021](0021-rebuild-server-wire-and-end-to-end-tests.md), and what its section 2 and its consequences say about `.service-commit`, `.tools/`, `PACHINKO_BIN`, and Rust. The rest of 0021 stands. In [0009](0009-respx2-for-client-http-faking.md) and [0011](0011-banned-imports-and-no-mocks.md), "Pact" is meant literally again.
+Supersedes section 4 of [0021](0021-rebuild-server-wire-and-end-to-end-tests.md), and what its section 2 and its consequences say about `.service-commit`, `.tools/`, `PACHINKO_BIN`, and Rust. The rest of 0021 stands. The item of [0018](0018-mvp-client-scope.md) that keeps Pact files in a gitignored folder and defers their delivery no longer holds; its rule of one pin does. In [0009](0009-respx2-for-client-http-faking.md) and [0011](0011-banned-imports-and-no-mocks.md), "Pact" is meant literally again.
 
 ## Context
 
@@ -29,13 +29,13 @@ The maintainer asked for the opposite direction: this project stops depending on
 
 The README's examples run against rows of the same table, so what the README shows is part of what the service promises.
 
-### 3. The service can set up every state through its own API
+### 3. The service can set up every state without a test hook
 
 [`pacts/README.md`](../../pacts/README.md) is the hand-off to the service. It lists each provider state with its parameters and what it returns. Four rules keep the contract verifiable:
 
 - **Every interaction starts from `the queue is empty`.** A pull takes the front pocket of the whole queue, so a record left by one interaction changes the next.
-- **States are few and take parameters.** Each one can be set up with requests the service already answers, and one `serve` flag. None needs a test hook in the service.
-- **What the service makes up is matched by shape.** A lease id is a hyphenated lower-case UUID, `expires_at` is an integer, and a refusal's `message` is any text. Everything else is matched exactly. A request that names a held lease takes its id from the provider state's `lease_id`.
+- **States are few and take parameters.** The first is a service started afresh, with one `serve` flag where the state names it. Every other one is set up with requests the service already answers. None needs a test hook in the service.
+- **What the service makes up is matched by shape.** A lease id is a hyphenated lower-case UUID, `expires_at` is an integer, and a refusal's `message` is any text. Everything else is matched exactly. A request that names a lease the states made takes its id from the provider state's `lease_id`; an id that was never granted is written out.
 - **Each refusal is asked for in a request that a later check would refuse too**, where one exists, so the order of the service's checks is part of the contract.
 
 ### 4. What the contract cannot hold stays with `respx2`
@@ -54,5 +54,5 @@ The README's examples run against rows of the same table, so what the README sho
 - **Nothing in this repository notices when the service changes.** Drift is caught where the service verifies the contract, and until `BiscuitBin/pachinko` does that in its own CI, it is caught nowhere. This is the gap that 0021 closed, and it is open again until then.
 - The contract is verified once, by hand, against the service at the commit in `wire.allium`, before it is handed off. The ticket records the run.
 - `pact-python` is a development dependency again, pinned exactly. It brings a native library, and wheels exist for every platform CI uses. Its anonymous usage reporting is turned off.
-- Pact's mock server matches a lease route by the shape of its id, so it would accept another well-formed id. `tests/test_routes.py` compares the exact path.
+- Pact's mock server matches a lease route by the shape of its id, so it would accept another well-formed id. `tests/test_routes.py` checks that each action sends the id it was given.
 - Revisit the delivery by file if a second consumer or several service versions need the contract at once; that is what a broker is for.
