@@ -1,106 +1,126 @@
-# 09: Held-lease helper
+# 09: Live leases and `hold()`
 
-**What to build:** The library gets an `async with` helper that holds a consumer's lease while the caller's code runs.
+**What to build:** `Batch` and `Lease` become live objects bound to the client that returned them, and `hold()` on either keeps the lease renewed while the caller's code runs. This replaces `PachinkoClient.hold_lease`, which the maintainer rejected on pull request 25 as overcomplicated: it asked the caller for a task group, a policy, ids, and keys.
 
-- **While it is held:** the helper renews the lease in the background, at the cadence decision 0018 chose.
-- **On exit:** it releases the lease, whether the body returns, raises or is cancelled.
-- **If a renew fails:** the helper does what 0018 decided for that failure, such as cancelling the body with a typed error.
+```python
+batch = await client.acquire_lease("consumer-1", limit=10)  # was client.pull
+if isinstance(batch, Batch):
+    async with batch.hold():                # no task group, no policy
+        for record in batch.records:
+            await batch.ack(record)         # no ids or keys to pass
+        more = await batch.pull(10)         # more records, same lease
+    print(batch.release_result.pocket)
 
-The CLI gets no new command, because it stays one command per route.
+lease = await client.get_lease("consumer-1")  # recovery: same shape, no renew first
+if lease is not None:
+    async with lease.hold(): ...
+```
 
-The wire facts this relies on (`http-api.md`, "Routes" and the paragraphs on a lease's end and on a lost batch):
+**Starting point:** the tree of `main` at `ec7b05c`, merged into this branch. The earlier version of this interface, built on the client that `main` has since deleted, is at `a4fff5b` (`git show a4fff5b:docs/decisions/0021-live-leases-and-hold.md`). Read it for intent only. Copy no code from it: its helper was 900 lines, and this one should be 200 to 300.
 
-- The client sees only `expires_at`, in milliseconds on the server's clock. It knows neither the lease TTL nor the clock offset.
-- A pull, ack, nack or renew under the lease extends it. A refused action extends nothing.
-- A lease that is not extended lapses some time after `expires_at`. The delay is up to one sweep, plus the sweep in progress and the command being applied, and a sweep reads the clock once. There is no upper bound the client can rely on. After the lapse, every lease route answers `lease_not_active`.
-- Release ends the lease and reconciles the held set. A release applied before the lapse succeeds even when it is late.
-- A batch lost to a 408 or a disconnect is recovered through the lease read, `GET /consumers/{consumer_id}/lease`, which returns `lease_id` and the held set and does not extend the lease. A pull with `{"limit": 0}` also returns the lease id, and extends the lease.
+**Blocked by:** nothing.
 
-One fact about the server's clock comes from upstream decision 0026 ("Open point 7: the source"), not `http-api.md`: its clock is anchored monotonic (T55), so after a host suspend that the monotonic clock does not count, its `expires_at` stamps fall behind true time. The hand-back cites it from 0026.
+**Status:** in progress
 
-**Constraints:**
+## Interface
 
-- Structured concurrency only (decision 0012, and 0018's ruling on whose task group the helper uses):
-  - no detached tasks;
-  - the renew loop lives in the task group 0018 chose;
-  - every task the helper starts has finished when the `async with` exits, and the helper never cancels a task it did not start, other than the body it wraps, through a cancel scope around that body;
-  - cancellation and timeouts use anyio cancel scopes.
-- The release on exit runs in a shielded cancel scope, bounded by `anyio.move_on_after` with the bound 0018 chose.
-- No mocks (decision 0011). Timing is driven through the injectable interval or clock that 0018 chose, against respx2 only. The renew and release wire contracts are ticket 07's Pact interactions (decisions 0008 and 0009). There are no real sleeps beyond a small bound, and every test runs on asyncio and trio.
-- Follow decision 0018 and the spec. Confirm or amend the helper part of `docs/specs/` first on this branch, and say so in the hand-back if it changed.
-- Do not weaken `tests/test_structured_concurrency.py`. Today its AST check covers only `anyio.run`, and nothing checks task groups statically. If the helper needs a static rule, such as "no task group outside an `async with`", add it there with a positive control.
-- Do not depend on or copy from biscuit-games-tooling. Pushing, opening pull requests and changing GitHub settings each need the maintainer's authorization.
+- **Added:** `PachinkoClient.acquire_lease(consumer_id, limit)`, and on `Batch` and `Lease`: `consumer_id`, `release_result`, `ack(record)`, `nack(record)`, `pull(limit)`, `renew()`, `release()`, `hold()`.
+- **Removed:** `PachinkoClient.pull`, `PachinkoClient.hold_lease`, `HeldLease`, `LeaseHoldPolicy`, `DEFAULT_LEASE_HOLD_POLICY`.
+- **Unchanged:** every other route method, `PullResult`, `PullTimeoutError`, `LeaseLostError` and `LeaseReleaseError` (apart from their message text), and the CLI, including its `pull` command and every byte of its JSON.
+- **The wire does not change.** `pacts/pachinko-client-pachinko.json` stays byte for byte as it is, and `tests/contract.py` gains no interaction.
 
-**Blocked by:** 07 (Renew and release). If decision 0018 has the helper offer ack or nack on what it yields, ticket 06 blocks this ticket too. Ticket 01's hand-back flags that, and the maintainer adds the edge here and in the README.
+## Design notes
 
-**Status:** implemented by the rebuild ([decision 0021](../../../docs/decisions/0021-rebuild-server-wire-and-end-to-end-tests.md)); the review and rebase boxes are open
+Settled. A gap or a conflict is a question for the maintainer, not a choice for the builder.
 
-## Behaviour
+### Modules
 
-Each criterion is a test on both backends.
+- `_hold.py` becomes `_lease.py`. It holds `Batch`, `Lease`, `PullResult`, their one private base, and `hold()`. Start from `LeaseHold` in `_hold.py`: its release, its notes, and its error precedence already fit.
+- `_wire.py` does not import `_lease.py`. Its `decode_pull` and `decode_lease` return the checked fields as one small private value (`NoPocket` and `NothingClaimed` stay as they are), and `_client.py` makes the live objects from it, with the client and the `consumer_id`.
+- `_lease.py` imports `_client.py` for type checking only, as `_hold.py` does.
 
-- [x] A body that returns normally: the lease was renewed at least once when the body outlasts one interval, and it is released exactly once on exit.
-- [x] A body that raises: the release still runs, and the body's exception reaches the caller unchanged. It is not wrapped in an `ExceptionGroup`, unless 0018 decided otherwise.
-- [x] The caller cancels the scope around the helper: the release still runs, shielded and within its bound, and the cancellation still propagates.
-- [x] A renew answers `lease_not_active` or `lease_not_yours`: the body is cancelled or not, a release is sent or not, and the caller sees the error, each as 0018 decided.
-- [x] A renew fails with a transport error or a 408: the helper behaves as 0018 decided, with a test for each path. If 0018 allows retries, a test shows they stop at 0018's bound.
-- [x] The release fails or exceeds its bound: the helper exits within the bound, and the caller sees what 0018 says. It never hangs.
-- [x] Lost-batch recovery behaves as 0018 decided: done by the helper through the lease read or `limit: 0`, or documented as the caller's job, with an example.
-- [x] No task the helper started outlives the `async with`. A test checks this in every path above. If the helper borrows the caller's task group, the test also shows that the caller's other tasks keep running.
+### The live objects
 
-## Library surface
+- **Public fields, in constructor order:** `lease_id`, `consumer_id`, `pocket_key`, `expires_at`, `records`, `release_result=None`. They are read-only to callers. Equality is by exact type and these six fields; `repr` shows only them; the objects are not hashable.
+- **Not bound to a client:** the constructor works without one, so that tests can state an expected value. Calling any method on such an object raises `InvalidArgumentError`.
+- **Order of checks:** bound, then client open (`ClientClosedError`), then arguments and the lease's state. Nothing is sent if one fails.
+- **`expires_at` only ever rises**, from the reply to any ack, nack, pull, or renewal.
+- **A lease is over** once it is released, or once any reply shows that it has ended: `lease_not_active` or `lease_not_yours` to any request on it, or a pull that proves it (below). On a lease known to be over, `hold()`, `pull()`, and `release()` raise `InvalidArgumentError`; `ack`, `nack`, and `renew` still ask the service.
+- **`ack` and `nack`** take a record of this lease's `records`; any other value raises `InvalidArgumentError`. The mark on a `HeldRecord` is as it was read and does not change.
+- **One lock for each object** is held around renew, release, and pull, and not around ack or nack. A call that waited for it checks again whether the lease is over.
 
-- [x] The helper and its error types are public under the names 0018 gives. The CLI does not import them, so they go in `__all__` and not in `tach.toml` `expose`. The exact `__all__` assertions in `tests/test_api.py` and `scripts/wheel_smoke.py`, and `REQUIRED_PACKAGE_FILES` and `REQUIRED_SDIST_FILES` for any new module, are updated in the same change.
+### `pull` on a live lease
 
-## Done
+The service does not tie a pull to a lease ([BiscuitBin/pachinko#115](https://github.com/BiscuitBin/pachinko/issues/115)), so a pull after a lapse can claim a new one.
 
-- [ ] `just check` passes
-- [ ] Commit the spec confirmation or amendment and a test plan (an extra `## Test plan` section in this ticket). Then run the `design` review in `.scratch/mvp-client/README.md`, and fix or rebut each finding before you implement.
-- [ ] Before hand-back, rebase onto the current `main` and resolve conflicts in the shared files the README lists by keeping every gate already on `main`. Re-run `just check`, then run the `handback` review, and fix or rebut each finding.
-- [x] Fail-then-pass evidence in the hand-back:
-  - the cancellation test failing when the release is not shielded, then passing;
-  - the failed-renew test failing when the renew error is swallowed, then passing.
-- [ ] The hand-back has the review table and the wire facts relied on, with their `http-api.md` sections.
+| Reply | What happens |
+| --- | --- |
+| Same lease, same pocket | The records are added to `records` and returned; a `Lease` gets them as `HeldRecord` with `Mark.UNSETTLED`. |
+| Same lease, another pocket | `ProtocolError` |
+| `NoPocket` or `NothingClaimed` | The lease is over: `LeaseLostError`. Nothing to release. |
+| Another lease, at any limit, `0` included | The lease is over: `LeaseLostError`. The other lease is released first, shielded and within 5 s, unless this client is holding it. A failed release, or one left out, is a note on the error. |
+| A failure | As from `acquire_lease`, `PullTimeoutError` included. |
+
+The cause of these `LeaseLostError`s is a `LeaseNotActiveError` whose message says what the pull showed.
+
+### `hold()`
+
+- **It owns its task group**, the only one in `src/`. What leaves the block is never a group that `hold()` made: `LeaseLostError`, `LeaseReleaseError`, or the caller's own exception, unchanged. That includes a `SystemExit` or a `KeyboardInterrupt`. To do so, catch the body's exception inside the task group and raise it after the group has closed. No code takes groups apart.
+- **Entry:** the checks above, then holding the same lease twice on one client (through either object) raises `InvalidArgumentError`, then `checkpoint_if_cancelled()`. Calling `hold()` raises nothing by itself. Entering sends nothing and does not wait for a renewal.
+- **Startup is as in [decision 0021](../../../docs/decisions/0021-rebuild-server-wire-and-end-to-end-tests.md) section 3:** `start_soon`, with a scope that is shielded from the beginning.
+- **When to renew:** at half the time left until `expires_at` by the local wall clock, and at once if a second or less is left. After an attempt, wait at least 1 s before the next cycle. When a wait ends, look at `expires_at` again: if it has moved, wait again from the new value; if not, renew. Nothing has to wake the wait early.
+- **Retries:** only `TransportError` (timeouts included) and `RequestTimeoutError`, after 1, 2, 4, 8, and then every 16 s, for as long as the next attempt would start before `expires_at` by the local clock. The first attempt is always made and may take 10 s; a retry may take 10 s or the time left, whichever is shorter. Waiting for the lock does not count. Any other exception is final.
+- **A lost lease:** the body is cancelled and `LeaseLostError` is raised.
+- **The body sees the end first:** if one of the body's own calls shows that the lease is over, renewing stops quietly. That call's error reaches the body, and `hold()` adds no `LeaseLostError` of its own.
+- **Exit:** stop the renewals, then release, shielded, within 5 s including any wait for the lock. No release is sent for a lease that is over. No task outlives the block.
+- **Which error wins:** the order `LeaseHold.renewed_in` states today, with the notes it adds.
+- **One private object** holds the clock, the sleep, and the limits, so that tests can replace them. It is not public.
+- **Very large `expires_at`:** any integer the decoder accepts must not make the arithmetic overflow.
+
+### Errors
+
+The messages name the cause by `type(cause).__name__` instead of its `repr`. The cause itself stays on `.cause` and `__cause__`. Nothing more elaborate.
+
+### Known limits, to be stated in the docs
+
+- `expires_at` comes from the service's clock. A service clock more than one lease lifetime ahead of the client's loses the lease; one that far behind renews every second, without retries.
+- `pull` knows only the leases that this client is holding. One held by another client or process, or one that is not inside `hold()`, can be released by mistake after a lapse.
+
+## Steps
+
+1. **Specifications and decision.**
+   - `docs/decisions/0023-live-leases-and-hold.md`, short, with its index row. It amends 0012 (one task group owned by the library), 0018, and 0021, whose text stays as it is.
+   - `helper`, `lease`, `client`, `wire`, and `renew_release` in `docs/specs/`, and the clock note in `settle`. `expires_at` is no longer called incomparable with the local clock: `hold()` compares them, within the limits above.
+2. **Code, test-first.** `cli.py` calls `acquire_lease` and prints named fields instead of `asdict(...)`.
+3. **Tests, on the harness that is there.**
+   - Rewrite `tests/test_hold_lease.py`. Keep its cases for error precedence, cancellation, and startup, moved onto `hold()`. Add renewal timing, the live methods, double holds, and every row of the `pull` table.
+   - Update `tests/routes.py`, `contract.py`, `test_client.py`, `test_routes.py`, `test_contract.py`, `test_wire.py`, `test_api.py`, and `test_readme.py`, and `scripts/wheel_smoke.py`.
+   - `tests/test_structured_concurrency.py`: `create_task_group` is allowed in `src/` at one call site, in `_lease.py`. Add controls that fail for a second call there, a call in another module, and an aliased import.
+   - `tests/test_readme.py`: the contract's rows answer `expires_at: 9`, which makes `hold()` renew at once. Serve copies of the pull and lease rows with an expiry far in the future; leave the table itself alone.
+4. **Docs:** the consume and recovery examples in `README.md`, `AGENTS.md`, `docs/terminology.md`, and the clock note in `_wire.py`. The recovery example acks what it prints, because the contract has a release row for that (`release ends a lease as idle when its only record is acked`) and none for a release straight after a lease read.
+
+## Acceptance criteria
+
+Each behaviour has a test on both backends.
+
+- [ ] The interface and every design note above hold.
+- [ ] A test fails, on both backends, for each of these deliberate breaks:
+  - the exit release is not shielded;
+  - a failed renewal is swallowed;
+  - the renewals are not shielded from the start;
+  - an `expires_at` that has moved is ignored when a wait ends;
+  - a lease that another task holds on this client is released by `pull`.
+- [ ] The stubbed replies to renew and release pass through a real checkpoint, so that an unshielded request cannot finish by luck.
+- [ ] No test waits on the real clock for more than a small bound.
+- [ ] The CLI's output is the same as `main`'s for every contract row, and `git diff origin/main -- pacts/` is empty.
+- [ ] `git grep -nE 'hold_lease\(|LeaseHoldPolicy|HeldLease|LEASE_HOLD_POLICY' -- src tests scripts README.md AGENTS.md docs/specs` finds nothing.
+- [ ] `just check` passes and leaves the worktree unchanged.
+- [ ] Against the real service at `896f335` with a 3 s lease: `hold()` outlives the lease time, a lapse raises `LeaseLostError`, and both README lease examples work.
+
+## Not included
+
+Tracking consumers and the leases they have outstanding. That is a proposed follow-up, not a ticket.
 
 ## Hand-back
 
-The helper was built in the rebuild, not as a slice of its own, so there was no separate branch, test plan, or spec amendment: `docs/specs/helper.allium` was implemented as it stood.
-
-### Review table
-
-Neither reviewer of `.scratch/mvp-client/README.md` was run at either moment, so both review boxes stay open for the maintainer, and so does the rebase that belongs to the hand-back review.
-
-`just check` passes at `40cdf83`; ticket 10's hand-back quotes the run.
-
-### Behaviour and tests
-
-All in `tests/test_hold_lease.py`, on both backends, unless another file is named.
-
-| Criterion | Test |
-| --- | --- |
-| Normal return | `test_renews_at_every_interval_*`; on a real lease `test_hold_lease_outlives_the_ttl_and_releases` in `tests/test_end_to_end.py` |
-| Body raises | `test_body_error_always_wins` |
-| Caller cancels | `test_outer_cancellation_wins_over_our_errors`, `test_body_error_wins_over_cancellation_during_release` |
-| Renewal refused | `test_ended_lease_is_not_released`; on a real lapse `test_hold_lease_reports_a_lapse` in `tests/test_end_to_end.py` |
-| Renewal fails on the way | `test_retryable_failures_*`, `test_failed_renewal_cancels_the_body_and_still_releases` |
-| Release fails | `test_failed_release_is_raised_after_a_normal_body`, `test_lost_lease_notes_a_failed_release` |
-| Lost batch | The caller's job: the README's recovery example, run by `tests/test_readme.py` |
-| No task outlives the block | A check in the shared `Service.hold` of every test, and `test_siblings_never_notice_*` |
-
-### Fail-then-pass evidence
-
-Each change was made to `src/pachinko_client/_hold.py`, run, and undone. After the last one, all of `tests/test_hold_lease.py`, `tests/test_end_to_end.py`, and `tests/test_readme.py` passed again (140 tests).
-
-| Change | Failed |
-| --- | --- |
-| The release is not shielded | 12 tests, among them every body case of `test_outer_cancellation_wins_over_our_errors` |
-| The renewal's error is swallowed | All 14 cases of `test_failed_renewal_cancels_the_body_and_still_releases` and `test_ended_lease_is_not_released`, and both of `test_hold_lease_reports_a_lapse` |
-| The lease is never renewed | Both cases of `test_hold_lease_outlives_the_ttl_and_releases` and of `test_hold_lease_reports_a_lapse` |
-
-### Wire facts relied on
-
-Renew and release as decision 0021 states them, checked against the service itself rather than read from `http-api.md`: a renewal extends `expires_at`, a lapsed lease answers `lease_not_active`, and a release answers the pocket's fate and the lease id.
-
-### Spec divergence
-
-None. On trio, a cancelled scope rebuilds an `ExceptionGroup` that the body raised, so the helper carries the body's exception past the scope to keep it unchanged, as the specification asks.
+To be written.
