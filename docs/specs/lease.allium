@@ -3,7 +3,7 @@
 -- Lease acquisition, lease read, and live `Batch` / `Lease` specification
 -- (`POST /consumers/{consumer_id}/pull`, `GET /consumers/{consumer_id}/lease`,
 -- and live lease methods) for `pachinko_client` and the `pachinko-client` CLI
--- (decisions 0018, 0021, and 0023).
+-- (decisions 0018, 0021, and 0024).
 
 use "./wire.allium" as wire
 use "./client.allium" as client

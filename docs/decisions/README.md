@@ -56,4 +56,5 @@ Add each new record to the index below.
 | [0020](0020-inline-snapshots.md) | Inline snapshots beside assertions |
 | [0021](0021-rebuild-server-wire-and-end-to-end-tests.md) | Rebuild, server wire, and end-to-end tests (section 4 superseded by [0022](0022-committed-pact-contract.md)) |
 | [0022](0022-committed-pact-contract.md) | A committed Pact contract instead of the service binary |
-| [0023](0023-live-leases-and-hold.md) | Live leases and `hold()` |
+| [0023](0023-test-the-package-not-the-tooling.md) | Test the package, not the tooling |
+| [0024](0024-live-leases-and-hold.md) | Live leases and `hold()` |

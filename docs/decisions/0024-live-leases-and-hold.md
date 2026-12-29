@@ -1,4 +1,4 @@
-# 0023: Live leases and `hold()`
+# 0024: Live leases and `hold()`
 
 ## Status
 
@@ -34,7 +34,7 @@ We replace `hold_lease` with live `Batch` and `Lease` objects bound to the clien
 
 ### 2. `hold()` owns one task group
 
-- Amends [0012](0012-structured-concurrency.md): `hold()` creates and owns the single `anyio.create_task_group()` allowed in `src/pachinko_client/` (in `_lease.py`). Every other structured-concurrency rule stands, and `tests/test_structured_concurrency.py` enforces the single call site.
+- Amends [0012](0012-structured-concurrency.md): `hold()` creates and owns the single `anyio.create_task_group()` allowed in `src/pachinko_client/` (in `_lease.py`). Every other structured-concurrency rule stands. Review enforces the single call site: [0023](0023-test-the-package-not-the-tooling.md) removed the pytest check of such rules.
 - What leaves `async with ...hold():` is never an `ExceptionGroup` created by `hold()`: `LeaseLostError`, `LeaseReleaseError`, or the caller's own exception (including `SystemExit`, `KeyboardInterrupt`, or a caller-raised `ExceptionGroup`) leaves unchanged. Catching the body's exception inside the task group and raising it after the group closes avoids unpacking exception groups.
 - Calling `hold()` raises nothing by itself. On entry it runs the standard checks, rejects holding the same lease twice on one client (through either object) with `InvalidArgumentError`, and calls `checkpoint_if_cancelled()`. Entering sends nothing and does not wait for a renewal. Startup uses `start_soon` with a scope shielded from the beginning, as in [0021](0021-rebuild-server-wire-and-end-to-end-tests.md) section 3.
 - If one of the body's own calls proves the lease is over, background renewal stops quietly, that call's error reaches the body, and `hold()` adds no `LeaseLostError`.

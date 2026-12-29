@@ -16,7 +16,7 @@ if lease is not None:
     async with lease.hold(): ...
 ```
 
-**Starting point:** the tree of `main` at `ec7b05c`, merged into this branch. The earlier version of this interface, built on the client that `main` has since deleted, is at `a4fff5b` (`git show a4fff5b:docs/decisions/0021-live-leases-and-hold.md`). Read it for intent only. Copy no code from it: its helper was 900 lines, and this one should be 200 to 300.
+**Starting point:** the tree of `main` at `ec7b05c`, merged into this branch, and then `7423a1a` (PR 29, which removed the tests of tooling), merged after the specifications were written. The earlier version of this interface, built on the client that `main` has since deleted, is at `a4fff5b` (`git show a4fff5b:docs/decisions/0021-live-leases-and-hold.md`). Read it for intent only. Copy no code from it: its helper was 900 lines, and this one should be 200 to 300.
 
 **Blocked by:** nothing.
 
@@ -89,13 +89,13 @@ The messages name the cause by `type(cause).__name__` instead of its `repr`. The
 ## Steps
 
 1. **Specifications and decision.**
-   - `docs/decisions/0023-live-leases-and-hold.md`, short, with its index row. It amends 0012 (one task group owned by the library), 0018, and 0021, whose text stays as it is.
+   - `docs/decisions/0024-live-leases-and-hold.md`, short, with its index row. It amends 0012 (one task group owned by the library), 0018, and 0021, whose text stays as it is.
    - `helper`, `lease`, `client`, `wire`, and `renew_release` in `docs/specs/`, and the clock note in `settle`. `expires_at` is no longer called incomparable with the local clock: `hold()` compares them, within the limits above.
 2. **Code, test-first.** `cli.py` calls `acquire_lease` and prints named fields instead of `asdict(...)`.
 3. **Tests, on the harness that is there.**
    - Rewrite `tests/test_hold_lease.py`. Keep its cases for error precedence, cancellation, and startup, moved onto `hold()`. Add renewal timing, the live methods, double holds, and every row of the `pull` table.
    - Update `tests/routes.py`, `contract.py`, `test_client.py`, `test_routes.py`, `test_contract.py`, `test_wire.py`, `test_api.py`, and `test_readme.py`, and `scripts/wheel_smoke.py`.
-   - `tests/test_structured_concurrency.py`: `create_task_group` is allowed in `src/` at one call site, in `_lease.py`. Add controls that fail for a second call there, a call in another module, and an aliased import.
+   - No tests of tooling, and the whole suite under a minute ([decision 0023](../../../docs/decisions/0023-test-the-package-not-the-tooling.md)). `create_task_group` has one call site in `src/`, in `_lease.py`; review checks that. Nothing tests the file lists in `scripts/wheel_smoke.py` any more, so check by hand that they name `_lease.py`.
    - `tests/test_readme.py`: the contract's rows answer `expires_at: 9`, which makes `hold()` renew at once. Serve copies of the pull and lease rows with an expiry far in the future; leave the table itself alone.
 4. **Docs:** the consume and recovery examples in `README.md`, `AGENTS.md`, `docs/terminology.md`, and the clock note in `_wire.py`. The recovery example acks what it prints, because the contract has a release row for that (`release ends a lease as idle when its only record is acked`) and none for a release straight after a lease read.
 

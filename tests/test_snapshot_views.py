@@ -2,12 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the snapshot text views in `snapshot_views`."""
 
-import re
-import shlex
 import subprocess
-import tomllib
 from http import HTTPStatus
-from pathlib import Path
 
 import httpx2
 import pytest
@@ -22,7 +18,6 @@ from snapshot_views import (
     request_view,
 )
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
 URL = "http://pachinko.invalid/pockets/a%2Fb/records/%2E%2E"
 
 
@@ -279,27 +274,3 @@ def test_case_name_of_a_sync_test_is_its_id(request: pytest.FixtureRequest, valu
     """A synchronous test has no backend to leave out."""
     assert value == 1
     assert case_name(request) == "only-case"
-
-
-def test_only_the_snapshots_recipe_writes_snapshots() -> None:
-    """Plain runs only report, in a terminal too, and the coverage gate compares plain values."""
-    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    config = pyproject["tool"]["inline-snapshot"]
-    justfile_text = (REPO_ROOT / "Justfile").read_text(encoding="utf-8")
-
-    assert config["default-flags"] == ["report"]
-    assert config["default-flags-tui"] == ["report"]
-    assert re.search(r"coverage run\b[^\n]* --inline-snapshot=disable\n", justfile_text)
-    assert justfile_text.count("--inline-snapshot=create,fix") == 1
-    # The library lets this variable override `default-flags`.
-    assert "\nunexport INLINE_SNAPSHOT_DEFAULT_FLAGS\n" in justfile_text
-
-
-def test_snapshots_are_formatted_in_a_worktree_whose_path_has_spaces() -> None:
-    """The library runs `format-command` in a shell, so the file name has to be quoted."""
-    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    command = pyproject["tool"]["inline-snapshot"]["format-command"]
-
-    words = shlex.split(command.format(filename="/a b/test_x.py"))
-
-    assert words == ["ruff", "format", "--stdin-filename", "/a b/test_x.py"]
