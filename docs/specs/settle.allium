@@ -11,10 +11,11 @@ use "./client.allium" as client
 -- Entities
 ------------------------------------------------------------
 
--- Return type of `PachinkoClient.ack` and `PachinkoClient.nack` (`MarkResult`,
--- ticket 06; kept distinct from `RenewResult`). `expires_at` is milliseconds
--- since the Unix epoch on the service's anchored monotonic clock (upstream
--- decision 0026; not comparable with local wall time).
+-- Return type of `PachinkoClient.ack`, `PachinkoClient.nack`, and live `ack`
+-- and `nack` on `Batch` and `Lease` (`MarkResult`; kept distinct from
+-- `RenewResult`). `expires_at` is milliseconds since the Unix epoch on the
+-- service's clock; `hold()` compares it with the local wall clock within its
+-- documented clock-skew limits.
 entity MarkResult {
     expires_at: Integer
 
