@@ -1,6 +1,6 @@
 # Copyright 2026 Steven Cutting
 # SPDX-License-Identifier: Apache-2.0
-"""Shared pytest fixtures for HTTP harnesses and structured-concurrency enforcement."""
+"""Shared pytest fixtures for HTTP fakes and structured-concurrency enforcement."""
 
 import functools
 import gc
@@ -10,18 +10,12 @@ import warnings
 from collections import Counter
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import cast
 
 import anyio.lowlevel
 import pytest
 import respx2
 
-from pact_harness import PactHarness, managed_pact_harness
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-PACTS_DIR = REPO_ROOT / "pacts"
-_CALL_PASSED_KEY: pytest.StashKey[bool] = pytest.StashKey()
 _ACTUAL_BACKEND_KEY: pytest.StashKey[str] = pytest.StashKey()
 
 EXPECTED_BACKENDS: frozenset[str] = frozenset({"asyncio", "trio"})
@@ -278,14 +272,12 @@ def pytest_runtest_makereport(
     item: pytest.Item,
     call: pytest.CallInfo[None],
 ) -> Generator[None, pytest.TestReport, pytest.TestReport]:
-    """Record call outcome for Pact publishing and executed backend for async tests."""
+    """Record the backend each async test really ran on."""
     report = yield
-    if call.when == "call":
-        item.stash[_CALL_PASSED_KEY] = report.passed and not hasattr(report, "wasxfail")
-        if _is_async_test_item(item) and not report.skipped:
-            actual_backend = item.stash.get(_ACTUAL_BACKEND_KEY, None)
-            if actual_backend is not None:
-                _state(item.session).items_executed[id(item)] = actual_backend
+    if call.when == "call" and _is_async_test_item(item) and not report.skipped:
+        actual_backend = item.stash.get(_ACTUAL_BACKEND_KEY, None)
+        if actual_backend is not None:
+            _state(item.session).items_executed[id(item)] = actual_backend
     return report
 
 
@@ -325,25 +317,6 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         for line in dict.fromkeys(errors):
             sys.stderr.write(f"  - {line}\n")
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
-
-
-@pytest.fixture(scope="session")
-def pacts_dir() -> Path:
-    """Prepare the gitignored pacts directory once per test session."""
-    PACTS_DIR.mkdir(parents=True, exist_ok=True)
-    for stale_file in PACTS_DIR.glob("*.json"):
-        stale_file.unlink()
-    return PACTS_DIR
-
-
-@pytest.fixture
-def pact_server(pacts_dir: Path, request: pytest.FixtureRequest) -> Iterator[PactHarness]:
-    """Provide a per-test Pact contract harness that manages the mock server."""
-    with managed_pact_harness(
-        pacts_dir,
-        should_publish=lambda: request.node.stash.get(_CALL_PASSED_KEY, False),
-    ) as harness:
-        yield harness
 
 
 @pytest.fixture

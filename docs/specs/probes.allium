@@ -2,10 +2,6 @@
 
 -- Health and readiness probe specification (`GET /healthz` and `GET /readyz`)
 -- for the `pachinko_client` library and `pachinko-client` CLI (decision 0018).
---
--- AHEAD-OF-IMPLEMENTATION NOTE: `ProbeLibrarySurface`, `HealthzWireSurface`,
--- `ReadyzWireSurface`, and `ProbeCliSurface` are specified ahead of
--- implementation and are implemented in ticket 03. Ticket 10 removes this note.
 
 use "./wire.allium" as wire
 use "./client.allium" as client
@@ -85,8 +81,7 @@ surface ProbeLibrarySurface {
 
     @guarantee HealthzWireContract
         -- `PachinkoClient.healthz()` sends `GET /healthz` with no request body
-        -- and no redirect following. Neither probe is bounded by the service's
-        -- `--request-timeout-ms`. Exact HTTP `200` with raw body bytes `b"ok"`
+        -- and no redirect following. Exact HTTP `200` with raw body bytes `b"ok"`
         -- (compared strictly on raw bytes, ignoring any `Content-Type`
         -- `charset` header) returns `HealthStatus(ok=True)`. `GET /healthz`
         -- has no documented refusal in `http-api.md` (it answers `200`
@@ -100,12 +95,11 @@ surface ProbeLibrarySurface {
 
     @guarantee ReadyzWireContract
         -- `PachinkoClient.readyz()` sends `GET /readyz` with no request body
-        -- and no redirect following. Neither probe is bounded by the service's
-        -- `--request-timeout-ms`. HTTP `204` with empty body returns
+        -- and no redirect following. HTTP `204` with empty body returns
         -- `ReadinessStatus(ready=True, message=None)`. HTTP `503` with
-        -- `{"error": "not_ready", "message": "<text>"}` (for example
-        -- `"starting"` or `"stopping"`) returns
-        -- `ReadinessStatus(ready=False, message=<text>)` as data, NOT
+        -- `{"error": "not_ready", "message": "<text>"}` (which the service no
+        -- longer sends: it answers `204` whenever the process serves HTTP)
+        -- returns `ReadinessStatus(ready=False, message=<text>)` as data, NOT
         -- `NotReadyError`. No other refusal is documented for `GET /readyz`,
         -- while any other refusal from the 11-row map still maps to its typed
         -- `RefusalError` (never `PullTimeoutError`) through

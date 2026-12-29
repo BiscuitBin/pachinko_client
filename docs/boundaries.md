@@ -3,7 +3,7 @@
 `pachinko-client` enforces its package layer and external-dependency boundaries offline with `tach` ([decision 0017](decisions/0017-module-boundaries-with-tach.md)) and [scripts/check_boundaries.py](../scripts/check_boundaries.py).
 
 - The library (`pachinko_client`, layer `client`) never depends on the CLI (`pachinko_client.cli` or `pachinko_client.__main__`, layer `cli`).
-- The CLI imports from `pachinko_client` only through the exact runtime symbols listed in `[[interfaces]] expose` ([decision 0018](decisions/0018-mvp-client-scope.md), Section 7).
+- The CLI imports from `pachinko_client` only through the exact runtime symbols listed in `[[interfaces]] expose` ([decision 0018](decisions/0018-mvp-client-scope.md), Section 7, extended by [decision 0021](decisions/0021-rebuild-server-wire-and-end-to-end-tests.md)).
 - Every declared runtime dependency in [pyproject.toml](../pyproject.toml) must be imported by `src/pachinko_client/` (`unused_external_dependencies = "error"`), and undeclared, dev-only, or transitive imports are rejected.
 
 ## Configuration (state this exactly)
@@ -51,6 +51,7 @@ expose = [
   "LeaseNotYoursError",
   "MarkConflictError",
   "NoPocket",
+  "NothingClaimed",
   "NotReadyError",
   "PachinkoClient",
   "PachinkoError",

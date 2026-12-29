@@ -1,208 +1,189 @@
 # Copyright 2026 Steven Cutting
 # SPDX-License-Identifier: Apache-2.0
-"""Exception hierarchy and body-excerpt helper for pachinko_client."""
+"""Every error the client raises, and the service's refusal codes they come from."""
 
-from collections.abc import Callable
+from typing import TYPE_CHECKING
 
-BODY_EXCERPT_MAX_CHARS: int = 256
-_HTTP_REQUEST_TIMEOUT: int = 408
-
-
-def truncate_body_excerpt(body: str | None) -> str | None:
-    """Return `None` for empty bodies or `body` truncated to 256 characters."""
-    if not body:
-        return None
-    if len(body) <= BODY_EXCERPT_MAX_CHARS:
-        return body
-    return body[:BODY_EXCERPT_MAX_CHARS]
-
-
-def _reconstruct_protocol_error(
-    exc_cls: type["ProtocolError"],
-    detail: str,
-    status_code: int,
-    body_excerpt: str | None,
-) -> "ProtocolError":
-    return exc_cls(detail, status_code=status_code, body_excerpt=body_excerpt)
-
-
-def _reconstruct_refusal_error(
-    exc_cls: type["RefusalError"],
-    status_code: int,
-    code: str,
-    message: str,
-) -> "RefusalError":
-    return exc_cls(status_code=status_code, code=code, message=message)
-
-
-def _reconstruct_pull_timeout_error(
-    exc_cls: type["PullTimeoutError"],
-    status_code: int,
-    code: str,
-    message: str,
-    consumer_id: str,
-) -> "PullTimeoutError":
-    return exc_cls(
-        status_code=status_code,
-        code=code,
-        message=message,
-        consumer_id=consumer_id,
-    )
+if TYPE_CHECKING:
+    from pachinko_client._wire import LeaseId
 
 
 class PachinkoError(Exception):
-    """Base exception for every client, transport, protocol, and service refusal error."""
-
-    detail: str
+    """Root of every error this package raises."""
 
     def __init__(self, detail: str) -> None:
-        """Store `detail` and initialise the base exception message."""
-        self.detail = detail
+        """Keep `detail`, the human-readable reason."""
         super().__init__(detail)
+        self.detail = detail
+
+    def __reduce__(self) -> tuple[object, ...]:
+        """Copy and pickle as the error stands, whatever its subclass's `__init__` takes."""
+        return Exception.__new__, (type(self), *self.args), vars(self)
 
 
 class ClientClosedError(PachinkoError):
-    """Raised when an unentered, closed, or externally closed client is used or closed in flight.
-
-    A `pull` interrupted by closing the client while a request is in flight may still have been
-    applied by the service and hold a lease; callers should check `get_lease` with a working
-    client before pulling again.
-    """
+    """The client, or the HTTP client under it, is not open."""
 
 
 class InvalidArgumentError(PachinkoError):
-    """Raised when a caller supplies an invalid argument, URL, codec value, or option."""
+    """An argument was refused before anything was sent."""
 
 
 class TransportError(PachinkoError):
-    """Raised when the HTTP transport fails to reach or read from the service."""
+    """The request or its reply was lost on the way."""
 
 
 class TransportTimeoutError(TransportError):
-    """Raised when a client HTTP transport timeout or renew attempt deadline expires."""
+    """The request took longer than the client waits."""
 
 
 class ProtocolError(PachinkoError):
-    """Raised when the service returns an unexpected status, unknown refusal, or malformed body."""
+    """The service answered something its wire contract does not allow."""
 
-    status_code: int
-    body_excerpt: str | None
-
-    def __init__(
-        self,
-        detail: str,
-        *,
-        status_code: int,
-        body_excerpt: str | None = None,
-    ) -> None:
-        """Record the HTTP status code, diagnostic detail, and optional truncated body excerpt."""
-        self.status_code = status_code
-        self.body_excerpt = truncate_body_excerpt(body_excerpt)
+    def __init__(self, detail: str, *, status_code: int, body_excerpt: str | None = None) -> None:
+        """Keep the reply's status and the start of its body, if one was read."""
         super().__init__(detail)
-
-    def __reduce__(
-        self,
-    ) -> tuple[Callable[..., "ProtocolError"], tuple[object, ...], dict[str, object]]:
-        """Support `copy` and `pickle` (including `add_note` notes) despite kw-only `__init__`."""
-        return (
-            _reconstruct_protocol_error,
-            (type(self), self.detail, self.status_code, self.body_excerpt),
-            self.__dict__,
-        )
+        self.status_code = status_code
+        self.body_excerpt = body_excerpt
 
 
 class RefusalError(PachinkoError):
-    """Base exception for structured non-2xx refusals from the pachinko service."""
+    """The service refused the request; each subclass is one `(status_code, code)` pair."""
 
     status_code: int
     code: str
-    message: str
 
-    def __init__(self, *, status_code: int, code: str, message: str) -> None:
-        """Store the wire refusal status code, code, and verbatim service message."""
-        self.status_code = status_code
-        self.code = code
+    def __init__(self, message: str) -> None:
+        """Keep the service's `message` verbatim."""
+        super().__init__(f"{self.status_code} {self.code}: {message}")
         self.message = message
-        super().__init__(f"{status_code} {code}: {message}")
-
-    def __reduce__(
-        self,
-    ) -> tuple[Callable[..., "RefusalError"], tuple[object, ...], dict[str, object]]:
-        """Support `copy` and `pickle` (including `add_note` notes) despite kw-only `__init__`."""
-        return (
-            _reconstruct_refusal_error,
-            (type(self), self.status_code, self.code, self.message),
-            self.__dict__,
-        )
 
 
 class BadRequestError(RefusalError):
-    """Service refusal `400 bad_request`."""
+    """The service could not accept the request as written."""
 
-
-class EqualRankError(RefusalError):
-    """Service refusal `409 equal_rank`."""
-
-
-class LeaseNotActiveError(RefusalError):
-    """Service refusal `409 lease_not_active`."""
+    status_code = 400
+    code = "bad_request"
 
 
 class LeaseNotYoursError(RefusalError):
-    """Service refusal `403 lease_not_yours`."""
+    """Another consumer holds the lease."""
+
+    status_code = 403
+    code = "lease_not_yours"
 
 
 class RecordNotHeldError(RefusalError):
-    """Service refusal `404 record_not_held`."""
+    """The lease holds no such record."""
 
-
-class MarkConflictError(RefusalError):
-    """Service refusal `409 mark_conflict`."""
-
-
-class TooManyRowsError(RefusalError):
-    """Service refusal `413 too_many_rows`."""
-
-
-class PayloadTooLargeError(RefusalError):
-    """Service refusal `413 payload_too_large`."""
-
-
-class BodyTooLargeError(RefusalError):
-    """Service refusal `413 body_too_large`."""
-
-
-class NotReadyError(RefusalError):
-    """Service refusal `503 not_ready` (on every route except `readyz`)."""
+    status_code = 404
+    code = "record_not_held"
 
 
 class RequestTimeoutError(RefusalError):
-    """Service refusal `408 request_timeout`."""
+    """The service gave up on the request, which may still have been applied."""
+
+    status_code = 408
+    code = "request_timeout"
 
 
 class PullTimeoutError(RequestTimeoutError):
-    """Service refusal `408 request_timeout` on `pull`, signalling recover-first semantics."""
+    """A pull timed out and may hide a granted lease: read `get_lease` before pulling again."""
 
-    consumer_id: str
+    def __init__(self, message: str, consumer_id: str) -> None:
+        """Keep the consumer whose lease may need recovering."""
+        super().__init__(message)
+        self.consumer_id = consumer_id
+
+
+class EqualRankError(RefusalError):
+    """A record with the same name and rank is already stored."""
+
+    status_code = 409
+    code = "equal_rank"
+
+
+class LeaseNotActiveError(RefusalError):
+    """The lease has ended, or never existed."""
+
+    status_code = 409
+    code = "lease_not_active"
+
+
+class MarkConflictError(RefusalError):
+    """The record already carries the opposite mark."""
+
+    status_code = 409
+    code = "mark_conflict"
+
+
+class TooManyRowsError(RefusalError):
+    """The batch has more rows than the service takes."""
+
+    status_code = 413
+    code = "too_many_rows"
+
+
+class PayloadTooLargeError(RefusalError):
+    """A payload is larger than the service takes."""
+
+    status_code = 413
+    code = "payload_too_large"
+
+
+class BodyTooLargeError(RefusalError):
+    """The request body is larger than the service takes."""
+
+    status_code = 413
+    code = "body_too_large"
+
+
+class NotReadyError(RefusalError):
+    """The service is not serving yet, or no longer."""
+
+    status_code = 503
+    code = "not_ready"
+
+
+REFUSALS: dict[tuple[int, str], type[RefusalError]] = {
+    (refusal.status_code, refusal.code): refusal
+    for refusal in (
+        BadRequestError,
+        LeaseNotYoursError,
+        RecordNotHeldError,
+        RequestTimeoutError,
+        EqualRankError,
+        LeaseNotActiveError,
+        MarkConflictError,
+        TooManyRowsError,
+        PayloadTooLargeError,
+        BodyTooLargeError,
+        NotReadyError,
+    )
+}
+
+
+class LeaseLostError(PachinkoError):
+    """Background renewal failed for good, so the lease can no longer be relied on."""
+
+    def __init__(self, lease_id: "LeaseId", consumer_id: str, cause: Exception) -> None:
+        """Keep the renewal's last failure as `cause`."""
+        super().__init__(f"Lease {lease_id} of {consumer_id!r} was lost: {cause!r}")
+        self.lease_id = lease_id
+        self.consumer_id = consumer_id
+        self.cause = cause
+
+
+class LeaseReleaseError(PachinkoError):
+    """The release that ends `hold_lease` failed, or took too long when `cause` is `None`."""
 
     def __init__(
-        self,
-        *,
-        message: str,
-        consumer_id: str,
-        status_code: int = _HTTP_REQUEST_TIMEOUT,
-        code: str = "request_timeout",
+        self, lease_id: "LeaseId", consumer_id: str, cause: Exception | None, *, timed_out: bool
     ) -> None:
-        """Record the timed-out pull's `consumer_id` alongside the refusal fields."""
+        """Keep the failure as `cause`, or `None` if `timed_out`."""
+        reason = "timed out" if timed_out else f"failed: {cause!r}"
+        super().__init__(f"Release of lease {lease_id} of {consumer_id!r} {reason}")
+        self.lease_id = lease_id
         self.consumer_id = consumer_id
-        super().__init__(status_code=status_code, code=code, message=message)
-
-    def __reduce__(
-        self,
-    ) -> tuple[Callable[..., "PullTimeoutError"], tuple[object, ...], dict[str, object]]:
-        """Support `copy` and `pickle` (including `add_note` notes) for `PullTimeoutError`."""
-        return (
-            _reconstruct_pull_timeout_error,
-            (type(self), self.status_code, self.code, self.message, self.consumer_id),
-            self.__dict__,
-        )
+        self.cause = cause
+        self.timed_out = timed_out

@@ -16,6 +16,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 SETUP_ACTION = REPO_ROOT / ".github" / "actions" / "setup" / "action.yml"
 CHECK_SCRIPT = REPO_ROOT / "scripts" / "check.py"
+WIRE_SPEC = REPO_ROOT / "docs" / "specs" / "wire.allium"
+TERMINOLOGY_DOC = REPO_ROOT / "docs" / "terminology.md"
 
 USES_PIN_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)(.*)$")
 SHA_USES_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
@@ -48,6 +50,8 @@ DISALLOWED_DIRECT_CI_TOOLS = (
     "prek",
     "taplo",
     "gitleaks",
+    "rustup",
+    "cargo",
 )
 
 
@@ -350,6 +354,12 @@ def _validate_setup_action_text(text: str) -> list[str]:
         r"\s+key:\s*\$\{\{\s*steps\.prek-cache\.outputs\.cache-primary-key\s*\}\}",
         re.MULTILINE,
     )
+    initialize_re = re.compile(r"^\s*run:\s*just initialize\s*$", re.MULTILINE)
+    rust_install_re = re.compile(
+        r"\b(?:rustup|rustc|cargo|RUSTUP_TOOLCHAIN)\b|rust-toolchain|actions-rs/|actions-rust-lang/",
+        re.IGNORECASE,
+    )
+    initialize = initialize_re.search(body)
     checks = (
         (
             bool(re.search(r"^runs:\s*\n\s+using:\s*composite\s*$", body, re.MULTILINE)),
@@ -400,8 +410,12 @@ def _validate_setup_action_text(text: str) -> list[str]:
             "setup action must save the populated prek cache when not a cache hit",
         ),
         (
-            bool(re.search(r"^\s*run:\s*just initialize\s*$", body, re.MULTILINE)),
+            initialize is not None,
             "setup action must run 'just initialize'",
+        ),
+        (
+            rust_install_re.search(body) is None,
+            "setup action must not install Rust or invoke cargo/rustup",
         ),
     )
     errors = [*_validate_external_action_pins(text), *_find_run_block_expressions(body)]
@@ -439,6 +453,17 @@ def test_setup_action_exists_and_meets_invariants() -> None:
     assert "\r" not in raw
     assert raw.endswith("\n")
     assert _validate_setup_action_text(raw) == []
+
+
+def test_wire_spec_and_terminology_name_the_same_full_commit() -> None:
+    """`docs/specs/wire.allium` and `docs/terminology.md` record the same 40-hex commit."""
+    (spec_commit,) = re.findall(
+        r"at commit `([0-9a-f]{40})`", WIRE_SPEC.read_text(encoding="utf-8")
+    )
+    (term_commit,) = re.findall(
+        r"at commit `([0-9a-f]{40})`", TERMINOLOGY_DOC.read_text(encoding="utf-8")
+    )
+    assert spec_commit == term_commit
 
 
 def _ci_workflow_mutations(healthy: str) -> tuple[str, ...]:
@@ -533,6 +558,26 @@ def _setup_action_mutations(healthy: str) -> tuple[str, ...]:
         _remove_yaml_step(healthy, "Restore prek cache"),
         _remove_yaml_step(healthy, "Check whether prek cache was populated"),
         _remove_yaml_step(healthy, "Save prek cache"),
+        healthy.replace(
+            "    - name: Initialize worktree\n",
+            "    - name: Install Rust\n"
+            "      shell: bash\n"
+            "      run: rustup toolchain install 1.99.1 --profile minimal\n"
+            "    - name: Initialize worktree\n",
+        ),
+        healthy.replace(
+            "    - name: Initialize worktree\n",
+            "    - name: Check rustc\n"
+            "      shell: bash\n"
+            "      run: rustc --version\n"
+            "    - name: Initialize worktree\n",
+        ),
+        healthy.replace(
+            "    - name: Initialize worktree\n",
+            "    - name: Install Rust\n"
+            "      uses: dtolnay/rust-toolchain@" + "a" * HEX_SHA_LEN + " # v1.0.0\n"
+            "    - name: Initialize worktree\n",
+        ),
         _unpin_external_action(healthy, "astral-sh/setup-uv"),
         _unpin_external_action(healthy, "actions/cache/restore"),
         _unpin_external_action(healthy, "actions/cache/save"),

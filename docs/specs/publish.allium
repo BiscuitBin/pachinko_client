@@ -1,13 +1,8 @@
 -- allium: 3
 
--- Single and batch publish specification (`PUT /pockets/{pocket_key}/records/{record_key}`
+-- Single and batch publish specification (`PUT /records/{*name}`
 -- and `POST /records`) for the `pachinko_client` library and `pachinko-client`
 -- CLI (decision 0018).
---
--- AHEAD-OF-IMPLEMENTATION NOTE: `PublishLibrarySurface`, `PublishWireSurface`,
--- `BatchPublishWireSurface`, and `PublishCliSurface` are specified ahead of
--- implementation (single publish in ticket 04; batch publish in ticket 08).
--- Ticket 10 removes this note.
 
 use "./wire.allium" as wire
 use "./client.allium" as client
@@ -57,7 +52,7 @@ entity BatchPublishResult {
     }
 }
 
--- In-flight `PUT /pockets/{pocket_key}/records/{record_key}` call.
+-- In-flight `PUT /records/{*name}` call.
 entity PublishCall {
     session: client/PachinkoClient
     pocket_key: String
@@ -131,12 +126,16 @@ surface PublishLibrarySurface {
 
     @guarantee PublishWireContract
         -- `PachinkoClient.publish(pocket_key, record_key, rank, payload) -> PublishOutcome`
-        -- sends `PUT /pockets/{pocket_key}/records/{record_key}` with exact
+        -- sends `PUT /records/{*name}`, where `name` is `pocket_key`, a literal
+        -- `/`, then `record_key`, with exact
         -- JSON body `{"rank": <int>, "payload": "<base64>"}` and no extra
         -- fields (unknown request fields are refused by the service with
         -- `400 bad_request`). `pocket_key` and `record_key` are non-empty
-        -- strict-UTF-8 strings percent-encoded as path segments (`/` as `%2F`,
-        -- `.` as `%2E`, `..` as `%2E%2E`); `rank` is a signed 64-bit integer;
+        -- strict-UTF-8 strings. The `/` separators inside `pocket_key` travel
+        -- literally; every segment between them, and `record_key` as one
+        -- segment, is percent-encoded once (`.` as `%2E`, `..` as `%2E%2E`, and
+        -- a `/` inside `record_key` as `%2F`, which the service refuses with
+        -- `400 bad_request`); `rank` is a signed 64-bit integer;
         -- `payload` is strict `bytes` encoded as canonical padded base64 (empty
         -- and non-UTF-8 bytes round-trip). Invalid inputs or transport URL
         -- length overflow raise `InvalidArgumentError` before sending; HTTP
@@ -144,9 +143,8 @@ surface PublishLibrarySurface {
         -- `{"outcome": "created" | "new_key" | "superseded" | "stale"}` returns
         -- `PublishOutcome`; an unknown value fails closed with `ProtocolError`.
         -- `409 equal_rank` raises `EqualRankError` regardless of payload.
-        -- Documented refusals are `409 equal_rank`, `400 bad_request`,
-        -- `413 payload_too_large` (single `PUT` counts as row 1),
-        -- `413 body_too_large`, `408 request_timeout`, and `503 not_ready`;
+        -- The service's refusals on this route are `409 equal_rank`,
+        -- `400 bad_request`, and `413 body_too_large`;
         -- any refusal from the 11-row map maps to its typed `RefusalError`
         -- (never `PullTimeoutError`) through `client/WireRefusalMappingSurface`.
         -- Retrying after `408` or transport failure is safe (never done
@@ -159,10 +157,12 @@ surface PublishLibrarySurface {
         -- `ClientTimeout(write=...)` or passes the root CLI `--timeout` option
         -- before the command (`pachinko-client --timeout 60 publish ...`),
         -- which sets every phase (a value below 35 s also lowers the 35 s read
-        -- timeout sitting above the service's default 30 s request timeout).
-        -- Unlanded T60 (`PUT /records/{*name}`,
-        -- key rules, `InvalidRecordName`) is not enforced at pin
-        -- `2df967e4149c31a71b515d55093835d84905494e`.
+        -- timeout). The service owns the record-name rules (no empty, `.`, or
+        -- `..` segment, no NUL, CR, or LF, no `/` in `record_key`, and at most
+        -- 1,024 UTF-8 bytes for `pocket_key`, `/`, and `record_key` together)
+        -- and answers a breach with `400 bad_request`, raised as
+        -- `BadRequestError`; beyond the non-empty strict-UTF-8 checks above the
+        -- client does not pre-check them.
 
     @guarantee PublishBatchWireContract
         -- `PachinkoClient.publish_batch(records) -> BatchPublishResult` checks
@@ -192,15 +192,12 @@ surface PublishLibrarySurface {
         -- differs from the pre-request snapshot tuple's length (even if the
         -- caller mutated a list while the request was in flight), or whose
         -- `outcomes` field is missing, not a list, or contains a non-string or
-        -- unknown entry, fails closed with `ProtocolError`. The route's five
+        -- unknown entry, fails closed with `ProtocolError`. The route's four
         -- ordered whole-batch refusals apply before any row takes effect:
         -- (1) `413 body_too_large`, (2) `400 bad_request` (invalid JSON,
         -- unknown/missing/wrongly typed field, out-of-range rank, or empty
-        -- `records`), (3) `413 too_many_rows`, (4) `400 bad_request` (first bad
-        -- base64 row), and (5) `413 payload_too_large` (first oversized row).
-        -- Separately, a batch answered `408 request_timeout` may still have
-        -- been applied (a command already sent to the service's owner is not
-        -- withdrawn), and `503 not_ready` is returned once the owner stops;
+        -- `records`), (3) `400 bad_request` (first row with an invalid record
+        -- name), and (4) `400 bad_request` (first bad base64 row);
         -- any refusal from the 11-row map maps to its typed `RefusalError`
         -- (never `PullTimeoutError`) through `client/WireRefusalMappingSurface`.
         -- Refusal `message` text (whether `records[n]` 0-based or `row N`
@@ -215,9 +212,9 @@ surface PublishLibrarySurface {
         -- `ClientTimeout(write=...)` or passes the root CLI `--timeout` option
         -- before the command (`pachinko-client --timeout 60 publish-batch ...`),
         -- which sets every phase (a value below 35 s also lowers the 35 s read
-        -- timeout sitting above the service's default 30 s request timeout).
-        -- Unlanded T60 (key rules and `InvalidRecordName`) is not enforced at
-        -- pin `2df967e4149c31a71b515d55093835d84905494e`.
+        -- timeout). The service owns the record-name rules listed in
+        -- `PublishWireContract`; beyond the non-empty strict-UTF-8 checks above
+        -- the client does not pre-check them.
 }
 
 -- Service replies observed on the wire for an in-flight single publish call.

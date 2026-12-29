@@ -25,7 +25,22 @@ from dataclasses import dataclass
 from pathlib import Path
 
 CLI_TRANSPORT_ERROR_EXIT = 10
+_LEASE_ID = "0197c2f0-0000-7000-8000-000000000001"
+# Every route command, with arguments that take it as far as the transport.
+OFFLINE_PROBES: tuple[tuple[str, ...], ...] = (
+    ("healthz",),
+    ("readyz",),
+    ("publish", "pocket", "record", "--rank", "1", "--payload-file", "record.json"),
+    ("publish-batch", "--input", "record.json"),
+    ("pull", "consumer"),
+    ("lease", "consumer"),
+    ("ack", _LEASE_ID, "consumer", "pocket", "record"),
+    ("nack", _LEASE_ID, "consumer", "pocket", "record"),
+    ("renew", _LEASE_ID, "consumer"),
+    ("release", _LEASE_ID, "consumer"),
+)
 EXPECTED_PUBLIC_ALL: list[str] = [
+    "DEFAULT_LEASE_HOLD_POLICY",
     "DEFAULT_TIMEOUT",
     "BadRequestError",
     "Batch",
@@ -36,9 +51,11 @@ EXPECTED_PUBLIC_ALL: list[str] = [
     "ClientTimeout",
     "EqualRankError",
     "HealthStatus",
+    "HeldLease",
     "HeldRecord",
     "InvalidArgumentError",
     "Lease",
+    "LeaseHoldPolicy",
     "LeaseId",
     "LeaseLostError",
     "LeaseNotActiveError",
@@ -49,6 +66,7 @@ EXPECTED_PUBLIC_ALL: list[str] = [
     "MarkResult",
     "NoPocket",
     "NotReadyError",
+    "NothingClaimed",
     "PachinkoClient",
     "PachinkoError",
     "PayloadTooLargeError",
@@ -81,11 +99,9 @@ REQUIRED_SDIST_FILES = frozenset(
         "src/pachinko_client/__init__.py",
         "src/pachinko_client/__main__.py",
         "src/pachinko_client/_client.py",
-        "src/pachinko_client/_codecs.py",
         "src/pachinko_client/_errors.py",
-        "src/pachinko_client/_hold_lease.py",
-        "src/pachinko_client/_refusals.py",
-        "src/pachinko_client/_types.py",
+        "src/pachinko_client/_hold.py",
+        "src/pachinko_client/_wire.py",
         "src/pachinko_client/cli.py",
         "src/pachinko_client/py.typed",
     }
@@ -107,7 +123,6 @@ FORBIDDEN_SDIST_PARTS = frozenset(
         "ai_tmp",
         "tickets",
         "fixtures",
-        "pacts",
         ".github",
         ".git",
         ".venv",
@@ -120,11 +135,9 @@ REQUIRED_PACKAGE_FILES = frozenset(
         "pachinko_client/__init__.py",
         "pachinko_client/__main__.py",
         "pachinko_client/_client.py",
-        "pachinko_client/_codecs.py",
         "pachinko_client/_errors.py",
-        "pachinko_client/_hold_lease.py",
-        "pachinko_client/_refusals.py",
-        "pachinko_client/_types.py",
+        "pachinko_client/_hold.py",
+        "pachinko_client/_wire.py",
         "pachinko_client/cli.py",
         "pachinko_client/py.typed",
     }
@@ -137,8 +150,8 @@ DEV_ONLY_MODULES = (
     "ruff",
     "coverage",
     "trio",
-    "pact",
     "respx2",
+    "pact",
     "alliumpy",
     "tach",
 )
@@ -503,42 +516,42 @@ def _closed_loopback_port() -> int:
         return address[1]
 
 
-def _assert_offline_healthz_probe(script: Path, *, cwd: Path, env: dict[str, str]) -> None:
-    """Verify installed `healthz` against a closed loopback port fails cleanly offline."""
+def _assert_offline_probe(
+    script: Path, command: Sequence[str], *, cwd: Path, env: dict[str, str]
+) -> None:
+    """Verify that an installed command fails cleanly against a closed loopback port."""
+    label = f"pachinko-client {command[0]} offline probe"
     closed_port = _closed_loopback_port()
     probe_proc = _run(
-        [str(script), "--base-url", f"http://127.0.0.1:{closed_port}", "healthz"],
+        [str(script), "--base-url", f"http://127.0.0.1:{closed_port}", *command],
         cwd=cwd,
         env=env,
     )
     if probe_proc.returncode != CLI_TRANSPORT_ERROR_EXIT:
         msg = (
-            f"pachinko-client healthz offline probe exited {probe_proc.returncode}, "
+            f"{label} exited {probe_proc.returncode}, "
             f"expected {CLI_TRANSPORT_ERROR_EXIT} (stdout={probe_proc.stdout!r}, "
             f"stderr={probe_proc.stderr!r})"
         )
         raise _SmokeError(msg)
     if probe_proc.stdout != "":
-        msg = f"pachinko-client healthz offline probe wrote to stdout: {probe_proc.stdout!r}"
+        msg = f"{label} wrote to stdout: {probe_proc.stdout!r}"
         raise _SmokeError(msg)
     lines = probe_proc.stderr.splitlines()
     if len(lines) != 1:
-        msg = (
-            "pachinko-client healthz offline probe expected one JSON stderr line, "
-            f"got {probe_proc.stderr!r}"
-        )
+        msg = f"{label} expected one JSON stderr line, got {probe_proc.stderr!r}"
         raise _SmokeError(msg)
     try:
         parsed: object = json.loads(lines[0])
     except ValueError as exc:
-        msg = f"pachinko-client healthz offline probe emitted non-JSON stderr: {lines[0]!r}"
+        msg = f"{label} emitted non-JSON stderr: {lines[0]!r}"
         raise _SmokeError(msg) from exc
     if (
         not isinstance(parsed, dict)
         or parsed.get("error") != "transport_error"
         or not isinstance(parsed.get("message"), str)
     ):
-        msg = f"pachinko-client healthz offline probe emitted unexpected JSON stderr: {parsed!r}"
+        msg = f"{label} emitted unexpected JSON stderr: {parsed!r}"
         raise _SmokeError(msg)
 
 
@@ -620,7 +633,10 @@ def _run_cli_checks(venv_dir: Path, repo_root: Path) -> str:
         )
         raise _SmokeError(msg)
 
-    _assert_offline_healthz_probe(script, cwd=cwd, env=env)
+    row = {"pocket_key": "pocket", "record_key": "record", "rank": 1, "payload": ""}
+    (cwd / "record.json").write_text(json.dumps(row), encoding="utf-8")
+    for command in OFFLINE_PROBES:
+        _assert_offline_probe(script, command, cwd=cwd, env=env)
 
     return expected_line.strip()
 

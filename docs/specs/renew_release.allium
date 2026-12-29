@@ -2,13 +2,7 @@
 
 -- Renew and release specification (`POST /leases/{lease_id}/renew` and
 -- `POST /leases/{lease_id}/release`) for the `pachinko_client` library and
--- `pachinko-client` CLI (decision 0018; post-T51 wire pin
--- `2df967e4149c31a71b515d55093835d84905494e`).
---
--- AHEAD-OF-IMPLEMENTATION NOTE: `RenewReleaseLibrarySurface`,
--- `RenewWireSurface`, `ReleaseWireSurface`, and `RenewReleaseCliSurface` are
--- specified ahead of implementation and are implemented in ticket 07.
--- Ticket 10 removes this note.
+-- `pachinko-client` CLI (decisions 0018 and 0021).
 
 use "./wire.allium" as wire
 use "./client.allium" as client
@@ -27,12 +21,10 @@ enum PocketFate {
 -- Entities
 ------------------------------------------------------------
 
--- Return type of `PachinkoClient.renew` and live `Batch`/`Lease` `.renew()`
--- (`RenewResult`, ticket 07; kept distinct from `MarkResult`). `expires_at` is
--- milliseconds since the Unix epoch on the service's anchored monotonic clock
--- (upstream decision 0026: carries startup wall-clock error and falls behind
--- wall time across a host suspend; see decision 0021 for `hold()`'s
--- clock-skew bounds).
+-- Return type of `PachinkoClient.renew` (`RenewResult`, ticket 07; kept
+-- distinct from `MarkResult`). `expires_at` is milliseconds since the Unix
+-- epoch on the service's anchored monotonic clock (upstream decision 0026; not
+-- comparable with local wall time).
 entity RenewResult {
     expires_at: Integer
 
@@ -41,10 +33,9 @@ entity RenewResult {
     }
 }
 
--- Return type of `PachinkoClient.release` and live `Batch`/`Lease` `.release()`
--- (`ReleaseResult`, ticket 07; also exposed on `lease/Batch.release_result`
--- and `lease/Lease.release_result` per decision 0021). Post-T51 wire replies
--- carry both `pocket` and the ended `lease_id`.
+-- Return type of `PachinkoClient.release` (`ReleaseResult`, ticket 07; also
+-- exposed on `helper/HeldLease.release_result` in ticket 09). Wire
+-- replies carry both `pocket` and the ended `lease_id`.
 entity ReleaseResult {
     pocket: PocketFate
     lease_id: wire/LeaseId
@@ -114,8 +105,8 @@ surface RenewReleaseLibrarySurface {
     @guarantee RenewWireContract
         -- `PachinkoClient.renew(lease_id, consumer_id) -> RenewResult` sends
         -- `POST /leases/{lease_id}/renew` with exact JSON body
-        -- `{"consumer_id": "..."}` and no extra fields (T54 refuses unknown
-        -- fields; `consumer_id` is unencoded in JSON). `lease_id`
+        -- `{"consumer_id": "..."}` and no extra fields (the service refuses
+        -- unknown fields; `consumer_id` is unencoded in JSON). `lease_id`
         -- (`LeaseId | str`) is shape-checked without inspecting version or
         -- variant bits (so well-formed non-v7 UUIDs such as UUIDv4 reach the
         -- service for `409 lease_not_active`) and percent-encoded in the path;
@@ -126,23 +117,23 @@ surface RenewReleaseLibrarySurface {
         -- JSON fails closed with `ProtocolError`. Retrying after `408` or
         -- transport failure is safe because `renew` is fenced to `lease_id`
         -- (never retried automatically by `renew` itself; bounded retry lives
-        -- only in `Batch.hold()` / `Lease.hold()` per decision 0021). A late
-        -- renew applied before the service sweeps the lapse succeeds.
+        -- only in `hold_lease`). A late renew applied before the service
+        -- sweeps the lapse succeeds.
 
     @guarantee ReleaseWireContract
         -- `PachinkoClient.release(lease_id, consumer_id) -> ReleaseResult`
         -- sends `POST /leases/{lease_id}/release` with exact JSON body
-        -- `{"consumer_id": "..."}` and no extra fields (T54 refuses unknown
-        -- fields; `consumer_id` is unencoded in JSON). `lease_id`
+        -- `{"consumer_id": "..."}` and no extra fields (the service refuses
+        -- unknown fields; `consumer_id` is unencoded in JSON). `lease_id`
         -- (`LeaseId | str`) is shape-checked without inspecting version or
         -- variant bits (so well-formed non-v7 UUIDs such as UUIDv4 reach the
         -- service for `409 lease_not_active`) and percent-encoded in the path;
         -- `consumer_id` must be non-empty strict UTF-8. Invalid inputs raise
-        -- `InvalidArgumentError` before sending. Post-T51 HTTP `200` with
+        -- `InvalidArgumentError` before sending. HTTP `200` with
         -- `{"pocket": "queued" | "idle", "lease_id": "<uuidv7>"}` returns
         -- `ReleaseResult(pocket=PocketFate, lease_id=LeaseId)`, requiring the
-        -- returned `lease_id` to equal the requested `lease_id`. Pre-T51
-        -- replies omitting `lease_id`, invalid `lease_id` shapes, mismatched
+        -- returned `lease_id` to equal the requested `lease_id`.
+        -- Replies omitting `lease_id`, invalid `lease_id` shapes, mismatched
         -- `lease_id` values, missing, non-string, or unknown `pocket` values,
         -- or malformed JSON fail closed with `ProtocolError`. Retrying
         -- `release` after `408` (`RequestTimeoutError`), a post-send
@@ -158,13 +149,13 @@ surface RenewReleaseLibrarySurface {
 
     @guarantee LeaseControlRefusalCheckOrder
         -- Service refusal check order (`http-api.md`, "Routes"):
-        -- (1) `400 bad_request` (lease id shape checked first before reaching
-        -- the queue owner, or invalid JSON body / unknown field),
+        -- (1) `400 bad_request` (invalid JSON body / unknown field, then lease
+        -- id shape),
         -- (2) `409 lease_not_active` (ended or never-existed lease, including
         -- well-formed non-v7 UUIDs),
         -- (3) `403 lease_not_yours` (another consumer id's active lease).
-        -- Cross-cutting refusals are `413 body_too_large`,
-        -- `408 request_timeout`, and `503 not_ready`; any refusal from the
+        -- The cross-cutting refusal is `413 body_too_large`, answered before
+        -- all of these; any refusal from the
         -- 11-row map maps to its typed `RefusalError` (never `PullTimeoutError`)
         -- through `client/WireRefusalMappingSurface`. A refused action changes
         -- and extends nothing.
