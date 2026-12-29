@@ -31,7 +31,7 @@ Nothing in the specifications is ahead of the code any more, so the notes that s
 
 ### 2. The pin moves to the rebuilt service
 
-The authoritative wire is `BiscuitBin/pachinko`, branch `claude/bold-curie-w724zk`, commit `896f3351e3d120f485a869c604dccabedc15d270`. [`.service-commit`](../../.service-commit) holds that commit, and a test compares it with the header of `wire.allium`. The rest of 0018 section 10 (one pin, moved only by a new record, specifications first) stands.
+The authoritative wire is `BiscuitBin/pachinko`, branch `claude/bold-curie-w724zk`, commit `896f3351e3d120f485a869c604dccabedc15d270`. `.service-commit` holds that commit, and a test compares it with the header of `wire.allium`. The rest of 0018 section 10 (one pin, moved only by a new record, specifications first) stands.
 
 Every amended clause:
 

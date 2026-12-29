@@ -23,7 +23,7 @@ cargo install --git https://github.com/BiscuitBin/pachinko --locked pachinko
 pachinko serve
 ```
 
-The client is tested against the service at the commit in [.service-commit](.service-commit).
+What the client expects of the service is recorded in the Pact contract ([pacts/README.md](pacts/README.md)).
 
 ## Use the library
 
@@ -160,18 +160,19 @@ Shared options go before the command: `--base-url URL` (or `PACHINKO_BASE_URL`),
 
 ## Development
 
-From a clone, with `git`, [uv](https://docs.astral.sh/uv/), [just](https://just.systems/), and [Rust](https://rustup.rs/):
+From a clone, with `git`, [uv](https://docs.astral.sh/uv/), and [just](https://just.systems/):
 
 ```sh
 just initialize
 just check
 ```
 
-`just initialize` prepares this worktree's `.venv` and builds the pinned service into `.tools/` (it needs the network and leaves tracked files untouched). `just check` runs offline, end-to-end tests against that service included. `.venv/bin/pachinko-client` then runs the CLI from source.
+`just initialize` prepares this worktree's `.venv` and caches (it needs the network and leaves tracked files untouched). `just check` runs offline, contract tests included. `.venv/bin/pachinko-client` then runs the CLI from source.
 
 Run `just --list` to see all available recipes.
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) — setup, running the check, and working with secondary worktrees
+- [pacts/README.md](pacts/README.md) — the committed Pact V4 contract and its provider states
 - [docs/boundaries.md](docs/boundaries.md) — module-layer boundaries and `tach.toml` configuration
 - [docs/terminology.md](docs/terminology.md) — domain vocabulary shared with the `pachinko` service
 - [docs/decisions/README.md](docs/decisions/README.md) — architecture and tooling decision records

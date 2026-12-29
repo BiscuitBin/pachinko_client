@@ -4,7 +4,7 @@
 
 Upstream source of truth: [BiscuitBin/pachinko `docs/project/terminology.md`](https://github.com/BiscuitBin/pachinko/blob/2df967e4149c31a71b515d55093835d84905494e/docs/project/terminology.md) and [`docs/reference/http-api.md`](https://github.com/BiscuitBin/pachinko/blob/2df967e4149c31a71b515d55093835d84905494e/docs/reference/http-api.md) on branch `quint-spec` at commit `2df967e` (`2df967e4149c31a71b515d55093835d84905494e`, fetched 2026-12-11). When this page and the upstream service terminology disagree, the upstream terminology wins and this page is updated together with its recorded commit.
 
-The wire has since moved to the rebuilt service, pinned in [.service-commit](../.service-commit): branch `claude/bold-curie-w724zk` at commit `896f3351e3d120f485a869c604dccabedc15d270` ([decision 0021](decisions/0021-rebuild-server-wire-and-end-to-end-tests.md)). The **Batch** row and the wire and client terms below follow it; the other domain terms are still as fetched at `2df967e`.
+The wire has since moved to the rebuilt service, recorded in [docs/specs/wire.allium](specs/wire.allium): branch `claude/bold-curie-w724zk` at commit `896f3351e3d120f485a869c604dccabedc15d270` ([decision 0021](decisions/0021-rebuild-server-wire-and-end-to-end-tests.md)). The **Batch** row and the wire and client terms below follow it; the other domain terms are still as fetched at `2df967e`.
 
 ## Domain terms
 
