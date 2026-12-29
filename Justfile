@@ -56,9 +56,13 @@ fix: format
 secret-scan:
     uv run --frozen python scripts/secret_scan.py
 
+# Separate pass for anyio.run: a per-file-ignore for cli.py in ruff.toml would
+# also lift the asyncio and unittest TID251 bans there.
+
 # Run ruff lint, format checks, noqa bans, and positive controls without modifying files.
 py-lint:
     uv run --frozen ruff check .
+    uv run --frozen ruff check --isolated --select TID251 --config 'lint.flake8-tidy-imports.banned-api = {"anyio.run" = {msg = "Only src/pachinko_client/cli.py may call anyio.run."}}' --exclude src/pachinko_client/cli.py .
     uv run --frozen ruff format --check .
     uv run --frozen python scripts/check_py_lint.py
 
