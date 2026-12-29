@@ -54,4 +54,5 @@ Add each new record to the index below.
 | [0018](0018-mvp-client-scope.md) | MVP client scope and wire contract |
 | [0019](0019-client-spec-layout-and-wire-imports.md) | Client specification layout, wire imports, and amendment rule |
 | [0020](0020-inline-snapshots.md) | Inline snapshots beside assertions |
-| [0021](0021-rebuild-server-wire-and-end-to-end-tests.md) | Rebuild, server wire, and end-to-end tests |
+| [0021](0021-rebuild-server-wire-and-end-to-end-tests.md) | Rebuild, server wire, and end-to-end tests (section 4 superseded by [0022](0022-committed-pact-contract.md)) |
+| [0022](0022-committed-pact-contract.md) | A committed Pact contract instead of the service binary |

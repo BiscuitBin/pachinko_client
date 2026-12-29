@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. Section 4 and the service pin file are superseded by [0022: A committed Pact contract instead of the service binary](0022-committed-pact-contract.md)
 
 Supersedes [0008](0008-pact-contract-testing.md). Amends [0009](0009-respx2-for-client-http-faking.md), [0011](0011-banned-imports-and-no-mocks.md), [0014](0014-ci-workflow-and-check-gate.md), [0018](0018-mvp-client-scope.md), [0019](0019-client-spec-layout-and-wire-imports.md), and [0020](0020-inline-snapshots.md), which keep their text; where they disagree with this record, this record holds.
 
