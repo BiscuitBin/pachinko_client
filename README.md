@@ -103,10 +103,10 @@ Each command makes one request and prints one line of JSON: an answer on standar
 ```sh
 export PACHINKO_BASE_URL=http://127.0.0.1:8080
 
-printf 'send' | pachinko-client publish invoices/eu 9 --rank 1
+printf 'send' | pachinko-client publish invoices/eu 7 --rank 1
 batch=$(pachinko-client pull consumer-1 --limit 10)
 lease_id=$(printf '%s' "$batch" | python -c 'import json, sys; print(json.load(sys.stdin)["lease_id"])')
-pachinko-client ack "$lease_id" consumer-1 invoices/eu 9
+pachinko-client ack "$lease_id" consumer-1 invoices/eu 7
 pachinko-client release "$lease_id" consumer-1
 ```
 

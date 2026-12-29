@@ -1,6 +1,6 @@
 # Copyright 2026 Steven Cutting
 # SPDX-License-Identifier: Apache-2.0
-"""The README's examples run against the real service, and its CLI tables match the CLI."""
+"""The README's examples run against Pact's mock server, and its CLI tables match the CLI."""
 
 import os
 import re
@@ -12,7 +12,8 @@ from pathlib import Path
 import typer.main
 from typer.core import TyperGroup
 
-from pachinko_client import PachinkoClient, RefusalError
+from contract import BY_DESCRIPTION, build_pact
+from pachinko_client import RefusalError
 from pachinko_client.cli import ERROR_EXIT_CODES, ERROR_NAMES, app
 
 README = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
@@ -34,11 +35,11 @@ def table(heading: str) -> dict[str, str]:
     return dict(rows)
 
 
-def run(command: Sequence[str], code: str, service_url: str) -> str:
-    """Run an example as a reader would, against `service_url`, and return what it printed."""
+def run(command: Sequence[str], code: str, base_url: str) -> str:
+    """Run an example as a reader would, against `base_url`, and return what it printed."""
     assert DOCUMENTED_URL in code
     done = subprocess.run(
-        [*command, code.replace(DOCUMENTED_URL, service_url)],
+        [*command, code.replace(DOCUMENTED_URL, base_url)],
         env=os.environ | {"PATH": f"{SCRIPTS}{os.pathsep}{os.environ['PATH']}"},
         capture_output=True,
         text=True,
@@ -48,24 +49,43 @@ def run(command: Sequence[str], code: str, service_url: str) -> str:
     return done.stdout
 
 
-def test_library_example_runs(service_url: str) -> None:
+def test_library_example_runs() -> None:
     """The first example publishes, is refused once, and settles both records."""
-    printed = run([sys.executable, "-c"], example("python", "hold_lease"), service_url)
+    rows = (
+        BY_DESCRIPTION["publish-batch publishes the README's two records"],
+        BY_DESCRIPTION["publish refuses an equal rank"],
+        BY_DESCRIPTION["pull returns a batch of two records"],
+        BY_DESCRIPTION["ack marks a held record"],
+        BY_DESCRIPTION["nack marks a held record"],
+        BY_DESCRIPTION["release ends a lease as idle when both README records are marked"],
+    )
+    with build_pact(rows).serve(verbose=False) as server:
+        printed = run([sys.executable, "-c"], example("python", "hold_lease"), str(server.url))
     assert printed == "equal_rank\nidle\n"
 
 
-async def test_recovery_example_finds_the_lost_batch(service_url: str) -> None:
+def test_recovery_example_finds_the_lost_batch() -> None:
     """The second example finds the records of a pull whose answer was lost."""
-    async with PachinkoClient(service_url) as client:
-        await client.publish("invoices/eu", "7", 1, b"")
-        await client.pull("consumer-1", 1)
+    rows = (
+        BY_DESCRIPTION["lease returns the README's unsettled record"],
+        BY_DESCRIPTION["renew extends an active lease"],
+    )
     code = example("python", "get_lease")
-    assert run([sys.executable, "-c"], code, service_url) == "7 unsettled\n"
+    with build_pact(rows).serve(verbose=False) as server:
+        printed = run([sys.executable, "-c"], code, str(server.url))
+    assert printed == "7 unsettled\n"
 
 
-def test_cli_example_runs(service_url: str) -> None:
+def test_cli_example_runs() -> None:
     """The shell example works one record through, and prints three answers."""
-    printed = run(["sh", "-euc"], example("sh", "pachinko-client publish"), service_url)
+    rows = (
+        BY_DESCRIPTION["publish creates a record"],
+        BY_DESCRIPTION["pull returns a batch of one record"],
+        BY_DESCRIPTION["ack marks a held record"],
+        BY_DESCRIPTION["release ends a lease as idle when its only record is acked"],
+    )
+    with build_pact(rows).serve(verbose=False) as server:
+        printed = run(["sh", "-euc"], example("sh", "pachinko-client publish"), str(server.url))
     created, extended, released = printed.splitlines()
     assert created == '{"outcome": "created"}'
     assert extended.startswith('{"expires_at": ')

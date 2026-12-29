@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """`hold_lease`: renewal cadence and retries, the release, and which error wins."""
 
+import json
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import AbstractAsyncContextManager
 
@@ -75,11 +76,19 @@ class Service:
     """
 
     def __init__(
-        self, router: respx2.MockRouter, renews: list[Step] | None = None, release: Step = 0
+        self,
+        router: respx2.MockRouter,
+        renews: list[Step] | None = None,
+        release: Step = 0,
+        *,
+        lease_id: str = LEASE_ID,
+        consumer_id: str = "c",
     ) -> None:
         """Answer renewals with `renews` in turn, and the release with `release`."""
         self.renews = list(renews or ())
         self.release = release
+        self.lease_id = lease_id
+        self.consumer_id = consumer_id
         self.on_release: Callable[[], None] = lambda: None
         self.renewing = anyio.Event()
         self.sent: list[str] = []
@@ -87,7 +96,11 @@ class Service:
         router.route().side_effect = self._answer
 
     async def _answer(self, request: httpx2.Request) -> httpx2.Response:
+        assert request.method == "POST"
         action = request.url.path.rpartition("/")[2]
+        assert action in {"renew", "release"}
+        assert request.url.raw_path.decode() == f"/leases/{self.lease_id}/{action}"
+        assert json.loads(request.content) == {"consumer_id": self.consumer_id}
         self.sent.append(action)
         step = self.release
         if action == "renew":
@@ -104,7 +117,7 @@ class Service:
             return httpx2.Response(STATUS_OF[step], json={"error": step, "message": "why"})
         if action == "renew":
             return httpx2.Response(200, json={"expires_at": step})
-        return httpx2.Response(200, json={"pocket": "idle", "lease_id": LEASE_ID})
+        return httpx2.Response(200, json={"pocket": "idle", "lease_id": self.lease_id})
 
     def policy(self, delays: tuple[float, ...] = (1.0, 2.0)) -> LeaseHoldPolicy:
         """Return a policy with the fake sleep and short real limits."""
@@ -122,7 +135,7 @@ class Service:
         async with PachinkoClient(BASE_URL) as client, anyio.create_task_group() as task_group:
             try:
                 async with client.hold_lease(
-                    LEASE_ID, "c", task_group=task_group, policy=self.policy()
+                    self.lease_id, self.consumer_id, task_group=task_group, policy=self.policy()
                 ) as held:
                     handles.append(held)
                     await body(held)
