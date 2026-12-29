@@ -799,19 +799,19 @@
               {
                 "payload": "bGF0ZXI=",
                 "pocket_key": "invoices/eu",
-                "rank": 1,
+                "rank": 2,
                 "record_key": "unsettled"
               },
               {
                 "payload": "/wA=",
                 "pocket_key": "invoices/eu",
-                "rank": 2,
+                "rank": 3,
                 "record_key": "acked"
               },
               {
                 "payload": "",
                 "pocket_key": "invoices/eu",
-                "rank": 3,
+                "rank": 1,
                 "record_key": "nacked"
               }
             ]
@@ -857,19 +857,19 @@
               {
                 "mark": "unsettled",
                 "payload": "bGF0ZXI=",
-                "rank": 1,
+                "rank": 2,
                 "record_key": "unsettled"
               },
               {
                 "mark": "acked",
                 "payload": "/wA=",
-                "rank": 2,
+                "rank": 3,
                 "record_key": "acked"
               },
               {
                 "mark": "nacked",
                 "payload": "",
-                "rank": 3,
+                "rank": 1,
                 "record_key": "nacked"
               }
             ]
@@ -2627,13 +2627,13 @@
               {
                 "payload": "/wA=",
                 "pocket_key": "a",
-                "rank": 1,
+                "rank": 2,
                 "record_key": "z"
               },
               {
                 "payload": "",
                 "pocket_key": "a",
-                "rank": 2,
+                "rank": 1,
                 "record_key": "a"
               }
             ]
@@ -2666,12 +2666,12 @@
             "records": [
               {
                 "payload": "/wA=",
-                "rank": 1,
+                "rank": 2,
                 "record_key": "z"
               },
               {
                 "payload": "",
-                "rank": 2,
+                "rank": 1,
                 "record_key": "a"
               }
             ]

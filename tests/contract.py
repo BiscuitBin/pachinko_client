@@ -331,8 +331,8 @@ REC_7 = PublishRecord(POCKET, "7", 1, b"send")
 REC_8 = PublishRecord(POCKET, "8", 1, b"\xff")
 SPECIAL_REC = PublishRecord(SPECIAL_POCKET, "k", 5, b"\xff\x00")
 SLASH_RECS = (
-    PublishRecord("a", "z", 1, b"\xff\x00"),
-    PublishRecord("a", "a", 2, b""),
+    PublishRecord("a", "z", 2, b"\xff\x00"),
+    PublishRecord("a", "a", 1, b""),
 )
 ALL_FIVE = (
     PublishRecord("b", "k", 1, b""),
@@ -342,9 +342,9 @@ ALL_FIVE = (
     PublishRecord("b", "k2", 1, b""),
 )
 MARK_ROWS = (
-    PublishRecord(POCKET, "unsettled", 1, b"later"),
-    PublishRecord(POCKET, "acked", 2, b"\xff\x00"),
-    PublishRecord(POCKET, "nacked", 3, b""),
+    PublishRecord(POCKET, "unsettled", 2, b"later"),
+    PublishRecord(POCKET, "acked", 3, b"\xff\x00"),
+    PublishRecord(POCKET, "nacked", 1, b""),
 )
 HELD_7 = (EMPTY, _queued(REC_7), _leased(C1))
 RELEASED_7 = (*HELD_7, _released(C1))

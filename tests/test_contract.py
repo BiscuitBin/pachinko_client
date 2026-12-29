@@ -157,7 +157,8 @@ def test_rendered_lease_paths_match_provider_states() -> None:
         generators = request.get("generators")
         matching_rules = request.get("matchingRules", {})
         if path.startswith("/leases/") and "a consumer holds a lease" in states:
-            action = path.rsplit("/", 1)[1]
+            action = BY_DESCRIPTION[desc].request.command[0]
+            assert path == BY_DESCRIPTION[desc].request.path, desc
             assert generators == {
                 "path": {
                     "type": "ProviderState",
@@ -198,6 +199,14 @@ async def test_mismatch_control_body() -> None:
                 await client.pull("consumer-1", 11)
         assert caught.value.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
         assert not server.matched
+
+
+async def test_published_lease_path_takes_any_lease_id() -> None:
+    """The contract's lease-path pattern matches the id of whichever lease a service grants."""
+    row = BY_DESCRIPTION["ack marks a held record"]
+    with build_pact((row,), for_contract=True).serve(verbose=False) as server:
+        async with PachinkoClient(str(server.url)) as client:
+            await client.ack(OTHER_LEASE_ID, "consumer-1", "invoices/eu", "7")
 
 
 async def test_mismatch_control_lease_action() -> None:

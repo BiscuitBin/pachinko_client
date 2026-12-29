@@ -54,5 +54,5 @@ The README's examples run against rows of the same table, so what the README sho
 - **Nothing in this repository notices when the service changes.** Drift is caught where the service verifies the contract, and until `BiscuitBin/pachinko` does that in its own CI, it is caught nowhere. This is the gap that 0021 closed, and it is open again until then.
 - The contract is verified once, by hand, against the service at the commit in `wire.allium`, before it is handed off. The ticket records the run.
 - `pact-python` is a development dependency again, pinned exactly. It brings a native library, and wheels exist for every platform CI uses. Its anonymous usage reporting is turned off.
-- Pact's mock server matches a lease route by the shape of its id, so it would accept another well-formed id. `tests/test_routes.py` checks that each action sends the id it was given.
+- The published path of a lease route matches any well-formed id, because the service makes up its ids. The tests here serve the exact path instead, so a client that names another lease fails them.
 - Revisit the delivery by file if a second consumer or several service versions need the contract at once; that is what a broker is for.
