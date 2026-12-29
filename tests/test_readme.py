@@ -49,11 +49,20 @@ def run(command: Sequence[str], code: str, base_url: str) -> str:
     return done.stdout
 
 
-def test_library_example_runs() -> None:
-    """The first example publishes, is refused once, and settles both records."""
+def test_publish_example_runs() -> None:
+    """The publish example sends two records and handles an equal-rank refusal."""
     rows = (
         BY_DESCRIPTION["publish-batch publishes the README's two records"],
         BY_DESCRIPTION["publish refuses an equal rank"],
+    )
+    with build_pact(rows).serve(verbose=False) as server:
+        printed = run([sys.executable, "-c"], example("python", "publish_batch"), str(server.url))
+    assert printed == "equal_rank\n"
+
+
+def test_consume_example_runs() -> None:
+    """The consume example pulls two records and settles both while holding the lease."""
+    rows = (
         BY_DESCRIPTION["pull returns a batch of two records"],
         BY_DESCRIPTION["ack marks a held record"],
         BY_DESCRIPTION["nack marks a held record"],
@@ -61,11 +70,11 @@ def test_library_example_runs() -> None:
     )
     with build_pact(rows).serve(verbose=False) as server:
         printed = run([sys.executable, "-c"], example("python", "hold_lease"), str(server.url))
-    assert printed == "equal_rank\nidle\n"
+    assert printed == "idle\n"
 
 
 def test_recovery_example_finds_the_lost_batch() -> None:
-    """The second example finds the records of a pull whose answer was lost."""
+    """The recovery example finds the records of a pull whose answer was lost."""
     rows = (
         BY_DESCRIPTION["lease returns the README's unsettled record"],
         BY_DESCRIPTION["renew extends an active lease"],
@@ -76,18 +85,24 @@ def test_recovery_example_finds_the_lost_batch() -> None:
     assert printed == "7 unsettled\n"
 
 
-def test_cli_example_runs() -> None:
-    """The shell example works one record through, and prints three answers."""
+def test_cli_publish_example_runs() -> None:
+    """The shell publish example publishes one record and prints its publish outcome."""
+    rows = (BY_DESCRIPTION["publish creates a record"],)
+    with build_pact(rows).serve(verbose=False) as server:
+        printed = run(["sh", "-euc"], example("sh", "pachinko-client publish"), str(server.url))
+    assert printed.splitlines() == ['{"outcome": "created"}']
+
+
+def test_cli_consume_example_runs() -> None:
+    """The shell consume example pulls, acks, and releases one record."""
     rows = (
-        BY_DESCRIPTION["publish creates a record"],
         BY_DESCRIPTION["pull returns a batch of one record"],
         BY_DESCRIPTION["ack marks a held record"],
         BY_DESCRIPTION["release ends a lease as idle when its only record is acked"],
     )
     with build_pact(rows).serve(verbose=False) as server:
-        printed = run(["sh", "-euc"], example("sh", "pachinko-client publish"), str(server.url))
-    created, extended, released = printed.splitlines()
-    assert created == '{"outcome": "created"}'
+        printed = run(["sh", "-euc"], example("sh", "pachinko-client pull"), str(server.url))
+    extended, released = printed.splitlines()
     assert extended.startswith('{"expires_at": ')
     assert released.startswith('{"pocket": "idle", "lease_id": ')
 
