@@ -1,6 +1,6 @@
 # 01: A Pact contract instead of the service binary
 
-**Status:** in progress
+**Status:** done
 
 **Blocked by:** nothing. The branch is stacked on `claude/bold-curie-w724zk` (pull request 26).
 
@@ -98,20 +98,26 @@ Nothing in `tests/test_end_to_end.py` disappears without a line here. Correct a 
 
 ## Done when
 
-- [ ] `just check` passes in a worktree whose `.tools/` is gone and with no `cargo` on `PATH`, and coverage stays at 100% (the baseline on `e960315`: 1595 tests, 100.00%) — MANAGER TO RUN
-- [ ] the manager has verified `pacts/pachinko-client-pachinko.json` against the binary at `896f3351e3d120f485a869c604dccabedc15d270`, and has shown that a changed contract fails; both runs are in the hand-back — MANAGER TO RUN
-- [ ] both reviews at both moments (`design`, `handback`) are worked through, as `.scratch/mvp-client/README.md` describes, with the models named in the hand-back — MANAGER TO RUN (`handback`)
+- [x] `just check` passes in a worktree whose `.tools/` is gone and with no `cargo` on `PATH`, and coverage stays at 100% (the baseline on `e960315`: 1595 tests, 100.00%)
+- [x] the manager has verified `pacts/pachinko-client-pachinko.json` against the binary at `896f3351e3d120f485a869c604dccabedc15d270`, and has shown that a changed contract fails; both runs are in the hand-back
+- [x] both reviews at both moments (`design`, `handback`) are worked through, as `.scratch/mvp-client/README.md` describes, with the models named in the hand-back
 - [x] `docs/specs/` is unchanged: this ticket changes how behaviour is tested, not behaviour
 
 ## Hand-back
 
 ### Review table
 
-| Moment | Reviewer / model | Commit | Outcome |
+Astra is Codex `gpt-6.2-astra` at high effort. Neon is `agy` `gemini-4-neon-high`. Both ran read-only. The manager ruled on each finding; the builder was a remote `agy` `gemini-4-neon-high`.
+
+| Moment | Reviewer | Findings | Disposition |
 | --- | --- | --- | --- |
-| `design` (round 1) | MANAGER TO FILL | `7f00940` | Applied in `a2d0d18` (single `PACT_DO_NOT_TRACK` in `tests/contract.py`, bidirectional state/optional-param check, duplicate-description guard & interaction count check, `text/plain` control, never-granted UUIDv4 literal paths vs released-lease generator) and `5aeeb46` (two-id lease test, `hold_lease` path/body check). |
-| `design` (round 2) | MANAGER TO FILL | `f241535` | Applied in `f241535` (bad record names `b/c` and `..` on `body_too_large` rows; `other` consumer on released-lease `renew`/`release`; `pacts/README.md` clarifications for `{"records": [...]}`, percent-encoded `consumer_id`, and keeping `lease_id` across release; `Returns` vs `${...}` check in `tests/test_contract.py`; `pact` in `DEV_ONLY_MODULES`), `5aeeb46` (Pact mock server for README and moved CLI test), `8de23a8`, and Step 5 docs. |
-| `handback` (round 1) | MANAGER TO FILL | `c4b73d3` | Applied all 13 hand-back review fixes in `c4b73d3` (literal lease paths on serve with generator/regex only in `render_contract` + rendered-JSON lease-path check; second UUIDv7 `SECOND_LEASE_ID` and `expires_at=42` on `c/1` pull and marks lease rows; unsorted-by-key record order on those two rows; limit-0 under-lease row queues 2 records and holds with limit 1; exact `type(got) is type(expected)` check for `StrEnum`; non-refusal coverage check for every route in `routes.ROUTES`; bytes contract rendering/comparison + `REPO_ROOT`; `trust_env=False` on raw `httpx2` controls; parametrized `hold_lease` renewal test; dropped `@needs_posix` on moved CLI test; `rustc` in `rust_install_re` + mutation and `rustup`/`cargo` in `DISALLOWED_DIRECT_CI_TOOLS`; `POST /consumers/{consumer_id}/pull` in `pacts/README.md`; tightened `AGENTS.md` `respx2` wording). Re-verification: MANAGER TO RUN. |
+| `design` | Astra | 12 | 11 fixed in `7f00940` and the commits that follow it. Rebutted: a non-negative rule for `expires_at`, and `row 2` in a refusal's message (below) |
+| `design` | Neon | 12 | 10 fixed, in `7f00940`, `f241535`, `8de23a8`, `de7a6fe` and `7fcbbb2`. Rebutted: that Pact searches with a regular expression (measured: it matches the whole string), and that the writer merges into an old file (it writes into an empty directory) |
+| `handback` | Astra | 12 | 10 fixed in `c4b73d3`. In part: a missing row is caught for each route, not for each row, because a full inventory would be a second copy of the table, and a removed row shows in the diff of the contract. Rebutted: `expires_at` again |
+| `handback` | Neon | 6 | 4 fixed in `c4b73d3`. In part: the check against Rust in CI also refuses `rustc`, but does not list the names of the removed steps. Rebutted: that `PACT_DO_NOT_TRACK` is set too late (measured: set after the import, it still stops the report) |
+| fixes `7fcbbb2..c4b73d3` | Astra | 6 | 4 fixed in `0958e24`. Rebutted: `eol=lf` for Windows checkouts, because CI and the tools here cover Linux and macOS only; more ways to install Rust in CI |
+
+**`expires_at` stays an integer matcher.** Measured on 2026-12-28 with `pact-python` 4.3.0: the integer matcher refuses `"7"` and `1.5` and takes `-1`; a `\d+` rule refuses `-1` and takes the string `"7"`. A quoted number is the likelier fault, and the client refuses a negative one itself.
 
 ### Fail-then-pass evidence
 
@@ -232,20 +238,12 @@ Nothing in `tests/test_end_to_end.py` disappears without a line here. Correct a 
 
 ### Verification runs
 
-- **Step 1 smoke verification against the real service:** 3 of 3 verified by the manager on `4af8e51`.
-- **Step 2 full 50-interaction verification against the real service:** 50 of 50 verified by the manager (every changed status and reply caught) before the `7293567` refactor.
-- **Re-verification of updated 50-interaction contract (`c4b73d3`) against the real service (`896f3351e3d120f485a869c604dccabedc15d270`) and changed-contract failure control:** MANAGER TO RUN.
-- **Full `just check` (no `.tools/`, no `cargo` on `PATH`, including `prek` hooks):** MANAGER TO RUN (`just` and warmed `prek` hook caches are not installed in the builder sandbox).
-- **Direct recipe equivalents run in the builder sandbox on `c4b73d3` (no `.tools/`):**
-  - `uv lock --check --offline` & `python scripts/check_lockfile.py`: passed (60 packages).
-  - `ruff check .`, `ruff format --check .`, `python scripts/check_py_lint.py`: passed (46 files).
-  - `mypy` & `python scripts/check_py_typecheck.py`: passed (46 source files).
-  - `tach check`, `tach check-external`, `python scripts/check_boundaries.py`: passed.
-  - `python scripts/check_toml.py`: passed (8 TOML files).
-  - `UV_OFFLINE=1 python scripts/spec_gate.py`: passed (`8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`).
-  - `python scripts/secret_scan.py`: passed (`gitleaks`, `detect-private-key`).
-  - `python scripts/wheel_smoke.py`: passed (`sdist`, `api`, `cli`, with `"pact"` in `DEV_ONLY_MODULES`).
-  - Coverage run on all 16 non-`just` test files (`test_api`, `test_async`, `test_ci_workflow`, `test_cli`, `test_client`, `test_contract`, `test_copyright`, `test_hold_lease`, `test_policy_checks`, `test_readme`, `test_renovate_config`, `test_respx2`, `test_routes`, `test_snapshot_views`, `test_structured_concurrency`, `test_wire`): **1587 passed**, `TOTAL 824 stmts, 0 miss, 136 branches, 0 partial, 100.00%`.
+All at `0958e24`, by the manager, on macOS (arm64).
+
+- **The contract against the real service:** a throwaway script, not committed, starts a new `pachinko` for every interaction and sets up the states from `pacts/README.md` alone; an unknown state or parameter fails it. The binary was built from `896f3351e3d120f485a869c604dccabedc15d270`. **50 of 50 interactions verified.**
+- **A changed contract fails:** with every reply's status changed, 50 of 50 fail. With every reply body changed, 48 of 48 fail; the two 204 replies have none. With every state but the first removed, 31 of 34 fail. The other three rightly pass: `nothing_claimed` is the answer with or without a queued pocket, and an id that was never granted is refused as a released one is.
+- **A broken client fails:** `tests/test_contract.py` alone, run against nine clients with one fault each, fails for all nine: `POST` for `PUT`, no `pocket_key`, a limit sent as text, JSON without its content type, URL-safe base64, a wrong batch key, a refusal code misread, records sorted by rank, and another lease's id.
+- **The gate:** `just initialize` and `just check` in a fresh clone, with `cargo`, `rustc` and `rustup` replaced by commands that record a call and fail: both exit 0, 1736 tests passed, coverage 100.00%, no `.tools/`, and no Rust tool was called.
 
 ### Corrections to the table of tests
 
@@ -253,7 +251,7 @@ None required: every row of the table above matched as written. In addition, per
 
 - both `body_too_large` rows use invalid record names (`b/c` on `PUT`, `..` on `POST`) so the size check must precede name validation;
 - both released-lease `lease_not_active` rows (`renew` and `release`) are sent by `"other"` so `lease_not_active` must precede `lease_not_yours`;
-- `pull returns a batch for a consumer id with a slash` and `lease returns one record of each mark` queue records in non-key-sorted order and answer with a second valid UUIDv7 lease id and `expires_at = 42`;
+- `pull returns a batch for a consumer id with a slash` and `lease returns one record of each mark` queue records in an order that neither their keys nor their ranks give and answer with a second valid UUIDv7 lease id and `expires_at = 42`;
 - `pull extends a lease with an empty batch at limit 0` queues two records and holds the lease with `limit = 1`;
 - `tests/test_hold_lease.py` replaces `test_hold_lease_outlives_the_ttl_and_releases` (`test_renews_at_every_interval_then_releases`, parametrized over `(LEASE_ID, "c")` and `(OTHER_LEASE_ID, "c/1")`) and `test_hold_lease_reports_a_lapse` (`test_ended_lease_is_not_released`, `lease_not_active` case).
 
