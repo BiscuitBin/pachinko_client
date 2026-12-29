@@ -103,17 +103,17 @@ The messages name the cause by `type(cause).__name__` instead of its `repr`. The
 
 Each behaviour has a test on both backends.
 
-- [ ] The interface and every design note above hold.
-- [ ] A test fails, on both backends, for each of these deliberate breaks:
+- [x] The interface and every design note above hold.
+- [x] A test fails, on both backends, for each of these deliberate breaks:
   - the exit release is not shielded;
   - a failed renewal is swallowed;
   - the renewals are not shielded from the start;
   - an `expires_at` that has moved is ignored when a wait ends;
   - a lease that another task holds on this client is released by `pull`.
-- [ ] The stubbed replies to renew and release pass through a real checkpoint, so that an unshielded request cannot finish by luck.
-- [ ] No test waits on the real clock for more than a small bound.
-- [ ] The CLI's output is the same as `main`'s for every contract row, and `git diff origin/main -- pacts/` is empty.
-- [ ] `git grep -nE 'hold_lease\(|LeaseHoldPolicy|HeldLease|LEASE_HOLD_POLICY' -- src tests scripts README.md AGENTS.md docs/specs` finds nothing.
+- [x] The stubbed replies to renew and release pass through a real checkpoint, so that an unshielded request cannot finish by luck.
+- [x] No test waits on the real clock for more than a small bound.
+- [x] The CLI's output is the same as `main`'s for every contract row, and `git diff origin/main -- pacts/` is empty.
+- [x] `git grep -nE 'hold_lease\(|LeaseHoldPolicy|HeldLease|LEASE_HOLD_POLICY' -- src tests scripts README.md AGENTS.md docs/specs` finds nothing.
 - [ ] `just check` passes and leaves the worktree unchanged.
 - [ ] Against the real service at `896f335` with a 3 s lease: `hold()` outlives the lease time, a lapse raises `LeaseLostError`, and both README lease examples work.
 

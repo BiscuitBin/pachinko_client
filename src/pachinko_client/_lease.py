@@ -216,9 +216,9 @@ class _LiveLease(Generic[_RecordT]):
                     wait = max(gap, 0.0 if ear is None else ear - now)
                     while wait > 0.0:
                         await t.sleep(step := min(wait, _MAX_SLEEP))
-                        if self._ended or self.expires_at > seen:
-                            break
                         wait -= step
+                        if self._ended or (wait > 0.0 and self.expires_at > seen):
+                            break
                     else:
                         at = await self._renew_cycle(client, seen)
                         ear = ear if at is None else at + t.min_gap
