@@ -333,6 +333,7 @@ SPECIAL_REC = PublishRecord(SPECIAL_POCKET, "k", 5, b"\xff\x00")
 SLASH_RECS = (
     PublishRecord("a", "z", 2, b"\xff\x00"),
     PublishRecord("a", "a", 1, b""),
+    PublishRecord("a", "m", 3, b""),
 )
 ALL_FIVE = (
     PublishRecord("b", "k", 1, b""),

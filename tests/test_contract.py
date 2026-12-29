@@ -156,9 +156,9 @@ def test_rendered_lease_paths_match_provider_states() -> None:
         path: str = request["path"]
         generators = request.get("generators")
         matching_rules = request.get("matchingRules", {})
+        assert path == BY_DESCRIPTION[desc].request.path, desc
         if path.startswith("/leases/") and "a consumer holds a lease" in states:
             action = BY_DESCRIPTION[desc].request.command[0]
-            assert path == BY_DESCRIPTION[desc].request.path, desc
             assert generators == {
                 "path": {
                     "type": "ProviderState",

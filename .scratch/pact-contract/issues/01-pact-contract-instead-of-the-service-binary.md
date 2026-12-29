@@ -116,6 +116,7 @@ Astra is Codex `gpt-6.2-astra` at high effort. Neon is `agy` `gemini-4-neon-high
 | `handback` | Astra | 12 | 10 fixed in `c4b73d3`. In part: a missing row is caught for each route, not for each row, because a full inventory would be a second copy of the table, and a removed row shows in the diff of the contract. Rebutted: `expires_at` again |
 | `handback` | Neon | 6 | 4 fixed in `c4b73d3`. In part: the check against Rust in CI also refuses `rustc`, but does not list the names of the removed steps. Rebutted: that `PACT_DO_NOT_TRACK` is set too late (measured: set after the import, it still stops the report) |
 | fixes `7fcbbb2..c4b73d3` | Astra | 6 | 4 fixed in `0958e24`. Rebutted: `eol=lf` for Windows checkouts, because CI and the tools here cover Linux and macOS only; more ways to install Rust in CI |
+| last fixes `c4b73d3..0958e24` | Astra | 4 | 3 fixed in the commit after `961ff10`. The fourth, a stale line in this hand-back, was already gone |
 
 **`expires_at` stays an integer matcher.** Measured on 2026-12-28 with `pact-python` 4.3.0: the integer matcher refuses `"7"` and `1.5` and takes `-1`; a `\d+` rule refuses `-1` and takes the string `"7"`. A quoted number is the likelier fault, and the client refuses a negative one itself.
 
@@ -242,7 +243,7 @@ All at `0958e24`, by the manager, on macOS (arm64).
 
 - **The contract against the real service:** a throwaway script, not committed, starts a new `pachinko` for every interaction and sets up the states from `pacts/README.md` alone; an unknown state or parameter fails it. The binary was built from `896f3351e3d120f485a869c604dccabedc15d270`. **50 of 50 interactions verified.**
 - **A changed contract fails:** with every reply's status changed, 50 of 50 fail. With every reply body changed, 48 of 48 fail; the two 204 replies have none. With every state but the first removed, 31 of 34 fail. The other three rightly pass: `nothing_claimed` is the answer with or without a queued pocket, and an id that was never granted is refused as a released one is.
-- **A broken client fails:** `tests/test_contract.py` alone, run against nine clients with one fault each, fails for all nine: `POST` for `PUT`, no `pocket_key`, a limit sent as text, JSON without its content type, URL-safe base64, a wrong batch key, a refusal code misread, records sorted by rank, and another lease's id.
+- **A broken client fails:** `tests/test_contract.py` alone, run against nine clients with one fault each, fails for all nine: `POST` for `PUT`, no `pocket_key`, a limit sent as text, JSON without its content type, URL-safe base64, a wrong batch key, a refusal code misread, records sorted by rank (in a pull and in a lease read), and another lease's id. After the last fixes, the contract was verified again, 50 of 50, and `tests/test_contract.py` passed.
 - **The gate:** `just initialize` and `just check` in a fresh clone, with `cargo`, `rustc` and `rustup` replaced by commands that record a call and fail: both exit 0, 1736 tests passed, coverage 100.00%, no `.tools/`, and no Rust tool was called.
 
 ### Corrections to the table of tests
