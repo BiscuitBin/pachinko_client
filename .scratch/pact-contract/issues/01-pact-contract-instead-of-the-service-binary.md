@@ -111,14 +111,14 @@ Nothing in `tests/test_end_to_end.py` disappears without a line here. Correct a 
 | --- | --- | --- | --- |
 | `design` (round 1) | MANAGER TO FILL | `7f00940` | Applied in `a2d0d18` (single `PACT_DO_NOT_TRACK` in `tests/contract.py`, bidirectional state/optional-param check, duplicate-description guard & interaction count check, `text/plain` control, never-granted UUIDv4 literal paths vs released-lease generator) and `5aeeb46` (two-id lease test, `hold_lease` path/body check). |
 | `design` (round 2) | MANAGER TO FILL | `f241535` | Applied in `f241535` (bad record names `b/c` and `..` on `body_too_large` rows; `other` consumer on released-lease `renew`/`release`; `pacts/README.md` clarifications for `{"records": [...]}`, percent-encoded `consumer_id`, and keeping `lease_id` across release; `Returns` vs `${...}` check in `tests/test_contract.py`; `pact` in `DEV_ONLY_MODULES`), `5aeeb46` (Pact mock server for README and moved CLI test), `8de23a8`, and Step 5 docs. |
-| `handback` | MANAGER TO RUN | — | MANAGER TO RUN |
+| `handback` (round 1) | MANAGER TO FILL | `c4b73d3` | Applied all 13 hand-back review fixes in `c4b73d3` (literal lease paths on serve with generator/regex only in `render_contract` + rendered-JSON lease-path check; second UUIDv7 `SECOND_LEASE_ID` and `expires_at=42` on `c/1` pull and marks lease rows; unsorted-by-key record order on those two rows; limit-0 under-lease row queues 2 records and holds with limit 1; exact `type(got) is type(expected)` check for `StrEnum`; non-refusal coverage check for every route in `routes.ROUTES`; bytes contract rendering/comparison + `REPO_ROOT`; `trust_env=False` on raw `httpx2` controls; parametrized `hold_lease` renewal test; dropped `@needs_posix` on moved CLI test; `rustc` in `rust_install_re` + mutation and `rustup`/`cargo` in `DISALLOWED_DIRECT_CI_TOOLS`; `POST /consumers/{consumer_id}/pull` in `pacts/README.md`; tightened `AGENTS.md` `respx2` wording). Re-verification: MANAGER TO RUN. |
 
 ### Fail-then-pass evidence
 
 1. **Contract scaffold (`tests/test_contract.py`):**
    - Before `tests/contract.py` existed: `pytest tests/test_contract.py` failed during collection with `ModuleNotFoundError: No module named 'contract'`.
    - Before `pacts/pachinko-client-pachinko.json` was written: `test_tracked_contract_is_up_to_date` failed with ``AssertionError: Missing .../pacts/pachinko-client-pachinko.json: run `just pact` ``.
-   - After `python tests/contract.py`: all 166 tests in `tests/test_contract.py` (50 interactions × library on `asyncio` and `trio` + CLI in-process + tracked-file, duplicate-description, `Content-Type`, empty-queue, `pacts/README.md` bidirectional state/parameter/return checks, and 5 mismatch controls) pass.
+   - After `python tests/contract.py` (at `c4b73d3`, `tests/contract.py` at 697 lines): all 170 tests in `tests/test_contract.py` (50 interactions × library on `asyncio` and `trio` + CLI in-process + tracked-file bytes check, duplicate-description, `ROUTES` non-refusal coverage, `Content-Type`, rendered lease-path generator/literal check, empty-queue, `pacts/README.md` bidirectional state/parameter/return checks, and 6 mismatch controls) pass.
 
 2. **Two-id lease path test (`tests/test_routes.py::test_lease_actions_put_the_given_id_in_the_path`):**
    - Temporarily broke `src/pachinko_client/_client.py` (`_on_lease`) to hardcode `/leases/0197c2f0-0000-7000-8000-000000000001/{action}` instead of encoding the passed `lease_id`.
@@ -141,7 +141,7 @@ Nothing in `tests/test_end_to_end.py` disappears without a line here. Correct a 
    - Restored `src/pachinko_client/_client.py`: all 8 passed.
 
 3. **`hold_lease` fake service path/body checks (`tests/test_hold_lease.py`):**
-   - Replaces `test_hold_lease_outlives_the_ttl_and_releases` via `tests/test_hold_lease.py::test_renews_at_every_interval_then_releases`, and `test_hold_lease_reports_a_lapse` via `tests/test_hold_lease.py::test_ended_lease_is_not_released` (`lease_not_active` case). `Service._answer` now asserts `request.method == "POST"`, `request.url.raw_path.decode() == f"/leases/{self.lease_id}/{action}"`, and `json.loads(request.content) == {"consumer_id": self.consumer_id}` on every renewal and release.
+   - Replaces `test_hold_lease_outlives_the_ttl_and_releases` via `tests/test_hold_lease.py::test_renews_at_every_interval_then_releases` (now parametrized over `(LEASE_ID, "c")` and `(OTHER_LEASE_ID, "c/1")`), and `test_hold_lease_reports_a_lapse` via `tests/test_hold_lease.py::test_ended_lease_is_not_released` (`lease_not_active` case). `Service._answer` asserts `request.method == "POST"`, `request.url.raw_path.decode() == f"/leases/{self.lease_id}/{action}"`, and `json.loads(request.content) == {"consumer_id": self.consumer_id}` on every renewal and release.
    - Temporarily broke `src/pachinko_client/_hold.py` (`_try_renew`) to pass `"wrong"` as `consumer_id`:
 
      ```text
@@ -162,12 +162,81 @@ Nothing in `tests/test_end_to_end.py` disappears without a line here. Correct a 
 
    - Restored `src/pachinko_client/_hold.py`: all tests in `tests/test_hold_lease.py` passed.
 
+4. **Exact lease id path on mock server (`c4b73d3`, review item 1):**
+   - Temporarily broke `src/pachinko_client/_client.py` (`_on_lease`) to send `0197c2f0-0000-7000-8000-000000000003` (another valid UUIDv7) instead of the passed `lease_id`.
+   - Failure (`pytest -p no:tach -q --tb=line` on `ack marks a held record`, both backends):
+
+     ```text
+     E   pact.error.MismatchesError: Mismatches:
+           (1) Request not found: POST /leases/0197c2f0-0000-7000-8000-000000000003/ack: {'body': {'consumer_id': 'consumer-1', 'pocket_key': 'invoices/eu', 'record_key': '7'}, 'headers': {'accept': '*/*', 'accept-encoding': 'gzip, deflate, zstd', 'connection': 'keep-alive', 'content-length': '72', 'content-type': 'application/json', 'host': 'localhost:41509', 'user-agent': 'python-httpx2/2.18.1'}}
+           (2) Missing request: POST /leases/0197c2f0-0000-7000-8000-000000000001/ack: {'body': {'consumer_id': 'consumer-1', 'pocket_key': 'invoices/eu', 'record_key': '7'}, 'headers': {'Content-Type': 'application/json'}}
+     FAILED tests/test_contract.py::test_library_honours_contract_row[asyncio-ack marks a held record]
+     FAILED tests/test_contract.py::test_library_honours_contract_row[trio-ack marks a held record]
+     2 failed in 0.25s
+     ```
+
+   - Restored `src/pachinko_client/_client.py`: both passed.
+
+5. **Second `lease_id` and `expires_at` (`c4b73d3`, review item 2):**
+   - Temporarily broke `src/pachinko_client/_wire.py` (`_lease_fields`) to return hardcoded `LeaseId("0197c2f0-0000-7000-8000-000000000001")` and `expires_at = 9`.
+   - Failure (`pytest -p no:tach -q --tb=line` on both `c/1` pull and marks lease rows, both backends):
+
+     ```text
+     E   AssertionError: assert Batch(lease_i...payload=b''))) == Batch(lease_i...payload=b'')))
+           Differing attributes:
+           ['lease_id', 'expires_at']
+           Drill down into differing attribute lease_id:
+             lease_id: LeaseId(value='0197c2f0-0000-7000-8000-000000000001') != LeaseId(value='0197c2f0-0000-7000-8000-000000000003')...
+     FAILED tests/test_contract.py::test_library_honours_contract_row[asyncio-pull returns a batch for a consumer id with a slash]
+     FAILED tests/test_contract.py::test_library_honours_contract_row[asyncio-lease returns one record of each mark]
+     FAILED tests/test_contract.py::test_library_honours_contract_row[trio-pull returns a batch for a consumer id with a slash]
+     FAILED tests/test_contract.py::test_library_honours_contract_row[trio-lease returns one record of each mark]
+     4 failed in 0.26s
+     ```
+
+   - Restored `src/pachinko_client/_wire.py`: all 4 passed.
+
+6. **Unsorted-by-key record order (`c4b73d3`, review item 3):**
+   - Temporarily broke `src/pachinko_client/_wire.py` (`decode_pull` and `decode_lease`) to sort decoded records by `record_key`.
+   - Failure (`pytest -q --tb=line` on both `c/1` pull and marks lease rows, both backends):
+
+     ```text
+     Drill down into differing attribute records:
+       records: (PulledRecord(record_key='a', rank=2, payload=b''), PulledRecord(record_key='z', rank=1, payload=b'\xff\x00')) != (PulledRecord(record_key='z', rank=1, payload=b'\xff\x00'), PulledRecord(record_key='a', rank=2, payload=b''))
+     Drill down into differing attribute records:
+       records: (HeldRecord(record_key='acked', rank=2, payload=b'\xff\x00', mark=<Mark.ACKED: 'acked'>), HeldRecord(record_key='nacked', rank=3, payload=b'', mark=<Mark.NACKED: 'nacked'>), HeldRecord(record_key='unsettled', rank=1, payload=b'later', mark=<Mark.UNSETTLED: 'unsettled'>)) != (HeldRecord(record_key='unsettled', rank=1, payload=b'later', mark=<Mark.UNSETTLED: 'unsettled'>), ...)
+     FAILED tests/test_contract.py::test_library_honours_contract_row[asyncio-pull returns a batch for a consumer id with a slash]
+     FAILED tests/test_contract.py::test_library_honours_contract_row[asyncio-lease returns one record of each mark]
+     FAILED tests/test_contract.py::test_library_honours_contract_row[trio-pull returns a batch for a consumer id with a slash]
+     FAILED tests/test_contract.py::test_library_honours_contract_row[trio-lease returns one record of each mark]
+     4 failed in 0.35s
+     ```
+
+   - Restored `src/pachinko_client/_wire.py`: all 4 passed.
+
+7. **Exact `StrEnum` type check (`c4b73d3`, review item 5):**
+   - Temporarily broke `src/pachinko_client/_wire.py` (`decode_publish`) to return the raw `str` outcome instead of `PublishOutcome(...)` (which still passes `got == expected` because `PublishOutcome` is a `StrEnum`).
+   - Failure (`pytest -q --tb=line` on `publish creates a record`, both backends):
+
+     ```text
+     E   AssertionError: assert <class 'str'> is <enum 'PublishOutcome'>
+          +  where <class 'str'> = type('created')
+          +  and   <enum 'PublishOutcome'> = type(<PublishOutcome.CREATED: 'created'>)
+     tests/test_contract.py:81: AssertionError: assert <class 'str'> is <enum 'PublishOutcome'>
+     FAILED tests/test_contract.py::test_library_honours_contract_row[asyncio-publish creates a record]
+     FAILED tests/test_contract.py::test_library_honours_contract_row[trio-publish creates a record]
+     2 failed in 0.33s
+     ```
+
+   - Restored `src/pachinko_client/_wire.py`: both passed.
+
 ### Verification runs
 
 - **Step 1 smoke verification against the real service:** 3 of 3 verified by the manager on `4af8e51`.
-- **Full 50-interaction Pact verification against the real service (`896f3351e3d120f485a869c604dccabedc15d270`) and changed-contract failure control:** MANAGER TO RUN.
+- **Step 2 full 50-interaction verification against the real service:** 50 of 50 verified by the manager (every changed status and reply caught) before the `7293567` refactor.
+- **Re-verification of updated 50-interaction contract (`c4b73d3`) against the real service (`896f3351e3d120f485a869c604dccabedc15d270`) and changed-contract failure control:** MANAGER TO RUN.
 - **Full `just check` (no `.tools/`, no `cargo` on `PATH`, including `prek` hooks):** MANAGER TO RUN (`just` and warmed `prek` hook caches are not installed in the builder sandbox).
-- **Direct recipe equivalents run in the builder sandbox (no `.tools/`):**
+- **Direct recipe equivalents run in the builder sandbox on `c4b73d3` (no `.tools/`):**
   - `uv lock --check --offline` & `python scripts/check_lockfile.py`: passed (60 packages).
   - `ruff check .`, `ruff format --check .`, `python scripts/check_py_lint.py`: passed (46 files).
   - `mypy` & `python scripts/check_py_typecheck.py`: passed (46 source files).
@@ -176,17 +245,17 @@ Nothing in `tests/test_end_to_end.py` disappears without a line here. Correct a 
   - `UV_OFFLINE=1 python scripts/spec_gate.py`: passed (`8 files, 0 errors, 0 warnings, 4 info, 0 findings, 0 unreadable: passed`).
   - `python scripts/secret_scan.py`: passed (`gitleaks`, `detect-private-key`).
   - `python scripts/wheel_smoke.py`: passed (`sdist`, `api`, `cli`, with `"pact"` in `DEV_ONLY_MODULES`).
-  - Inline-snapshot tests (`test_routes.py`, `test_cli.py`): 871 passed.
-  - Coverage run on all 16 non-`just` test files (`test_api`, `test_async`, `test_ci_workflow`, `test_cli`, `test_client`, `test_contract`, `test_copyright`, `test_hold_lease`, `test_policy_checks`, `test_readme`, `test_renovate_config`, `test_respx2`, `test_routes`, `test_snapshot_views`, `test_structured_concurrency`, `test_wire`): **1581 passed**, `TOTAL 824 stmts, 0 miss, 136 branches, 0 partial, 100.00%`.
-  - Tooling test files (`test_audit_workflow`, `test_check_runner`, `test_coverage`, `test_specs`, `test_wheel_smoke`): 72 passed; the 9 failures were all `AssertionError: just executable not found on PATH or in ~/.local/bin` (sandbox lacks `just`).
+  - Coverage run on all 16 non-`just` test files (`test_api`, `test_async`, `test_ci_workflow`, `test_cli`, `test_client`, `test_contract`, `test_copyright`, `test_hold_lease`, `test_policy_checks`, `test_readme`, `test_renovate_config`, `test_respx2`, `test_routes`, `test_snapshot_views`, `test_structured_concurrency`, `test_wire`): **1587 passed**, `TOTAL 824 stmts, 0 miss, 136 branches, 0 partial, 100.00%`.
 
 ### Corrections to the table of tests
 
-None required: every row of the table above matched as written. In addition, per the second design review:
+None required: every row of the table above matched as written. In addition, per the second design review and hand-back review:
 
 - both `body_too_large` rows use invalid record names (`b/c` on `PUT`, `..` on `POST`) so the size check must precede name validation;
 - both released-lease `lease_not_active` rows (`renew` and `release`) are sent by `"other"` so `lease_not_active` must precede `lease_not_yours`;
-- `tests/test_hold_lease.py` replaces `test_hold_lease_outlives_the_ttl_and_releases` (`test_renews_at_every_interval_then_releases`) and `test_hold_lease_reports_a_lapse` (`test_ended_lease_is_not_released`, `lease_not_active` case).
+- `pull returns a batch for a consumer id with a slash` and `lease returns one record of each mark` queue records in non-key-sorted order and answer with a second valid UUIDv7 lease id and `expires_at = 42`;
+- `pull extends a lease with an empty batch at limit 0` queues two records and holds the lease with `limit = 1`;
+- `tests/test_hold_lease.py` replaces `test_hold_lease_outlives_the_ttl_and_releases` (`test_renews_at_every_interval_then_releases`, parametrized over `(LEASE_ID, "c")` and `(OTHER_LEASE_ID, "c/1")`) and `test_hold_lease_reports_a_lapse` (`test_ended_lease_is_not_released`, `lease_not_active` case).
 
 ### Spec divergence
 
