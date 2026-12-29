@@ -24,10 +24,6 @@ initialize:
 sync:
     uv sync --locked
 
-# Build the pachinko service that the end-to-end tests run, at the commit in .service-commit.
-install-service:
-    cargo install --git https://github.com/BiscuitBin/pachinko --rev "$(cat .service-commit)" --locked --root .tools pachinko
-
 # Re-resolve uv.lock from pyproject.toml.
 lock:
     uv lock
@@ -101,6 +97,10 @@ snapshots *args:
     uv run --frozen pytest --inline-snapshot=create,fix "$@" || [ "$?" -eq 1 ]
     uv run --frozen pytest --inline-snapshot=disable "$@"
 
+# Rewrite pacts/pachinko-client-pachinko.json from tests/contract.py.
+pact:
+    uv run --frozen python tests/contract.py
+
 # Run the test suite under coverage and enforce the floor in .coveragerc.
 coverage:
     #!/bin/sh
@@ -125,7 +125,7 @@ wheel-smoke *args:
 spec-gate *paths:
     UV_OFFLINE=1 uv run --frozen python scripts/spec_gate.py ${1+"$@"}
 
-# Run every check offline, end-to-end tests included, stopping at the first failure or worktree change.
+# Run every check offline, contract tests included, stopping at the first failure or worktree change.
 check:
     UV_OFFLINE=1 uv run --frozen python scripts/check.py --just "{{just_executable()}}" \
         secret-scan \

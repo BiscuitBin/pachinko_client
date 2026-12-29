@@ -384,3 +384,27 @@ async def test_zero_limit_is_sent(respx2_router: respx2.MockRouter) -> None:
         await client.pull("c", 0)
 
     assert json.loads(respx2_router.calls.last.request.content) == {"limit": 0}
+
+
+@pytest.mark.parametrize("action", ["ack", "nack", "renew", "release"])
+async def test_lease_actions_put_the_given_id_in_the_path(
+    action: str, respx2_router: respx2.MockRouter
+) -> None:
+    """Each lease action sends the id it was given, proven with two distinct ids."""
+    for lease_id in (LEASE_ID, OTHER_LEASE_ID):
+        reply: dict[str, object] = (
+            {"pocket": "idle", "lease_id": lease_id} if action == "release" else {"expires_at": 9}
+        )
+        respx2_router.route().respond(200, json=reply)
+        async with PachinkoClient(BASE_URL) as client:
+            if action == "ack":
+                await client.ack(lease_id, "c", "a/b", "k")
+            elif action == "nack":
+                await client.nack(lease_id, "c", "a/b", "k")
+            elif action == "renew":
+                await client.renew(lease_id, "c")
+            else:
+                await client.release(lease_id, "c")
+
+    paths = [call.request.url.raw_path.decode() for call in respx2_router.calls]
+    assert paths == [f"/leases/{LEASE_ID}/{action}", f"/leases/{OTHER_LEASE_ID}/{action}"]

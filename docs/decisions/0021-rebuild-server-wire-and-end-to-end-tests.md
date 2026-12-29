@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. Section 4, the service pin file, and the consequences that rest on them are superseded by [0022: A committed Pact contract instead of the service binary](0022-committed-pact-contract.md)
 
 Supersedes [0008](0008-pact-contract-testing.md). Amends [0009](0009-respx2-for-client-http-faking.md), [0011](0011-banned-imports-and-no-mocks.md), [0014](0014-ci-workflow-and-check-gate.md), [0018](0018-mvp-client-scope.md), [0019](0019-client-spec-layout-and-wire-imports.md), and [0020](0020-inline-snapshots.md), which keep their text; where they disagree with this record, this record holds.
 
@@ -31,7 +31,7 @@ Nothing in the specifications is ahead of the code any more, so the notes that s
 
 ### 2. The pin moves to the rebuilt service
 
-The authoritative wire is `BiscuitBin/pachinko`, branch `claude/bold-curie-w724zk`, commit `896f3351e3d120f485a869c604dccabedc15d270`. [`.service-commit`](../../.service-commit) holds that commit, and a test compares it with the header of `wire.allium`. The rest of 0018 section 10 (one pin, moved only by a new record, specifications first) stands.
+The authoritative wire is `BiscuitBin/pachinko`, branch `claude/bold-curie-w724zk`, commit `896f3351e3d120f485a869c604dccabedc15d270`. `.service-commit` holds that commit, and a test compares it with the header of `wire.allium`. The rest of 0018 section 10 (one pin, moved only by a new record, specifications first) stands.
 
 Every amended clause:
 

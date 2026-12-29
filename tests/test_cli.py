@@ -18,6 +18,7 @@ from inline_snapshot import snapshot
 from typer import rich_utils
 from typer.testing import CliRunner, Result
 
+from contract import BY_DESCRIPTION, build_pact
 from pachinko_client.cli import app
 from routes import BASE_URL, BY_NAME, LEASE_ID, REFUSALS, ROUTES, Route
 from snapshot_views import HELP_WIDTH, case_name, cli_transcript
@@ -746,3 +747,28 @@ def test_values_that_start_with_a_dash_follow_two(respx2_router: respx2.MockRout
     assert run("ack", "--", LEASE_ID, "-c", "-a", "-k").exit_code == 0
 
     assert json.loads(respx2_router.calls.last.request.content)["record_key"] == "-k"
+
+
+@pytest.mark.parametrize("unbuffered", ["", "1"], ids=["buffered", "unbuffered"])
+@pytest.mark.parametrize("state", ["read-only", "broken-pipe"])
+def test_cli_reports_an_answer_it_cannot_print(state: str, unbuffered: str) -> None:
+    """The request was made, but losing its answer is an error like any other.
+
+    Buffered, the write fails again when Python exits, which must not change what is reported.
+    """
+    script = Path(sys.executable).with_name("pachinko-client")
+    with build_pact((BY_DESCRIPTION["healthz answers ok"],)).serve(verbose=False) as server:
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as read_end, os.fdopen(writer, "wb") as write_end:
+            if state == "broken-pipe":
+                read_end.close()
+            done = subprocess.run(
+                [script, "--base-url", str(server.url), "healthz"],
+                stdout=read_end if state == "read-only" else write_end,
+                stderr=subprocess.PIPE,
+                env={**os.environ, "PYTHONUNBUFFERED": unbuffered},
+                check=False,
+            )
+
+    assert done.returncode == 1
+    assert json.loads(done.stderr)["error"] == "internal_error"
