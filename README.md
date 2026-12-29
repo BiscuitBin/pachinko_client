@@ -27,12 +27,16 @@ What the client expects of the service is recorded in the Pact contract ([pacts/
 
 ## Use the library
 
-Everything is `async` and runs on `asyncio` or `trio` through `anyio`. This publishes two records, then takes them and settles each one while the lease is held:
+Everything is `async` and runs on `asyncio` or `trio` through `anyio`. Publishers and consumers run independently against the same service.
+
+### Publish records
+
+This publishes two records in a batch, then tries to publish the first key again at the same rank:
 
 ```python
 import anyio
 
-from pachinko_client import Batch, EqualRankError, PachinkoClient, PublishRecord
+from pachinko_client import EqualRankError, PachinkoClient, PublishRecord
 
 
 async def main() -> None:
@@ -48,6 +52,24 @@ async def main() -> None:
         except EqualRankError as refusal:
             print(refusal.code)
 
+
+anyio.run(main)
+```
+
+A higher rank replaces the stored record, a lower one is `stale`, and an equal one is refused.
+
+### Consume a batch
+
+This pulls records from one pocket and settles each one while the lease is held:
+
+```python
+import anyio
+
+from pachinko_client import Batch, PachinkoClient
+
+
+async def main() -> None:
+    async with PachinkoClient("http://127.0.0.1:8080") as client:
         batch = await client.pull("consumer-1", limit=10)
         if not isinstance(batch, Batch):
             return  # NoPocket: nothing is queued.
@@ -64,11 +86,8 @@ async def main() -> None:
 anyio.run(main)
 ```
 
-- **Rank:** a higher rank replaces the stored record, a lower one is `stale`, and an equal one is refused.
 - **Marks:** an ack or a nack is only a mark until the lease ends. Then an acked record is gone, a nacked one is a dead letter, and an unsettled one is queued again.
-- **Errors:** every error is a `PachinkoError`. Each refusal by the service has its own class with `code`, `status_code`, and `message`. An error raised inside your task group arrives wrapped in an `ExceptionGroup`, as `anyio` does with every error there.
 - **A lost lease:** if renewal fails for good, `hold_lease` cancels its block and raises `LeaseLostError`; if the release fails, it raises `LeaseReleaseError`.
-- **Retries:** nothing but the renewals inside `hold_lease` is ever retried for you.
 
 ### Recover a lost batch
 
@@ -96,19 +115,35 @@ async def main() -> None:
 anyio.run(main)
 ```
 
+### Errors and retries
+
+- **Errors:** every error is a `PachinkoError`. Each refusal by the service has its own class with `code`, `status_code`, and `message`. An error raised inside your task group arrives wrapped in an `ExceptionGroup`, as `anyio` does with every error there.
+- **Retries:** nothing but the renewals inside `hold_lease` is ever retried for you.
+
 ## Use the CLI
 
 Each command makes one request and prints one line of JSON: an answer on standard output, an error on standard error.
+
+### Publish a record
 
 ```sh
 export PACHINKO_BASE_URL=http://127.0.0.1:8080
 
 printf 'send' | pachinko-client publish invoices/eu 7 --rank 1
+```
+
+### Consume a record
+
+```sh
+export PACHINKO_BASE_URL=http://127.0.0.1:8080
+
 batch=$(pachinko-client pull consumer-1 --limit 10)
 lease_id=$(printf '%s' "$batch" | python -c 'import json, sys; print(json.load(sys.stdin)["lease_id"])')
 pachinko-client ack "$lease_id" consumer-1 invoices/eu 7
 pachinko-client release "$lease_id" consumer-1
 ```
+
+### Commands and exit codes
 
 | Command | What it does |
 | --- | --- |
