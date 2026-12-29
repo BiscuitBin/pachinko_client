@@ -52,28 +52,6 @@ def _documented_states() -> dict[str, tuple[frozenset[str], frozenset[str], froz
     return states
 
 
-def _generator_vars(interaction: dict[str, object]) -> set[str]:
-    """Return every `${name}` provider-state variable referenced by `interaction`'s generators."""
-    request = interaction.get("request")
-    if not isinstance(request, dict):
-        return set()
-    generators = request.get("generators")
-    if not isinstance(generators, dict):
-        return set()
-    names: set[str] = set()
-    stack: list[object] = [generators]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, dict):
-            expr = current.get("expression")
-            if isinstance(expr, str):
-                names.update(re.findall(r"\$\{([^}]+)\}", expr))
-            stack.extend(current.values())
-        elif isinstance(current, list):
-            stack.extend(current)
-    return names
-
-
 def test_pact_telemetry_is_disabled() -> None:
     """Pact must never report usage over the network."""
     assert os.environ.get("PACT_DO_NOT_TRACK") == "true"
@@ -253,7 +231,7 @@ def test_provider_states_match_pacts_readme() -> None:
     parsed = json.loads(render_contract())
     used_returns: set[str] = set()
     for interaction in parsed["interactions"]:
-        referenced = _generator_vars(interaction)
+        referenced = set(re.findall(r"\$\{(\w+)\}", json.dumps(interaction)))
         available: set[str] = set()
         for state in interaction["providerStates"]:
             available.update(documented[state["name"]][2])

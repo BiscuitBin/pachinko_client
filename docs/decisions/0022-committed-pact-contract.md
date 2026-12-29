@@ -4,7 +4,7 @@
 
 Accepted
 
-Supersedes section 4 of [0021](0021-rebuild-server-wire-and-end-to-end-tests.md), and what its section 2 and its consequences say about `.service-commit`, `.tools/`, `PACHINKO_BIN`, and Rust. The rest of 0021 stands. The item of [0018](0018-mvp-client-scope.md) that keeps Pact files in a gitignored folder and defers their delivery no longer holds; its rule of one pin does. In [0009](0009-respx2-for-client-http-faking.md) and [0011](0011-banned-imports-and-no-mocks.md), "Pact" is meant literally again.
+Supersedes section 4 of [0021](0021-rebuild-server-wire-and-end-to-end-tests.md), the `.service-commit` file in its section 2, and its consequences that rest on the service binary or the end-to-end tests: that drift between the repositories fails a test here, the need for a built `pachinko`, `PACHINKO_BIN`, the Rust version, and what those tests check. The rest of 0021 stands. The item of [0018](0018-mvp-client-scope.md) that keeps Pact files in a gitignored folder and defers their delivery no longer holds; its rule of one pin does. In [0009](0009-respx2-for-client-http-faking.md) and [0011](0011-banned-imports-and-no-mocks.md), "Pact" is meant literally again, and means this record where they link to [0008](0008-pact-contract-testing.md).
 
 ## Context
 
