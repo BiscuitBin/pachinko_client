@@ -1,7 +1,7 @@
 # Every TOML file in the repo; uv.lock is not *.toml, and is checked by `just lock-check`.
 include = ["**/*.toml"]
 # Environments, build output and scratch files have other owners; fixtures are input data.
-exclude = [".venv/**", ".tools/**", "ai_tmp/**", "build/**", "dist/**", "tests/fixtures/**"]
+exclude = [".venv/**", "ai_tmp/**", "build/**", "dist/**", "tests/fixtures/**"]
 
 [formatting]
 # Match ruff's line length and use compact two-space nesting.

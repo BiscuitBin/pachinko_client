@@ -1,18 +1,15 @@
 # Copyright 2026 Steven Cutting
 # SPDX-License-Identifier: Apache-2.0
-"""Shared pytest fixtures for the service, HTTP fakes, and structured-concurrency enforcement."""
+"""Shared pytest fixtures for HTTP fakes and structured-concurrency enforcement."""
 
 import functools
 import gc
 import inspect
-import os
-import subprocess
 import sys
 import warnings
 from collections import Counter
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import cast
 
 import anyio.lowlevel
@@ -30,8 +27,6 @@ _BACKEND_CLASS_NAMES: dict[str, str] = {
     "AsyncIOBackend": "asyncio",
     "TrioBackend": "trio",
 }
-
-INSTALLED_SERVICE = Path(__file__).resolve().parent.parent / ".tools" / "bin" / "pachinko"
 
 AsyncFuncKey = tuple[str, str, int]
 ParamRowKey = tuple[tuple[str, int], ...]
@@ -329,44 +324,3 @@ def respx2_router() -> Iterator[respx2.MockRouter]:
     """Provide an isolated respx2 router asserting every route is called and matched."""
     with respx2.MockRouter(assert_all_called=True, assert_all_mocked=True) as router:
         yield router
-
-
-def service_binary() -> str:
-    """Return the `pachinko` binary to test against, and fail the test when there is none."""
-    binary = Path(os.environ.get("PACHINKO_BIN") or INSTALLED_SERVICE)
-    if not os.access(binary, os.X_OK) or binary.is_dir():
-        pytest.fail(
-            f"no pachinko binary at {binary}: run `just install-service`, or set PACHINKO_BIN"
-        )
-    return str(binary)
-
-
-@pytest.fixture
-def start_service() -> Iterator[Callable[..., str]]:
-    """Return a function that starts a real, empty service with the given flags.
-
-    It answers the service's base URL. Every service started is stopped when the test ends.
-    """
-    services: list[subprocess.Popen[str]] = []
-
-    def start(*flags: str) -> str:
-        command = [service_binary(), "serve", "--listen", "127.0.0.1:0", *flags]
-        service = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
-        services.append(service)
-        assert service.stdout is not None
-        line = service.stdout.readline()
-        assert line.startswith("listening on "), f"{command} did not start: {line!r}"
-        return f"http://{line.removeprefix('listening on ').strip()}"
-
-    try:
-        yield start
-    finally:
-        for service in services:
-            service.kill()
-            service.communicate()
-
-
-@pytest.fixture
-def service_url(start_service: Callable[..., str]) -> str:
-    """Start a service with its default settings and return its base URL."""
-    return start_service()

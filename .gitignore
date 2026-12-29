@@ -22,8 +22,6 @@ __pycache__/
 .ruff_cache/
 # Per-worktree uv virtual environment.
 .venv/
-# The pachinko service built by `just install-service`.
-.tools/
 # Coverage data file (if coverage is invoked outside `just coverage`).
 .coverage
 # Parallel coverage data files from subprocess runs.

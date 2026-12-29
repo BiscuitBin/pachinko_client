@@ -31,10 +31,5 @@ UV_PROJECT_ENVIRONMENT="$warm_dir/venv" \
 # Install the worktree-safe commit hook and prepare hook caches for offline checks.
 uv run --frozen python scripts/install_hooks.py
 
-# Build the service that the end-to-end tests run, unless PACHINKO_BIN names one already built.
-if [ -z "${PACHINKO_BIN:-}" ]; then
-    just install-service
-fi
-
 printf '\n%s\n' 'Ready. Next: just check.'
 printf '%s\n' 'Nothing has been formatted, staged, committed, tagged, or pushed.'
