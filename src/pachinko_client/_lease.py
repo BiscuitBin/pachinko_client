@@ -7,14 +7,13 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, Generic, Self, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, ClassVar, Generic, NoReturn, Self, TypeAlias, TypeVar
 
 import anyio
 from anyio import CancelScope, Event, Lock, lowlevel, move_on_after
 
 from pachinko_client import _errors as err
 from pachinko_client import _wire as wire
-from pachinko_client._errors import LeaseLostError, LeaseReleaseError
 from pachinko_client._wire import HeldRecord, LeaseId, Mark
 
 if TYPE_CHECKING:
@@ -22,9 +21,12 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 _RecordT = TypeVar("_RecordT", wire.PulledRecord, HeldRecord)
-_State: TypeAlias = tuple[CancelScope, CancelScope, list[LeaseLostError], Event]
+_BgErr: TypeAlias = err.LeaseLostError | SystemExit | KeyboardInterrupt
+_State: TypeAlias = tuple[CancelScope, CancelScope, list[_BgErr], Event]
 _MAX_MS, _MAX_SLEEP = 3_153_600_000_000, 86_400.0  # 100 yr clamp; 1 day sleep chunk.
 _ENDED = (err.LeaseNotActiveError, err.LeaseNotYoursError)
+_INTERRUPT = (SystemExit, KeyboardInterrupt)
+_FAILURE = (err.LeaseLostError, err.LeaseReleaseError)
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +40,10 @@ class HoldTiming:
     release_timeout: float = 5.0
     retry_base: float = 1.0
     retry_cap: float = 16.0
+
+
+def _bad(msg: str) -> NoReturn:
+    raise err.InvalidArgumentError(msg)
 
 
 def _time_left(expires_at: int, now_s: float) -> float:
@@ -55,10 +61,14 @@ class _LiveLease(Generic[_RecordT]):
     expires_at: int
     records: tuple[_RecordT, ...]
     release_result: wire.ReleaseResult | None = None
-    _client: "PachinkoClient | None" = field(default=None, init=False, repr=False, compare=False)
-    _lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
-    _ended: bool = field(default=False, init=False, repr=False, compare=False)
-    _renewals: CancelScope | None = field(default=None, init=False, repr=False, compare=False)
+    if TYPE_CHECKING:
+        _client: PachinkoClient | None = field(init=False)
+        _lock: Lock = field(init=False)
+        _ended: bool = field(init=False)
+        _renewals: CancelScope | None = field(init=False)
+
+    def __post_init__(self) -> None:
+        self._set(_client=None, _lock=Lock(), _ended=False, _renewals=None)
 
     def _set(self, **changes: object) -> None:
         for name, value in changes.items():
@@ -66,12 +76,10 @@ class _LiveLease(Generic[_RecordT]):
 
     def _open_client(self, *, active: str | None = None) -> "PachinkoClient":
         if self._client is None:
-            msg = f"This {type(self).__name__} is not bound to a PachinkoClient."
-            raise err.InvalidArgumentError(msg)
+            _bad(f"This {type(self).__name__} is not bound to a PachinkoClient.")
         self._client._open_http_client()  # noqa: SLF001 -- package-internal open check.
         if active is not None and self._ended:
-            msg = f"Cannot {active}: lease {self.lease_id} has already ended."
-            raise err.InvalidArgumentError(msg)
+            _bad(f"Cannot {active}: lease {self.lease_id} has already ended.")
         return self._client
 
     def _mark_over(self, **extra: object) -> None:
@@ -100,11 +108,9 @@ class _LiveLease(Generic[_RecordT]):
     async def _mark(self, record: _RecordT, *, ack: bool) -> wire.MarkResult:
         client = self._open_client()
         if not any(type(r) is type(record) and r == record for r in self.records):
-            msg = "record must be one of this lease's records."
-            raise err.InvalidArgumentError(msg)
-        send = client.ack if ack else client.nack
-        key = record.record_key
-        res = await self._watch(send(self.lease_id, self.consumer_id, self.pocket_key, key))
+            _bad("record must be one of this lease's records.")
+        args = (self.lease_id, self.consumer_id, self.pocket_key, record.record_key)
+        res = await self._watch((client.ack if ack else client.nack)(*args))
         self._set(expires_at=max(self.expires_at, res.expires_at))
         return res
 
@@ -143,57 +149,52 @@ class _LiveLease(Generic[_RecordT]):
             if not isinstance(reply, wire.DecodedLease):
                 what = "no_pocket" if isinstance(reply, wire.NoPocket) else "nothing_claimed"
                 cause = err.LeaseNotActiveError(f"Pull answered {what}; lease {self.lease_id}.")
-                raise LeaseLostError(self.lease_id, self.consumer_id, cause) from cause
+                raise err.LeaseLostError(self.lease_id, self.consumer_id, cause) from cause
         other = reply.lease_id
         cause = err.LeaseNotActiveError(f"Pull returned lease {other} instead of {self.lease_id}.")
-        lost = LeaseLostError(self.lease_id, self.consumer_id, cause)
+        lost = err.LeaseLostError(self.lease_id, self.consumer_id, cause)
         if other in client._held_leases:  # noqa: SLF001 -- same-client held check.
             lost.add_note(f"Did not release lease {other}: held on this client.")
-        else:
-            with CancelScope(shield=True):
-                if rel_err := await self._release_one(client, other):
-                    lost.add_note(f"LeaseReleaseError: {rel_err}")
+        elif rel_err := await self._release_one(client, other):
+            lost.add_note(f"LeaseReleaseError: {rel_err}")
         raise lost from cause
 
     @asynccontextmanager
     async def hold(self) -> AsyncIterator[Self]:
         """Keep the lease renewed while the block runs, then release it (uses local wall clock)."""
         client = self._open_client(active="hold")
-        held = client._held_leases  # noqa: SLF001 -- same-client double-hold guard.
-        if self.lease_id in held:
-            msg = f"Lease {self.lease_id} is already held on this client."
-            raise err.InvalidArgumentError(msg)
+        if self.lease_id in (held := client._held_leases):  # noqa: SLF001 -- double-hold guard.
+            _bad(f"Lease {self.lease_id} is already held on this client.")
         held.add(self.lease_id)
         body_error: BaseException | None = None
-        failures: list[LeaseLostError | LeaseReleaseError] = []
+        bg_err: list[_BgErr] = []
         try:
             await lowlevel.checkpoint_if_cancelled()
-            grp, body, ren, ended = CancelScope(), CancelScope(), CancelScope(shield=True), Event()
-            lost: list[LeaseLostError] = []
+            body, ren, ended = CancelScope(), CancelScope(shield=True), Event()
             self._set(_renewals=ren)
-            with grp:
-                async with anyio.create_task_group() as tg:
-                    tg.start_soon(self._keep_renewing, client, (ren, body, lost, ended))
-                    try:
-                        with body:
-                            try:
-                                yield self
-                            except (Exception, SystemExit, KeyboardInterrupt) as exc:  # noqa: BLE001 -- re-raised unchanged after group closes.
-                                body_error = exc
-                    except BaseException as exc:
-                        if isinstance(exc, (anyio.get_cancelled_exc_class(), GeneratorExit)):
-                            raise
-                        body_error = exc
-                    finally:
-                        grp.shield = body_error is not None
-                        with CancelScope(shield=True):
-                            ren.cancel()
-                            await ended.wait()
-                            rel = None if self._ended else await self._release_one(client)
-                            failures = [e for e in (*lost, rel) if e is not None]
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(self._keep_renewing, client, (ren, body, bg_err, ended))
+                try:
+                    with body:
+                        try:
+                            yield self
+                        except (Exception, *_INTERRUPT) as exc:  # noqa: BLE001 -- raised after.
+                            body_error = exc
+                except BaseException as exc:
+                    if isinstance(exc, (anyio.get_cancelled_exc_class(), GeneratorExit)):
+                        raise
+                    body_error = exc
+                finally:
+                    with CancelScope(shield=True):
+                        ren.cancel()
+                        await ended.wait()
+                        rel = None if self._ended else await self._release_one(client)
+                        failures = [e for e in (*bg_err, rel) if isinstance(e, _FAILURE)]
         finally:
             self._set(_renewals=None)
             held.discard(self.lease_id)
+            if bg_err and isinstance(bg_err[0], _INTERRUPT):
+                raise bg_err[0]
         if body_error is not None:
             for item in failures:
                 body_error.add_note(f"{type(item).__name__}: {item}")
@@ -205,27 +206,27 @@ class _LiveLease(Generic[_RecordT]):
             raise failures[0] from failures[0].cause
 
     async def _keep_renewing(self, client: "PachinkoClient", state: _State) -> None:
-        ren, body, lost, ended = state
-        t, ear = client._hold_timing, None  # noqa: SLF001 -- private timing hook.
+        ren, body, bg_err, ended = state
+        t, ear = client._hold_timing, -math.inf  # noqa: SLF001 -- private timing hook.
         try:
             with ren:
-                await lowlevel.checkpoint_if_cancelled()
-                while not self._ended:
+                while True:
+                    await lowlevel.checkpoint_if_cancelled()
                     seen, left = self.expires_at, _time_left(self.expires_at, now := t.now())
-                    gap = 0.0 if left <= t.min_gap else left / 2.0
-                    wait = max(gap, 0.0 if ear is None else ear - now)
-                    while wait > 0.0:
-                        await t.sleep(step := min(wait, _MAX_SLEEP))
-                        wait -= step
-                        if self._ended or (wait > 0.0 and self.expires_at > seen):
-                            break
-                    else:
-                        at = await self._renew_cycle(client, seen)
-                        ear = ear if at is None else at + t.min_gap
+                    wait = max(0.0 if left <= t.min_gap else left / 2.0, ear - now)
+                    if wait > 0.0:
+                        await t.sleep(min(wait, _MAX_SLEEP))
+                        if wait > _MAX_SLEEP:
+                            continue
+                    at = await self._renew_cycle(client, seen)
+                    ear = ear if at is None else at + t.min_gap
+        except _INTERRUPT as exc:
+            bg_err.append(exc)
+            body.cancel()
         except Exception as exc:  # noqa: BLE001 -- reported to the block, never escapes group.
             if not self._ended:
                 self._set(_ended=isinstance(exc, _ENDED))
-                lost.append(LeaseLostError(self.lease_id, self.consumer_id, exc))
+                bg_err.append(err.LeaseLostError(self.lease_id, self.consumer_id, exc))
                 body.cancel()
         finally:
             ended.set()
@@ -261,9 +262,9 @@ class _LiveLease(Generic[_RecordT]):
 
     async def _release_one(
         self, client: "PachinkoClient", other: LeaseId | None = None
-    ) -> LeaseReleaseError | None:
+    ) -> err.LeaseReleaseError | None:
         own, lid = other is None, self.lease_id if other is None else other
-        with move_on_after(client._hold_timing.release_timeout):  # noqa: SLF001 -- timing hook.
+        with move_on_after(client._hold_timing.release_timeout, shield=True):  # noqa: SLF001 -- hook.
             async with self._lock if own else nullcontext():
                 if own and self._ended:
                     return None
@@ -272,11 +273,11 @@ class _LiveLease(Generic[_RecordT]):
                 except Exception as exc:  # noqa: BLE001 -- reported as LeaseReleaseError or note.
                     if own and isinstance(exc, _ENDED):
                         self._set(_ended=True)
-                    return LeaseReleaseError(lid, self.consumer_id, exc, timed_out=False)
+                    return err.LeaseReleaseError(lid, self.consumer_id, exc, timed_out=False)
                 if own:
                     self._set(release_result=res, _ended=True)
                 return None
-        return LeaseReleaseError(lid, self.consumer_id, None, timed_out=True)
+        return err.LeaseReleaseError(lid, self.consumer_id, None, timed_out=True)
 
 
 @dataclass(frozen=True)

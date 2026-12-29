@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Live `Batch` and `Lease` methods and `hold()`: cadence, retries, `pull()`, and precedence."""
 
+import dataclasses
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 
@@ -45,7 +46,7 @@ HANG = "hang"
 PULLED = PulledRecord("k", 7, b"\xff\x00")
 HELD = HeldRecord("k", 7, b"\xff\x00", Mark.UNSETTLED)
 RECORD_JSON = {"record_key": "k", "rank": 7, "payload": "/wA="}
-Step = int | str | type[Exception] | dict[str, object]
+Step = int | str | type[BaseException] | dict[str, object]
 Live = Batch | Lease
 Body = Callable[[Live], Awaitable[None]]
 NOW = 1_000.0
@@ -176,6 +177,7 @@ class Service:
     async def _reply(
         self, action: str, step: Step, *, path_lease: str | None = None
     ) -> httpx2.Response:
+        await anyio.lowlevel.checkpoint()
         if step == HANG:
             await wait_to_be_cancelled()
         if isinstance(step, type):
@@ -326,9 +328,31 @@ def test_live_object_fields_equality_repr_and_unhashable(kind: str) -> None:
     assert "_link" not in text
 
     fields = ("lease_id", "consumer_id", "pocket_key", "expires_at", "records", "release_result")
+    assert [f.name for f in dataclasses.fields(obj)] == list(fields)
+    assert tuple(dataclasses.asdict(obj)) == fields
     for name in fields:
         with pytest.raises(AttributeError):
             setattr(obj, name, None)
+
+
+@pytest.mark.parametrize("kind", ["batch", "lease"])
+async def test_bound_live_object_dataclass_fields_and_asdict_show_only_public_fields(
+    kind: str, router: respx2.MockRouter
+) -> None:
+    """`dataclasses.fields` and `asdict` expose only the six public fields on bound objects."""
+    service = Service([]).mount(router)
+    expected = ("lease_id", "consumer_id", "pocket_key", "expires_at", "records", "release_result")
+
+    async with PachinkoClient(BASE_URL) as client:
+        live = await service.acquire(client, kind=kind)
+        assert [f.name for f in dataclasses.fields(live)] == list(expected)
+        as_dict = dataclasses.asdict(live)
+        assert tuple(as_dict) == expected
+        assert as_dict["lease_id"] == {"value": LEASE_ID}
+        assert as_dict["consumer_id"] == "c"
+        assert as_dict["pocket_key"] == "a/b"
+        assert as_dict["expires_at"] == EXPIRY_300S
+        assert as_dict["release_result"] is None
 
 
 @pytest.mark.parametrize("kind", ["batch", "lease"])
@@ -1018,20 +1042,247 @@ async def test_hold_lock_wait_does_not_eat_attempt_timeout(router: respx2.MockRo
 async def test_hold_handles_very_large_expires_at_without_overflow(
     router: respx2.MockRouter,
 ) -> None:
-    """Any integer `expires_at` the decoder accepts never overflows arithmetic or sleep."""
+    """Any integer `expires_at` the decoder accepts never overflows and never renews early."""
     huge = 10**400
     service = Service([], initial_expires_at=huge).mount(router)
+    service.clock.turns = 1
 
     error, held = await service.hold(settle)
 
     assert error is None
     assert held.expires_at == huge
-    assert service.clock.delays == [86_400.0]
+    assert service.clock.delays == [86_400.0, 86_400.0]
+    assert service.actions == ["pull", "release"]
 
     # Also prove real anyio.sleep accepts the bounded wait without OverflowError.
     service2 = Service([], initial_expires_at=huge).mount(router)
     error2, _ = await service2.hold(do_nothing, timing=service2.timing(use_real_sleep=True))
     assert error2 is None
+
+
+async def test_hold_skips_retry_when_lock_wait_pushes_past_expiry(
+    router: respx2.MockRouter,
+) -> None:
+    """If waiting on the per-object lock passes `expires_at`, the retry is not sent."""
+    retry_sleeping, pull_in_lock = anyio.Event(), anyio.Event()
+    pull_calls = 0
+    renew_calls = 0
+    retry_turn = 2
+
+    async def before_wake(turn: int) -> None:
+        if turn == retry_turn:
+            retry_sleeping.set()
+            await pull_in_lock.wait()
+
+    clock = FakeClock(NOW, turns=retry_turn, before_wake=before_wake)
+
+    async def answer(request: httpx2.Request) -> httpx2.Response:
+        nonlocal pull_calls, renew_calls
+        path = request.url.raw_path.decode()
+        await anyio.lowlevel.checkpoint()
+        if path.endswith("/pull"):
+            pull_calls += 1
+            if pull_calls == 1:
+                return httpx2.Response(
+                    200,
+                    json={
+                        "outcome": "batch",
+                        "lease_id": LEASE_ID,
+                        "pocket_key": "a/b",
+                        "expires_at": 1_003_000,
+                        "records": [RECORD_JSON],
+                    },
+                )
+            pull_in_lock.set()
+            await anyio.wait_all_tasks_blocked()
+            clock.current = 1_003.5
+            err_msg = "pull"
+            raise httpx2.ConnectError(err_msg)
+        if path.endswith("/renew"):
+            renew_calls += 1
+            err_msg = "renew"
+            raise httpx2.ConnectError(err_msg)
+        return httpx2.Response(200, json={"pocket": "idle", "lease_id": LEASE_ID})
+
+    router.route().side_effect = answer
+
+    async def run(batch: Batch) -> None:
+        async with batch.hold():
+            await retry_sleeping.wait()
+            with pytest.raises(TransportError):
+                await batch.pull(0)
+            await stay(batch)
+
+    async with PachinkoClient(BASE_URL) as client:
+        client._hold_timing = HoldTiming(  # noqa: SLF001 -- private test seam.
+            now=clock.now, sleep=clock.sleep
+        )
+        batch = await client.acquire_lease("c", 10)
+        assert isinstance(batch, Batch)
+        with pytest.raises(LeaseLostError) as caught:
+            await run(batch)
+
+    assert type(caught.value.cause) is TransportError
+    assert renew_calls == 1
+    assert clock.delays == [1.5, 1.0]
+
+
+async def test_hold_stops_retrying_when_ack_extends_expiry_during_failed_attempt(
+    router: respx2.MockRouter,
+) -> None:
+    """An `ack` raising `expires_at` during a failed renew attempt skips retry backoff."""
+    renew_started, ack_done = anyio.Event(), anyio.Event()
+    actions: list[str] = []
+    clock = FakeClock(NOW, turns=1)
+
+    async def answer(request: httpx2.Request) -> httpx2.Response:
+        path = request.url.raw_path.decode()
+        await anyio.lowlevel.checkpoint()
+        if path.endswith("/pull"):
+            actions.append("pull")
+            return httpx2.Response(
+                200,
+                json={
+                    "outcome": "batch",
+                    "lease_id": LEASE_ID,
+                    "pocket_key": "a/b",
+                    "expires_at": 1_010_000,
+                    "records": [RECORD_JSON],
+                },
+            )
+        if path.endswith("/renew"):
+            actions.append("renew")
+            renew_started.set()
+            await ack_done.wait()
+            err_msg = "renew"
+            raise httpx2.ConnectError(err_msg)
+        if path.endswith("/ack"):
+            actions.append("ack")
+            return httpx2.Response(200, json={"expires_at": 1_030_000})
+        actions.append("release")
+        return httpx2.Response(200, json={"pocket": "idle", "lease_id": LEASE_ID})
+
+    router.route().side_effect = answer
+
+    async with PachinkoClient(BASE_URL) as client:
+        client._hold_timing = HoldTiming(  # noqa: SLF001 -- private test seam.
+            now=clock.now, sleep=clock.sleep
+        )
+        batch = await client.acquire_lease("c", 10)
+        assert isinstance(batch, Batch)
+        async with batch.hold():
+            await renew_started.wait()
+            await batch.ack(batch.records[0])
+            ack_done.set()
+            await anyio.wait_all_tasks_blocked()
+
+    assert batch.expires_at == 1_030_000  # noqa: PLR2004 -- ack moved expiry.
+    assert clock.delays == [5.0, 12.5]
+    assert actions == ["pull", "renew", "ack", "release"]
+
+
+async def test_exit_release_skips_second_release_when_concurrent_release_finishes_on_lock(
+    router: respx2.MockRouter,
+) -> None:
+    """If another task releases while exit release waits on the lock, no second release is sent."""
+    release_started = anyio.Event()
+    release_calls = 0
+
+    async def answer(request: httpx2.Request) -> httpx2.Response:
+        nonlocal release_calls
+        path = request.url.raw_path.decode()
+        await anyio.lowlevel.checkpoint()
+        if path.endswith("/pull"):
+            return httpx2.Response(
+                200,
+                json={
+                    "outcome": "batch",
+                    "lease_id": LEASE_ID,
+                    "pocket_key": "a/b",
+                    "expires_at": EXPIRY_300S,
+                    "records": [RECORD_JSON],
+                },
+            )
+        release_calls += 1
+        release_started.set()
+        await anyio.wait_all_tasks_blocked()
+        return httpx2.Response(200, json={"pocket": "idle", "lease_id": LEASE_ID})
+
+    router.route().side_effect = answer
+    clock = FakeClock(NOW, turns=0)
+
+    async with PachinkoClient(BASE_URL) as client:
+        client._hold_timing = HoldTiming(  # noqa: SLF001 -- private test seam.
+            now=clock.now, sleep=clock.sleep
+        )
+        batch = await client.acquire_lease("c", 10)
+        assert isinstance(batch, Batch)
+
+        async def release_concurrently() -> None:
+            await batch.release()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(release_concurrently)
+            async with batch.hold():
+                await release_started.wait()
+
+    assert release_calls == 1
+    assert batch.release_result == RELEASED
+
+
+async def test_body_seeing_end_first_suppresses_concurrent_renewal_failure(
+    router: respx2.MockRouter,
+) -> None:
+    """A renewal error finishing after a live call marked the lease over adds no LeaseLostError."""
+    renew_started, ack_done = anyio.Event(), anyio.Event()
+    actions: list[str] = []
+    clock = FakeClock(NOW, turns=1)
+
+    async def answer(request: httpx2.Request) -> httpx2.Response:
+        path = request.url.raw_path.decode()
+        await anyio.lowlevel.checkpoint()
+        if path.endswith("/pull"):
+            actions.append("pull")
+            return httpx2.Response(
+                200,
+                json={
+                    "outcome": "batch",
+                    "lease_id": LEASE_ID,
+                    "pocket_key": "a/b",
+                    "expires_at": 1_010_000,
+                    "records": [RECORD_JSON],
+                },
+            )
+        if path.endswith("/renew"):
+            actions.append("renew")
+            renew_started.set()
+            # Simulate a reply already arriving just as ack marks the lease over.
+            with anyio.CancelScope(shield=True):
+                await ack_done.wait()
+            return httpx2.Response(503, json={"error": "not_ready", "message": "why"})
+        if path.endswith("/ack"):
+            actions.append("ack")
+            return httpx2.Response(409, json={"error": "lease_not_active", "message": "gone"})
+        actions.append("release")
+        return httpx2.Response(200, json={"pocket": "idle", "lease_id": LEASE_ID})
+
+    router.route().side_effect = answer
+
+    async with PachinkoClient(BASE_URL) as client:
+        client._hold_timing = HoldTiming(  # noqa: SLF001 -- private test seam.
+            now=clock.now, sleep=clock.sleep
+        )
+        batch = await client.acquire_lease("c", 10)
+        assert isinstance(batch, Batch)
+        async with batch.hold():
+            await renew_started.wait()
+            with pytest.raises(LeaseNotActiveError):
+                await batch.ack(batch.records[0])
+            ack_done.set()
+            await anyio.wait_all_tasks_blocked()
+
+    assert batch.release_result is None
+    assert actions == ["pull", "renew", "ack"]
 
 
 # ----------------------------------------- fatal renewals and body ends ---
@@ -1370,18 +1621,17 @@ async def test_outer_cancellation_wins_over_our_errors_after_shielded_release(
     """Outer cancellation gets through once shielded release finishes (break check)."""
     service = Service(renews=renews, release=release).mount(router)
 
-    with anyio.CancelScope() as outer:
-        if during == "release":
-            service.on_release = outer.cancel
-
-        async def body(held: Live) -> None:
-            if during == "body":
-                outer.cancel()
-                await stay(held)
-            await settle(held)
-
-        await service.hold(body)
-        pytest.fail("the cancellation was lost")
+    async with PachinkoClient(BASE_URL) as client:
+        batch = await service.acquire(client)
+        with anyio.CancelScope() as outer:
+            if during == "release":
+                service.on_release = outer.cancel
+            async with batch.hold():
+                if during == "body":
+                    outer.cancel()
+                    await stay(batch)
+                await settle(batch)
+            pytest.fail("the cancellation was lost")
 
     assert outer.cancelled_caught
     assert service.actions[-1] == "release"
@@ -1390,19 +1640,27 @@ async def test_outer_cancellation_wins_over_our_errors_after_shielded_release(
 @pytest.mark.parametrize(
     "raised", [KeyError("body"), SystemExit(3)], ids=["KeyError", "SystemExit"]
 )
+@pytest.mark.parametrize("already_ended", [False, True], ids=["with-release", "skip-release"])
 async def test_body_error_wins_over_late_outer_cancellation_during_release_and_group_close(
-    raised: BaseException, router: respx2.MockRouter
+    raised: BaseException, *, already_ended: bool, router: respx2.MockRouter
 ) -> None:
-    """Late outer cancellation during release/group-close never replaces the body's exception."""
+    """Late outer cancellation during release or group close never replaces the body's error."""
     service = Service([]).mount(router)
+
+    async def run(batch: Live, outer: anyio.CancelScope) -> None:
+        async with batch.hold():
+            if already_ended:
+                await batch.release()
+                outer.cancel()
+            raise raised
 
     async with PachinkoClient(BASE_URL) as client:
         batch = await service.acquire(client)
         with anyio.CancelScope() as outer:
-            service.on_release = outer.cancel
+            if not already_ended:
+                service.on_release = outer.cancel
             with pytest.raises(type(raised)) as caught:
-                async with batch.hold():
-                    raise raised
+                await run(batch, outer)
             assert caught.value is raised
             assert outer.cancel_called
             assert not outer.cancelled_caught
@@ -1411,6 +1669,44 @@ async def test_body_error_wins_over_late_outer_cancellation_during_release_and_g
 
     assert outer.cancelled_caught
     assert service.actions == ["pull", "release"]
+
+
+@pytest.mark.parametrize("interrupt_cls", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("mode", ["waiting", "body_error", "outer_cancel"])
+async def test_renewal_interrupt_cancels_body_still_releases_and_leaves_bare(
+    interrupt_cls: type[BaseException], mode: str, router: respx2.MockRouter
+) -> None:
+    """`KeyboardInterrupt`/`SystemExit` in renewal beats body error and cancellation, bare."""
+    service = Service(renews=[interrupt_cls], initial_expires_at=990_000).mount(router)
+
+    async def run(batch: Live, outer: anyio.CancelScope) -> None:
+        async with batch.hold():
+            if mode == "body_error":
+                try:
+                    await stay(batch)
+                finally:
+                    err_msg = "body"
+                    raise KeyError(err_msg)
+            if mode == "outer_cancel":
+                try:
+                    await stay(batch)
+                finally:
+                    outer.cancel()
+                    await anyio.lowlevel.checkpoint()
+            await stay(batch)
+
+    async with PachinkoClient(BASE_URL) as client:
+        batch = await service.acquire(client)
+        with anyio.CancelScope() as outer:
+            with pytest.raises(interrupt_cls) as caught:
+                await run(batch, outer)
+            assert not outer.cancelled_caught
+            assert outer.cancel_called is (mode == "outer_cancel")
+
+    assert type(caught.value) is interrupt_cls
+    assert not isinstance(caught.value, BaseExceptionGroup)
+    assert batch.release_result == RELEASED
+    assert service.actions == ["pull", "renew", "release"]
 
 
 # -------------------------------------------- startup shielding & double hold ---

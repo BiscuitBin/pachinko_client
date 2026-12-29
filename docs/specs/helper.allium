@@ -118,12 +118,14 @@ surface LeaseHoldLibrarySurface {
     @guarantee OwnedTaskGroupAndNoWrapperGroup
         -- `hold()` creates and owns the single `anyio.create_task_group()`
         -- allowed in `src/pachinko_client/` (in `_lease.py`). What leaves the
-        -- `async with` block is never an `ExceptionGroup` created by `hold()`:
-        -- `LeaseLostError`, `LeaseReleaseError`, or the caller's own exception
-        -- — including `SystemExit`, `KeyboardInterrupt`, or a caller-raised
-        -- `ExceptionGroup` — leaves unchanged. The body's exception is caught
-        -- inside the task group and raised after the group has closed, with no
-        -- code unpacking exception groups.
+        -- `async with` block is never an `ExceptionGroup` or
+        -- `BaseExceptionGroup` created by `hold()`: `LeaseLostError`,
+        -- `LeaseReleaseError`, a `SystemExit` or `KeyboardInterrupt` from the
+        -- background renewal task, or the caller's own exception — including
+        -- `SystemExit`, `KeyboardInterrupt`, or a caller-raised
+        -- `ExceptionGroup` — leaves unchanged. The body's exception and any
+        -- renewal-task interrupt are caught inside the task group and raised
+        -- after the group has closed, with no code unpacking exception groups.
 
     @guarantee ShieldedStartupAndNoTaskOutlivesBlock
         -- Startup follows decision 0021 Section 3: after
@@ -161,42 +163,58 @@ surface LeaseHoldLibrarySurface {
         -- `Exception` is final immediately. When renewal fails for good,
         -- `hold()` records `LeaseLostError` (naming `type(cause).__name__` in
         -- its message, with `cause` on `.cause` and `__cause__`), cancels the
-        -- body's scope, and stops renewing.
+        -- body's scope, and stops renewing. A `SystemExit` or
+        -- `KeyboardInterrupt` in the renewal task cancels the body, still
+        -- runs the shielded exit release, and is raised bare after the group
+        -- closes; cancellation and other `BaseException`s are not caught.
+        -- Known short-lease limit: renewals wait while a `pull()` on the same
+        -- object is in flight, and the first attempt of a renewal may take
+        -- 10 s, so with a lease much shorter than the service's 300 s default
+        -- (about 70 s for a stalled pull at the default 35 s read timeout,
+        -- about 20 s for a stalled renewal), or with no read timeout, the
+        -- lease can lapse before `hold()` notices.
 
     @guarantee BodySeesEndFirst
-        -- If one of the body's own calls proves the lease is over (a
+        -- Any live call on the held object that proves the lease is over (a
         -- successful `release()`, `lease_not_active` or `lease_not_yours` on
-        -- any live method, or a live `pull()` showing the lease ended),
-        -- background renewal stops quietly. That call's error (or result)
-        -- reaches the body, `hold()` adds no `LeaseLostError` of its own, and
-        -- exit sends no release.
+        -- any live method, or a live `pull()` showing the lease ended) stops
+        -- background renewal quietly, whichever task made it. That call's
+        -- error (or result) goes to its caller, `hold()` adds no
+        -- `LeaseLostError` of its own, and exit sends no release.
+        -- Known limit: if the caller catches that error, `hold()` reports
+        -- nothing more and `release_result` stays `None`.
 
     @guarantee ShieldedBoundedExitRelease
         -- After stopping renewals, exit cleanup sends `release` inside a
         -- shielded cancel scope bounded by 5 s including any wait for the
         -- per-object lock, unless the lease is already known to be over (by
-        -- the body or because background renewal saw `lease_not_active` or
-        -- `lease_not_yours`). Success sets `release_result`; timeout produces
-        -- `LeaseReleaseError(cause=None, timed_out=True)`; any `Exception`
-        -- produces `LeaseReleaseError(cause=exc, timed_out=False)` (naming
-        -- `type(exc).__name__` in its message, chained `from exc`) and leaves
-        -- `release_result` as `None`.
+        -- any live call or because background renewal saw `lease_not_active`
+        -- or `lease_not_yours`). Success sets `release_result`; timeout
+        -- produces `LeaseReleaseError(cause=None, timed_out=True)`; any
+        -- `Exception` produces `LeaseReleaseError(cause=exc, timed_out=False)`
+        -- (naming `type(exc).__name__` in its message, chained `from exc`) and
+        -- leaves `release_result` as `None`.
 
     @guarantee ErrorPrecedenceAndNotes
         -- What leaves `async with ...hold():` follows this precedence order:
-        -- (1) the body's own exception (including `SystemExit`,
+        -- (1) a `SystemExit` or `KeyboardInterrupt` raised in the background
+        -- renewal task, bare (never wrapped in a `BaseExceptionGroup`), after
+        -- cancelling the body and running the shielded exit release — taking
+        -- precedence over the body's own exception and over outer cancellation
+        -- because the process was asked to stop;
+        -- (2) the body's own exception (including `SystemExit`,
         -- `KeyboardInterrupt`, or an `ExceptionGroup`), unchanged, skipping
         -- `checkpoint_if_cancelled()` so a late outer cancellation cannot
         -- replace it, with any `LeaseLostError` and/or `LeaseReleaseError`
         -- attached via `add_note(...)`;
-        -- (2) outer cancellation (during the body, or arriving during shielded
+        -- (3) outer cancellation (during the body, or arriving during shielded
         -- cleanup after normal return or helper cancellation, delivered via
         -- `checkpoint_if_cancelled()`);
-        -- (3) `LeaseLostError` (chained `from cause`), with any
+        -- (4) `LeaseLostError` (chained `from cause`), with any
         -- `LeaseReleaseError` attached via `add_note(...)`;
-        -- (4) `LeaseReleaseError` (chained `from cause` when `cause` is set);
-        -- (5) normal return with `release_result` populated (or `None` when
-        -- the body already ended the lease without releasing).
+        -- (5) `LeaseReleaseError` (chained `from cause` when `cause` is set);
+        -- (6) normal return with `release_result` populated (or `None` when
+        -- a live call already ended the lease without releasing).
 
     @guarantee PrivateTimingHook
         -- One private object holds the clock, sleep, and timing limits so
