@@ -164,24 +164,24 @@ REFUSALS: dict[tuple[int, str], type[RefusalError]] = {
 
 
 class LeaseLostError(PachinkoError):
-    """Background renewal failed for good, so the lease can no longer be relied on."""
+    """The lease can no longer be relied on: renewal failed for good, or a pull showed it ended."""
 
     def __init__(self, lease_id: "LeaseId", consumer_id: str, cause: Exception) -> None:
-        """Keep the renewal's last failure as `cause`."""
-        super().__init__(f"Lease {lease_id} of {consumer_id!r} was lost: {cause!r}")
+        """Keep the failure as `cause`."""
+        super().__init__(f"Lease {lease_id} of {consumer_id!r} was lost: {type(cause).__name__}")
         self.lease_id = lease_id
         self.consumer_id = consumer_id
         self.cause = cause
 
 
 class LeaseReleaseError(PachinkoError):
-    """The release that ends `hold_lease` failed, or took too long when `cause` is `None`."""
+    """The release that ends `hold()` failed, or took too long when `cause` is `None`."""
 
     def __init__(
         self, lease_id: "LeaseId", consumer_id: str, cause: Exception | None, *, timed_out: bool
     ) -> None:
         """Keep the failure as `cause`, or `None` if `timed_out`."""
-        reason = "timed out" if timed_out else f"failed: {cause!r}"
+        reason = "timed out" if timed_out else f"failed: {type(cause).__name__}"
         super().__init__(f"Release of lease {lease_id} of {consumer_id!r} {reason}")
         self.lease_id = lease_id
         self.consumer_id = consumer_id

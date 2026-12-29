@@ -336,11 +336,11 @@ BAD_CALLS = {
     "batch-bytearray": lambda client: client.publish_batch(bytearray(b"rows")),
     "batch-memoryview": lambda client: client.publish_batch(memoryview(b"rows")),
     "batch-element": lambda client: client.publish_batch([RECORD, {}]),
-    "pull-consumer": lambda client: client.pull("", 1),
-    "pull-negative": lambda client: client.pull("c", -1),
-    "pull-bool": lambda client: client.pull("c", limit=True),
-    "pull-float": lambda client: client.pull("c", 1.0),
-    "pull-huge": lambda client: client.pull("c", 10**5000),
+    "pull-consumer": lambda client: client.acquire_lease("", 1),
+    "pull-negative": lambda client: client.acquire_lease("c", -1),
+    "pull-bool": lambda client: client.acquire_lease("c", limit=True),
+    "pull-float": lambda client: client.acquire_lease("c", 1.0),
+    "pull-huge": lambda client: client.acquire_lease("c", 10**5000),
     "lease-consumer": lambda client: client.get_lease(""),
     "ack-lease-id": lambda client: client.ack("odd", "c", "a", "k"),
     "ack-consumer": lambda client: client.ack(LEASE_ID, "", "a", "k"),
@@ -381,7 +381,7 @@ async def test_zero_limit_is_sent(respx2_router: respx2.MockRouter) -> None:
     respx2_router.route().respond(200, json={"outcome": "nothing_claimed"})
 
     async with PachinkoClient(BASE_URL) as client:
-        await client.pull("c", 0)
+        await client.acquire_lease("c", 0)
 
     assert json.loads(respx2_router.calls.last.request.content) == {"limit": 0}
 

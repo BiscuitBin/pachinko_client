@@ -121,14 +121,14 @@ ROUTES = [
     ),
     Route(
         name="pull",
-        call=lambda client: client.pull("c/1", 2**100),
+        call=lambda client: client.acquire_lease("c/1", 2**100),
         command=("pull", "c/1", "--limit", str(2**100)),
         method="POST",
         path="/consumers/c%2F1/pull",
         body={"limit": 2**100},
         status=HTTPStatus.OK,
         reply={"outcome": "batch", **LEASE_JSON, "records": [RECORD_JSON]},
-        result=Batch(LeaseId(LEASE_ID), "a/b", 9, (PulledRecord("k", 7, b"\xff\x00"),)),
+        result=Batch(LeaseId(LEASE_ID), "c/1", "a/b", 9, (PulledRecord("k", 7, b"\xff\x00"),)),
     ),
     Route(
         name="lease",
@@ -139,7 +139,9 @@ ROUTES = [
         body=None,
         status=HTTPStatus.OK,
         reply={**LEASE_JSON, "records": [{**RECORD_JSON, "mark": "nacked"}]},
-        result=Lease(LeaseId(LEASE_ID), "a/b", 9, (HeldRecord("k", 7, b"\xff\x00", Mark.NACKED),)),
+        result=Lease(
+            LeaseId(LEASE_ID), "..", "a/b", 9, (HeldRecord("k", 7, b"\xff\x00", Mark.NACKED),)
+        ),
     ),
     Route(
         name="ack",
