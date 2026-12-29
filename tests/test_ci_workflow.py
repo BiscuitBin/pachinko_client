@@ -50,6 +50,8 @@ DISALLOWED_DIRECT_CI_TOOLS = (
     "prek",
     "taplo",
     "gitleaks",
+    "rustup",
+    "cargo",
 )
 
 
@@ -354,7 +356,7 @@ def _validate_setup_action_text(text: str) -> list[str]:
     )
     initialize_re = re.compile(r"^\s*run:\s*just initialize\s*$", re.MULTILINE)
     rust_install_re = re.compile(
-        r"\b(?:rustup|cargo|RUSTUP_TOOLCHAIN)\b|rust-toolchain|actions-rs/|actions-rust-lang/",
+        r"\b(?:rustup|rustc|cargo|RUSTUP_TOOLCHAIN)\b|rust-toolchain|actions-rs/|actions-rust-lang/",
         re.IGNORECASE,
     )
     initialize = initialize_re.search(body)
@@ -561,6 +563,13 @@ def _setup_action_mutations(healthy: str) -> tuple[str, ...]:
             "    - name: Install Rust\n"
             "      shell: bash\n"
             "      run: rustup toolchain install 1.99.1 --profile minimal\n"
+            "    - name: Initialize worktree\n",
+        ),
+        healthy.replace(
+            "    - name: Initialize worktree\n",
+            "    - name: Check rustc\n"
+            "      shell: bash\n"
+            "      run: rustc --version\n"
             "    - name: Initialize worktree\n",
         ),
         healthy.replace(

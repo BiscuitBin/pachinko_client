@@ -28,7 +28,9 @@ CONSUMER, PROVIDER = "pachinko-client", "pachinko"
 PACT_FILENAME = f"{CONSUMER}-{PROVIDER}.json"
 
 UUID_PATTERN = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
-UUID_MATCH = match.regex(LEASE_ID, regex=f"^{UUID_PATTERN}$")
+UUID_REGEX = f"^{UUID_PATTERN}$"
+SECOND_LEASE_ID = "0197c2f0-0000-7000-8000-000000000003"  # Second valid UUIDv7.
+SECOND_EXPIRES_AT = 42
 NEVER_GRANTED = OTHER_LEASE_ID  # Well-formed UUIDv4 that no provider state ever grants.
 
 C1, POCKET, SPECIAL_POCKET = "consumer-1", "invoices/eu", "jobs/é ?/1"
@@ -60,11 +62,12 @@ class Request:
     """One wire request, its library call, and its CLI command."""
 
     method: str
-    path: str | AbstractMatcher[object]
+    path: str
     body: dict[str, object] | None
     call: Callable[[PachinkoClient], Awaitable[object]]
     command: tuple[str, ...]
     stdin: bytes = b""
+    state_lease_path: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,10 +137,11 @@ def _released(consumer_id: str) -> State:
     return ("the lease is released", {"consumer_id": consumer_id})
 
 
-def _lease_path(action: str) -> AbstractMatcher[object]:
+def _lease_path_matcher(path: str) -> AbstractMatcher[object]:
+    action = path.rsplit("/", 1)[1]
     return GenericMatcher(
         "regex",
-        f"/leases/{LEASE_ID}/{action}",
+        path,
         regex=rf"^/leases/{UUID_PATTERN}/{action}$",
         generator=generate.provider_state(f"/leases/${{lease_id}}/{action}"),
     )
@@ -185,10 +189,7 @@ def pull(consumer_id: str, limit: int = 10) -> Request:
 
 
 def on_lease(action: LeaseAction, lease_id: str, consumer_id: str, *record_name: str) -> Request:
-    """Build a lease action request: literal path for `NEVER_GRANTED`, generator otherwise."""
-    path: str | AbstractMatcher[object] = (
-        f"/leases/{lease_id}/{action}" if lease_id == NEVER_GRANTED else _lease_path(action)
-    )
+    """Build a lease action request: literal path on serve, generator in contract when leased."""
     body: dict[str, object] = {"consumer_id": consumer_id}
     if record_name:
         body["pocket_key"], body["record_key"] = record_name
@@ -202,7 +203,14 @@ def on_lease(action: LeaseAction, lease_id: str, consumer_id: str, *record_name:
             return await client.renew(lease_id, consumer_id)
         return await client.release(lease_id, consumer_id)
 
-    return Request("POST", path, body, call, (action, lease_id, consumer_id, *record_name))
+    return Request(
+        "POST",
+        f"/leases/{lease_id}/{action}",
+        body,
+        call,
+        (action, lease_id, consumer_id, *record_name),
+        state_lease_path=lease_id != NEVER_GRANTED,
+    )
 
 
 def _read_lease(consumer_id: str) -> Request:
@@ -247,7 +255,12 @@ def _batch_published(*outcomes: str) -> Answer:
     )
 
 
-def _batch_answer(pocket_key: str, *records: PublishRecord) -> Answer:
+def _batch_answer(
+    pocket_key: str,
+    *records: PublishRecord,
+    lease_id: str = LEASE_ID,
+    expires_at: int = 9,
+) -> Answer:
     base: dict[str, object] = {
         "outcome": "batch",
         "pocket_key": pocket_key,
@@ -256,13 +269,22 @@ def _batch_answer(pocket_key: str, *records: PublishRecord) -> Answer:
     pulled = tuple(pc.PulledRecord(r.record_key, r.rank, r.payload) for r in records)
     return Answer(
         HTTPStatus.OK,
-        {"lease_id": UUID_MATCH, "expires_at": match.int(9), **base},
-        pc.Batch(pc.LeaseId(LEASE_ID), pocket_key, 9, pulled),
-        {"lease_id": LEASE_ID, "expires_at": 9, **base},
+        {
+            "lease_id": match.regex(lease_id, regex=UUID_REGEX),
+            "expires_at": match.int(expires_at),
+            **base,
+        },
+        pc.Batch(pc.LeaseId(lease_id), pocket_key, expires_at, pulled),
+        {"lease_id": lease_id, "expires_at": expires_at, **base},
     )
 
 
-def _lease_answer(pocket_key: str, *items: tuple[PublishRecord, str]) -> Answer:
+def _lease_answer(
+    pocket_key: str,
+    *items: tuple[PublishRecord, str],
+    lease_id: str = LEASE_ID,
+    expires_at: int = 9,
+) -> Answer:
     base: dict[str, object] = {
         "pocket_key": pocket_key,
         "records": [_wire_record(r, m) for r, m in items],
@@ -270,16 +292,20 @@ def _lease_answer(pocket_key: str, *items: tuple[PublishRecord, str]) -> Answer:
     held = tuple(pc.HeldRecord(r.record_key, r.rank, r.payload, pc.Mark(m)) for r, m in items)
     return Answer(
         HTTPStatus.OK,
-        {"lease_id": UUID_MATCH, "expires_at": match.int(9), **base},
-        pc.Lease(pc.LeaseId(LEASE_ID), pocket_key, 9, held),
-        {"lease": {"lease_id": LEASE_ID, "expires_at": 9, **base}},
+        {
+            "lease_id": match.regex(lease_id, regex=UUID_REGEX),
+            "expires_at": match.int(expires_at),
+            **base,
+        },
+        pc.Lease(pc.LeaseId(lease_id), pocket_key, expires_at, held),
+        {"lease": {"lease_id": lease_id, "expires_at": expires_at, **base}},
     )
 
 
 def _release_answer(fate: str) -> Answer:
     return Answer(
         HTTPStatus.OK,
-        {"pocket": fate, "lease_id": UUID_MATCH},
+        {"pocket": fate, "lease_id": match.regex(LEASE_ID, regex=UUID_REGEX)},
         pc.ReleaseResult(pc.PocketFate(fate), pc.LeaseId(LEASE_ID)),
         {"pocket": fate, "lease_id": LEASE_ID},
     )
@@ -304,7 +330,10 @@ NOTHING_CLAIMED = Answer(
 REC_7 = PublishRecord(POCKET, "7", 1, b"send")
 REC_8 = PublishRecord(POCKET, "8", 1, b"\xff")
 SPECIAL_REC = PublishRecord(SPECIAL_POCKET, "k", 5, b"\xff\x00")
-SLASH_REC = PublishRecord("a", "k", 1, b"\xff\x00")
+SLASH_RECS = (
+    PublishRecord("a", "z", 1, b"\xff\x00"),
+    PublishRecord("a", "a", 2, b""),
+)
 ALL_FIVE = (
     PublishRecord("b", "k", 1, b""),
     PublishRecord("b", "k2", 1, b""),
@@ -313,9 +342,9 @@ ALL_FIVE = (
     PublishRecord("b", "k2", 1, b""),
 )
 MARK_ROWS = (
-    PublishRecord(POCKET, "acked", 1, b"\xff\x00"),
-    PublishRecord(POCKET, "nacked", 2, b""),
-    PublishRecord(POCKET, "unsettled", 3, b"later"),
+    PublishRecord(POCKET, "unsettled", 1, b"later"),
+    PublishRecord(POCKET, "acked", 2, b"\xff\x00"),
+    PublishRecord(POCKET, "nacked", 3, b""),
 )
 HELD_7 = (EMPTY, _queued(REC_7), _leased(C1))
 RELEASED_7 = (*HELD_7, _released(C1))
@@ -499,9 +528,9 @@ INTERACTIONS: tuple[Interaction, ...] = (
     ),
     Interaction(
         "pull returns a batch for a consumer id with a slash",
-        (EMPTY, _queued(SLASH_REC)),
+        (EMPTY, _queued(*SLASH_RECS)),
         pull("c/1", 10),
-        _batch_answer("a", SLASH_REC),
+        _batch_answer("a", *SLASH_RECS, lease_id=SECOND_LEASE_ID, expires_at=SECOND_EXPIRES_AT),
     ),
     Interaction(
         "pull answers no_pocket when the queue is empty", (EMPTY,), pull(C1, 10), NO_POCKET
@@ -520,7 +549,7 @@ INTERACTIONS: tuple[Interaction, ...] = (
     ),
     Interaction(
         "pull extends a lease with an empty batch at limit 0",
-        HELD_7,
+        (EMPTY, _queued(REC_7, REC_8), _leased(C1, 1)),
         pull(C1, 0),
         _batch_answer(POCKET),
     ),
@@ -548,7 +577,12 @@ INTERACTIONS: tuple[Interaction, ...] = (
         ),
         _read_lease("c/1"),
         _lease_answer(
-            POCKET, (MARK_ROWS[0], "acked"), (MARK_ROWS[1], "nacked"), (MARK_ROWS[2], "unsettled")
+            POCKET,
+            (MARK_ROWS[0], "unsettled"),
+            (MARK_ROWS[1], "acked"),
+            (MARK_ROWS[2], "nacked"),
+            lease_id=SECOND_LEASE_ID,
+            expires_at=SECOND_EXPIRES_AT,
         ),
     ),
     Interaction(
@@ -597,8 +631,8 @@ BY_DESCRIPTION: dict[str, Interaction] = {row.description: row for row in INTERA
 # ----------------------------------------------------------- Pact output ---
 
 
-def build_pact(rows: Iterable[Interaction] = INTERACTIONS) -> Pact:
-    """Build a Pact V4 specification containing `rows`, rejecting duplicate descriptions."""
+def build_pact(rows: Iterable[Interaction] = INTERACTIONS, *, for_contract: bool = False) -> Pact:
+    """Build a Pact V4 specification; serve exact paths by default, generators for the contract."""
     row_list = tuple(rows)
     seen: set[str] = set()
     for row in row_list:
@@ -615,7 +649,12 @@ def build_pact(rows: Iterable[Interaction] = INTERACTIONS) -> Pact:
                 interaction.given(state_name)
             else:
                 interaction.given(state_name, params)
-        interaction.with_request(row.request.method, row.request.path)
+        path: str | AbstractMatcher[object] = (
+            _lease_path_matcher(row.request.path)
+            if for_contract and row.request.state_lease_path
+            else row.request.path
+        )
+        interaction.with_request(row.request.method, path)
         if row.request.body is not None:
             interaction.with_body(row.request.body, content_type="application/json")
         interaction.will_respond_with(row.answer.status)
@@ -626,13 +665,13 @@ def build_pact(rows: Iterable[Interaction] = INTERACTIONS) -> Pact:
     return pact
 
 
-def render_contract(rows: Iterable[Interaction] = INTERACTIONS) -> str:
-    """Render `rows` to canonical indented Pact V4 JSON without `metadata.pactRust`."""
+def render_contract(rows: Iterable[Interaction] = INTERACTIONS) -> bytes:
+    """Render `rows` to canonical UTF-8 Pact V4 JSON bytes without `metadata.pactRust`."""
     row_list = tuple(rows)
-    pact = build_pact(row_list)
+    pact = build_pact(row_list, for_contract=True)
     with tempfile.TemporaryDirectory() as tmpdir:
         pact.write_file(tmpdir, overwrite=True)
-        raw = (Path(tmpdir) / PACT_FILENAME).read_text(encoding="utf-8")
+        raw = (Path(tmpdir) / PACT_FILENAME).read_bytes()
     data: dict[str, object] = json.loads(raw)
     interactions = data.get("interactions")
     if not isinstance(interactions, list) or len(interactions) != len(row_list):
@@ -644,13 +683,13 @@ def render_contract(rows: Iterable[Interaction] = INTERACTIONS) -> str:
     metadata = data.get("metadata")
     if isinstance(metadata, dict):
         metadata.pop("pactRust", None)
-    return json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    return (json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
 
 
 def write_contract(path: Path = CONTRACT_PATH) -> Path:
-    """Write the rendered Pact contract to `path`."""
+    """Write the rendered Pact contract bytes to `path`."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_contract(), encoding="utf-8")
+    path.write_bytes(render_contract())
     return path
 
 

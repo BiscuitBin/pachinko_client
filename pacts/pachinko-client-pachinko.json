@@ -797,22 +797,22 @@
           "params": {
             "records": [
               {
-                "payload": "/wA=",
+                "payload": "bGF0ZXI=",
                 "pocket_key": "invoices/eu",
                 "rank": 1,
+                "record_key": "unsettled"
+              },
+              {
+                "payload": "/wA=",
+                "pocket_key": "invoices/eu",
+                "rank": 2,
                 "record_key": "acked"
               },
               {
                 "payload": "",
                 "pocket_key": "invoices/eu",
-                "rank": 2,
-                "record_key": "nacked"
-              },
-              {
-                "payload": "bGF0ZXI=",
-                "pocket_key": "invoices/eu",
                 "rank": 3,
-                "record_key": "unsettled"
+                "record_key": "nacked"
               }
             ]
           }
@@ -850,27 +850,27 @@
       "response": {
         "body": {
           "content": {
-            "expires_at": 9,
-            "lease_id": "0197c2f0-0000-7000-8000-000000000001",
+            "expires_at": 42,
+            "lease_id": "0197c2f0-0000-7000-8000-000000000003",
             "pocket_key": "invoices/eu",
             "records": [
               {
+                "mark": "unsettled",
+                "payload": "bGF0ZXI=",
+                "rank": 1,
+                "record_key": "unsettled"
+              },
+              {
                 "mark": "acked",
                 "payload": "/wA=",
-                "rank": 1,
+                "rank": 2,
                 "record_key": "acked"
               },
               {
                 "mark": "nacked",
                 "payload": "",
-                "rank": 2,
-                "record_key": "nacked"
-              },
-              {
-                "mark": "unsettled",
-                "payload": "bGF0ZXI=",
                 "rank": 3,
-                "record_key": "unsettled"
+                "record_key": "nacked"
               }
             ]
           },
@@ -2537,6 +2537,12 @@
                 "pocket_key": "invoices/eu",
                 "rank": 1,
                 "record_key": "7"
+              },
+              {
+                "payload": "/w==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "8"
               }
             ]
           }
@@ -2545,7 +2551,7 @@
           "name": "a consumer holds a lease",
           "params": {
             "consumer_id": "consumer-1",
-            "limit": 10
+            "limit": 1
           }
         }
       ],
@@ -2622,7 +2628,13 @@
                 "payload": "/wA=",
                 "pocket_key": "a",
                 "rank": 1,
-                "record_key": "k"
+                "record_key": "z"
+              },
+              {
+                "payload": "",
+                "pocket_key": "a",
+                "rank": 2,
+                "record_key": "a"
               }
             ]
           }
@@ -2647,15 +2659,20 @@
       "response": {
         "body": {
           "content": {
-            "expires_at": 9,
-            "lease_id": "0197c2f0-0000-7000-8000-000000000001",
+            "expires_at": 42,
+            "lease_id": "0197c2f0-0000-7000-8000-000000000003",
             "outcome": "batch",
             "pocket_key": "a",
             "records": [
               {
                 "payload": "/wA=",
                 "rank": 1,
-                "record_key": "k"
+                "record_key": "z"
+              },
+              {
+                "payload": "",
+                "rank": 2,
+                "record_key": "a"
               }
             ]
           },

@@ -6,7 +6,6 @@ import json
 import os
 import re
 from http import HTTPStatus
-from pathlib import Path
 
 import httpx2
 import pytest
@@ -16,13 +15,15 @@ from contract import (
     BY_DESCRIPTION,
     CONTRACT_PATH,
     INTERACTIONS,
+    REPO_ROOT,
+    UUID_PATTERN,
     Interaction,
     build_pact,
     render_contract,
 )
 from pachinko_client import PachinkoClient, ProtocolError
 from pachinko_client.cli import app
-from routes import LEASE_ID
+from routes import LEASE_ID, OTHER_LEASE_ID, ROUTES
 
 PACTS_README = CONTRACT_PATH.parent / "README.md"
 
@@ -75,7 +76,9 @@ async def test_library_honours_contract_row(row: Interaction) -> None:
                     row.answer.printed["message"],
                 )
             else:
-                assert await row.request.call(client) == row.answer.result
+                got = await row.request.call(client)
+                assert got == row.answer.result
+                assert type(got) is type(row.answer.result)
 
 
 @pytest.mark.parametrize("row", INTERACTIONS, ids=lambda row: row.description)
@@ -106,10 +109,9 @@ def test_tracked_contract_is_up_to_date() -> None:
     expected = render_contract()
     assert render_contract(tuple(reversed(INTERACTIONS))) == expected
     assert CONTRACT_PATH.is_file(), f"Missing {CONTRACT_PATH}: run `just pact`"
-    actual = CONTRACT_PATH.read_text(encoding="utf-8")
+    actual = CONTRACT_PATH.read_bytes()
     assert actual == expected, (
-        f"{CONTRACT_PATH.relative_to(Path.cwd())} does not match tests/contract.py: "
-        "run `just pact`"
+        f"{CONTRACT_PATH.relative_to(REPO_ROOT)} does not match tests/contract.py: run `just pact`"
     )
     parsed = json.loads(actual)
     assert len(parsed["interactions"]) == len(INTERACTIONS)
@@ -123,6 +125,17 @@ def test_duplicate_description_is_refused() -> None:
         render_contract((row, row))
 
 
+def test_every_route_has_a_non_refusal_row() -> None:
+    """Every route in `routes.ROUTES` is covered by at least one non-refusal interaction."""
+    covered = {
+        (row.request.method, row.request.command[0])
+        for row in INTERACTIONS
+        if row.answer.error is None
+    }
+    expected = {(route.method, route.command[0]) for route in ROUTES}
+    assert expected <= covered, f"Routes missing non-refusal contract rows: {expected - covered}"
+
+
 def test_every_json_request_fixes_content_type() -> None:
     """Every row with a JSON request body pins `Content-Type: application/json`."""
     parsed = json.loads(render_contract())
@@ -131,6 +144,33 @@ def test_every_json_request_fixes_content_type() -> None:
         if row.request.body is not None:
             headers = by_description[row.description]["request"].get("headers", {})
             assert headers.get("Content-Type") == ["application/json"], row.description
+
+
+def test_rendered_lease_paths_match_provider_states() -> None:
+    """Leased rows get `/leases/${lease_id}/<action>` + regex; all other rows stay literal."""
+    parsed = json.loads(render_contract())
+    for interaction in parsed["interactions"]:
+        desc = interaction["description"]
+        states = [state["name"] for state in interaction["providerStates"]]
+        request = interaction["request"]
+        path: str = request["path"]
+        generators = request.get("generators")
+        matching_rules = request.get("matchingRules", {})
+        if path.startswith("/leases/") and "a consumer holds a lease" in states:
+            action = path.rsplit("/", 1)[1]
+            assert generators == {
+                "path": {
+                    "type": "ProviderState",
+                    "expression": f"/leases/${{lease_id}}/{action}",
+                }
+            }, desc
+            assert matching_rules.get("path") == {
+                "combine": "AND",
+                "matchers": [{"match": "regex", "regex": rf"^/leases/{UUID_PATTERN}/{action}$"}],
+            }, desc
+        else:
+            assert not generators, desc
+            assert "path" not in matching_rules, desc
 
 
 @pytest.mark.parametrize(
@@ -142,7 +182,7 @@ async def test_mismatch_control_path_encoding(raw_path: bytes) -> None:
     """Changing the raw percent-encoding of a path fails the mock server."""
     row = BY_DESCRIPTION["pull returns a batch for a consumer id with a slash"]
     with build_pact((row,)).serve(raises=False, verbose=False) as server:
-        async with httpx2.AsyncClient() as http:
+        async with httpx2.AsyncClient(trust_env=False) as http:
             url = httpx2.URL(str(server.url)).copy_with(raw_path=raw_path)
             response = await http.post(url, json={"limit": 10})
         assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
@@ -161,12 +201,23 @@ async def test_mismatch_control_body() -> None:
 
 
 async def test_mismatch_control_lease_action() -> None:
-    """Sending a different lease action fails the lease-path regex matcher."""
+    """Sending a different lease action fails the contract's lease-path regex matcher."""
+    row = BY_DESCRIPTION["ack marks a held record"]
+    with build_pact((row,), for_contract=True).serve(raises=False, verbose=False) as server:
+        async with PachinkoClient(str(server.url)) as client:
+            with pytest.raises(ProtocolError) as caught:
+                await client.nack(LEASE_ID, "consumer-1", "invoices/eu", "7")
+        assert caught.value.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+        assert not server.matched
+
+
+async def test_mismatch_control_lease_id() -> None:
+    """Sending a different well-formed lease id fails the served mock server."""
     row = BY_DESCRIPTION["ack marks a held record"]
     with build_pact((row,)).serve(raises=False, verbose=False) as server:
         async with PachinkoClient(str(server.url)) as client:
             with pytest.raises(ProtocolError) as caught:
-                await client.nack(LEASE_ID, "consumer-1", "invoices/eu", "7")
+                await client.ack(OTHER_LEASE_ID, "consumer-1", "invoices/eu", "7")
         assert caught.value.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
         assert not server.matched
 
@@ -175,7 +226,7 @@ async def test_mismatch_control_content_type() -> None:
     """Sending the same JSON bytes with `text/plain` fails the mock server."""
     row = BY_DESCRIPTION["pull returns a batch of two records"]
     with build_pact((row,)).serve(raises=False, verbose=False) as server:
-        async with httpx2.AsyncClient() as http:
+        async with httpx2.AsyncClient(trust_env=False) as http:
             response = await http.post(
                 f"{server.url}/consumers/consumer-1/pull",
                 content=b'{"limit":10}',

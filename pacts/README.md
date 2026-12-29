@@ -20,7 +20,7 @@ Each interaction names the states it needs, in order. Before a verifier sends th
 | --- | --- | --- | --- |
 | `the queue is empty` | `max_body_bytes` (optional) | Start a new service. With `max_body_bytes`, start it with `--max-body-bytes` at that value, else with its default flags. | |
 | `records are queued` | `records` | Publish the array in order as the JSON body `{"records": [...]}` of `POST /records`. | |
-| `a consumer holds a lease` | `consumer_id`, `limit` | Pull as the consumer with that limit. The answer is a batch. | `lease_id`: the batch's lease id |
+| `a consumer holds a lease` | `consumer_id`, `limit` | Send `POST /consumers/{consumer_id}/pull` (`consumer_id` percent-encoded as one segment) with JSON body `{"limit": limit}`. The answer is a batch. | `lease_id`: the batch's lease id |
 | `a held record is marked` | `consumer_id`, `pocket_key`, `record_key`, `mark` | Ack (`acked`) or nack (`nacked`) the record under the consumer's lease, whose id is in `GET /consumers/{consumer_id}/lease` (`consumer_id` percent-encoded as one segment). Fail if there is none. | |
 | `the lease is released` | `consumer_id` | Release the consumer's lease, found the same way (`consumer_id` percent-encoded as one segment). Fail if there is none. Keep the `lease_id` returned by `a consumer holds a lease`. | |
 

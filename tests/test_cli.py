@@ -749,7 +749,6 @@ def test_values_that_start_with_a_dash_follow_two(respx2_router: respx2.MockRout
     assert json.loads(respx2_router.calls.last.request.content)["record_key"] == "-k"
 
 
-@needs_posix
 @pytest.mark.parametrize("unbuffered", ["", "1"], ids=["buffered", "unbuffered"])
 @pytest.mark.parametrize("state", ["read-only", "broken-pipe"])
 def test_cli_reports_an_answer_it_cannot_print(state: str, unbuffered: str) -> None:

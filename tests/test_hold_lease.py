@@ -31,7 +31,7 @@ from pachinko_client import (
     TransportError,
     TransportTimeoutError,
 )
-from routes import BASE_URL, LEASE_ID, REFUSALS
+from routes import BASE_URL, LEASE_ID, OTHER_LEASE_ID, REFUSALS
 
 RELEASED = ReleaseResult(PocketFate.IDLE, LeaseId(LEASE_ID))
 STATUS_OF = {code: status for code, status, *_ in REFUSALS}
@@ -169,17 +169,26 @@ def notes(error: BaseException | None) -> list[str]:
 # ---------------------------------------------------------------- renewing ---
 
 
-async def test_renews_at_every_interval_then_releases(router: respx2.MockRouter) -> None:
+@pytest.mark.parametrize(
+    ("lease_id", "consumer_id"),
+    [(LEASE_ID, "c"), (OTHER_LEASE_ID, "c/1")],
+)
+async def test_renews_at_every_interval_then_releases(
+    lease_id: str, consumer_id: str, router: respx2.MockRouter
+) -> None:
     """Each renewal follows a sleep and moves `expires_at`; the exit releases (row 1)."""
-    service = Service(router, renews=[11, 12])
+    service = Service(router, renews=[11, 12], lease_id=lease_id, consumer_id=consumer_id)
 
     error, held = await service.hold(settle)
 
     assert error is None
     assert service.sleep.delays == [30.0, 30.0, 30.0]
     assert service.sent == ["renew", "renew", "release"]
-    assert (held.lease_id, held.consumer_id) == (LeaseId(LEASE_ID), "c")
-    assert (held.expires_at, held.release_result) == (12, RELEASED)
+    assert (held.lease_id, held.consumer_id) == (LeaseId(lease_id), consumer_id)
+    assert (held.expires_at, held.release_result) == (
+        12,
+        ReleaseResult(PocketFate.IDLE, LeaseId(lease_id)),
+    )
 
 
 async def test_retryable_failures_are_retried_after_each_delay(
