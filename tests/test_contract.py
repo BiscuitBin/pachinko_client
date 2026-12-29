@@ -84,16 +84,20 @@ async def test_library_honours_contract_row(row: Interaction) -> None:
     """Each row's library call matches Pact's mock server on both backends."""
     with build_pact((row,)).serve(verbose=False) as server:
         async with PachinkoClient(str(server.url)) as client:
-            if row.error is not None:
-                with pytest.raises(row.error) as caught:
-                    await row.call(client)
+            if row.answer.error is not None:
+                with pytest.raises(row.answer.error) as caught:
+                    await row.request.call(client)
                 assert (
                     caught.value.code,
                     caught.value.status_code,
                     caught.value.message,
-                ) == (row.answer["error"], row.answer["status_code"], row.answer["message"])
+                ) == (
+                    row.answer.printed["error"],
+                    row.answer.printed["status_code"],
+                    row.answer.printed["message"],
+                )
             else:
-                assert await row.call(client) == row.result
+                assert await row.request.call(client) == row.answer.result
 
 
 @pytest.mark.parametrize("row", INTERACTIONS, ids=lambda row: row.description)
@@ -103,20 +107,20 @@ def test_cli_honours_contract_row(row: Interaction, monkeypatch: pytest.MonkeyPa
     with build_pact((row,)).serve(verbose=False) as server:
         result = CliRunner().invoke(
             app,
-            row.command,
-            input=row.stdin,
+            row.request.command,
+            input=row.request.stdin,
             prog_name="pachinko-client",
             env={"PACHINKO_BASE_URL": str(server.url)},
         )
 
-    assert result.exit_code == row.exit_code, result.output
-    if row.error is not None:
+    assert result.exit_code == row.answer.exit_code, result.output
+    if row.answer.error is not None:
         assert result.stdout == ""
         (line,) = result.stderr.splitlines()
     else:
         assert result.stderr == ""
         (line,) = result.stdout.splitlines()
-    assert json.loads(line) == row.answer
+    assert json.loads(line) == row.answer.printed
 
 
 def test_tracked_contract_is_up_to_date() -> None:
@@ -146,7 +150,7 @@ def test_every_json_request_fixes_content_type() -> None:
     parsed = json.loads(render_contract())
     by_description = {item["description"]: item for item in parsed["interactions"]}
     for row in INTERACTIONS:
-        if row.body is not None:
+        if row.request.body is not None:
             headers = by_description[row.description]["request"].get("headers", {})
             assert headers.get("Content-Type") == ["application/json"], row.description
 

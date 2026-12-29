@@ -11,88 +11,114 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 
 from pact import Pact, generate, match
 from pact.match.matcher import AbstractMatcher, GenericMatcher
 
-import pachinko_client
-from pachinko_client import (
-    Batch,
-    BatchPublishOutcome,
-    BatchPublishResult,
-    HealthStatus,
-    HeldRecord,
-    Lease,
-    LeaseId,
-    Mark,
-    MarkResult,
-    NoPocket,
-    NothingClaimed,
-    PachinkoClient,
-    PocketFate,
-    PublishOutcome,
-    PublishRecord,
-    PulledRecord,
-    ReadinessStatus,
-    RefusalError,
-    ReleaseResult,
-    RenewResult,
-)
+import pachinko_client as pc
+from pachinko_client import PachinkoClient, PublishRecord, RefusalError
 from routes import LEASE_ID, OTHER_LEASE_ID, REFUSALS
 
 os.environ["PACT_DO_NOT_TRACK"] = "true"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTRACT_PATH = REPO_ROOT / "pacts" / "pachinko-client-pachinko.json"
-
-CONSUMER = "pachinko-client"
-PROVIDER = "pachinko"
+CONSUMER, PROVIDER = "pachinko-client", "pachinko"
 PACT_FILENAME = f"{CONSUMER}-{PROVIDER}.json"
 
 UUID_PATTERN = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
-UUID_REGEX = f"^{UUID_PATTERN}$"
+UUID_MATCH = match.regex(LEASE_ID, regex=f"^{UUID_PATTERN}$")
+NEVER_GRANTED = OTHER_LEASE_ID  # Well-formed UUIDv4 that no provider state ever grants.
 
-# A well-formed UUIDv4 that no provider state ever grants.
-NEVER_GRANTED = OTHER_LEASE_ID
-
-SPECIAL_POCKET = "jobs/é ?/1"
-SPECIAL_POCKET_PATH = "jobs/%C3%A9%20%3F/1"
+C1, POCKET, SPECIAL_POCKET = "consumer-1", "invoices/eu", "jobs/é ?/1"
 MAX_BODY_BYTES = 1024
-OVERSIZE_PAYLOAD = bytes(MAX_BODY_BYTES)
-OVERSIZE_B64 = base64.b64encode(OVERSIZE_PAYLOAD).decode("ascii")
-MIN_RANK = -(2**63)
-MAX_RANK = 2**63 - 1
+OVERSIZE = bytes(MAX_BODY_BYTES)
+MIN_RANK, MAX_RANK = -(2**63), 2**63 - 1
 
 State = tuple[str, dict[str, object] | None]
-
+LeaseAction = Literal["ack", "nack", "renew", "release"]
 EMPTY: State = ("the queue is empty", None)
+EMPTY_SMALL: State = ("the queue is empty", {"max_body_bytes": MAX_BODY_BYTES})
 
-# Refusal metadata keyed by wire code: (status_code, error_class, cli_exit_code).
 REFUSAL_BY_CODE: dict[str, tuple[int, type[RefusalError], int]] = {
-    code: (status, getattr(pachinko_client, error_name), exit_code)
+    code: (status, getattr(pc, error_name), exit_code)
     for code, status, error_name, exit_code in REFUSALS
+}
+REFUSAL_MESSAGES = {
+    "bad_request": "invalid record key",
+    "equal_rank": "record already exists at rank 1",
+    "lease_not_active": "lease is not active",
+    "lease_not_yours": "lease belongs to another consumer",
+    "record_not_held": "record is not held under this lease",
+    "body_too_large": "request body too large",
 }
 
 
-def empty_queue(max_body_bytes: int | None = None) -> State:
-    """Provider state: fresh service, optionally with `--max-body-bytes`."""
-    if max_body_bytes is None:
-        return EMPTY
-    return ("the queue is empty", {"max_body_bytes": max_body_bytes})
+@dataclass(frozen=True, slots=True)
+class Request:
+    """One wire request, its library call, and its CLI command."""
+
+    method: str
+    path: str | AbstractMatcher[object]
+    body: dict[str, object] | None
+    call: Callable[[PachinkoClient], Awaitable[object]]
+    command: tuple[str, ...]
+    stdin: bytes = b""
 
 
-def queued(*records: dict[str, object]) -> State:
-    """Provider state: publish `records` in order through `POST /records`."""
-    return ("records are queued", {"records": list(records)})
+@dataclass(frozen=True, slots=True)
+class Answer:
+    """One wire reply, its library result or error, and its CLI output and exit code."""
+
+    status: int
+    reply: str | dict[str, object] | None
+    result: object
+    printed: dict[str, object]
+    error: type[RefusalError] | None = None
+    exit_code: int = 0
 
 
-def leased(consumer_id: str, limit: int = 10) -> State:
-    """Provider state: pull as `consumer_id` with `limit`, returning `lease_id`."""
+@dataclass(frozen=True, slots=True)
+class Interaction:
+    """One contract interaction: description, provider states, request, and answer."""
+
+    description: str
+    states: tuple[State, ...]
+    request: Request
+    answer: Answer
+
+
+def _enc(segment: str) -> str:
+    return quote(segment, safe="-._~")
+
+
+def _b64(payload: bytes) -> str:
+    return base64.b64encode(payload).decode("ascii")
+
+
+def _wire_record(rec: PublishRecord, mark: str | None = None) -> dict[str, object]:
+    out: dict[str, object] = {
+        "record_key": rec.record_key,
+        "rank": rec.rank,
+        "payload": _b64(rec.payload),
+    }
+    return out | {"mark": mark} if mark is not None else out
+
+
+def _wire_row(rec: PublishRecord) -> dict[str, object]:
+    return {"pocket_key": rec.pocket_key, **_wire_record(rec)}
+
+
+def _queued(*records: PublishRecord) -> State:
+    return ("records are queued", {"records": [_wire_row(r) for r in records]})
+
+
+def _leased(consumer_id: str, limit: int = 10) -> State:
     return ("a consumer holds a lease", {"consumer_id": consumer_id, "limit": limit})
 
 
-def marked(consumer_id: str, pocket_key: str, record_key: str, mark: str) -> State:
-    """Provider state: ack or nack a held record under `consumer_id`'s lease."""
+def _marked(consumer_id: str, pocket_key: str, record_key: str, mark: str) -> State:
     return (
         "a held record is marked",
         {
@@ -104,13 +130,11 @@ def marked(consumer_id: str, pocket_key: str, record_key: str, mark: str) -> Sta
     )
 
 
-def released(consumer_id: str) -> State:
-    """Provider state: release `consumer_id`'s lease."""
+def _released(consumer_id: str) -> State:
     return ("the lease is released", {"consumer_id": consumer_id})
 
 
-def lease_path(action: str) -> AbstractMatcher[object]:
-    """Match `/leases/<uuid>/<action>` and fill `${lease_id}` from the provider state."""
+def _lease_path(action: str) -> AbstractMatcher[object]:
     return GenericMatcher(
         "regex",
         f"/leases/{LEASE_ID}/{action}",
@@ -119,978 +143,458 @@ def lease_path(action: str) -> AbstractMatcher[object]:
     )
 
 
-def lease_id_matcher(example: str = LEASE_ID) -> AbstractMatcher[str]:
-    """Match any hyphenated lower-case UUID in a service reply."""
-    return match.regex(example, regex=UUID_REGEX)
+# ---------------------------------------------- request & answer builders ---
 
 
-def jsonl(rows: Iterable[dict[str, object]]) -> bytes:
-    """Encode batch rows as JSON Lines for `publish-batch` standard input."""
-    return ("\n".join(json.dumps(row) for row in rows) + "\n").encode("utf-8")
+def publish(pocket_key: str, record_key: str, rank: int, payload: bytes = b"") -> Request:
+    """Build a `PUT /records/{*name}` request."""
+    pocket_path = "/".join(_enc(part) for part in pocket_key.split("/"))
+    return Request(
+        "PUT",
+        f"/records/{pocket_path}/{_enc(record_key)}",
+        {"rank": rank, "payload": _b64(payload)},
+        lambda c: c.publish(pocket_key, record_key, rank, payload),
+        ("publish", pocket_key, record_key, "--rank", str(rank)),
+        payload,
+    )
 
 
-@dataclass(frozen=True, slots=True)
-class Interaction:
-    """One contract interaction, with its library call and CLI command."""
-
-    description: str
-    states: tuple[State, ...]
-    method: str
-    path: str | AbstractMatcher[object]
-    body: dict[str, object] | None
-    status: int
-    reply: str | dict[str, object] | None
-    call: Callable[[PachinkoClient], Awaitable[object]]
-    result: object
-    command: tuple[str, ...]
-    answer: dict[str, object]
-    error: type[RefusalError] | None = None
-    stdin: bytes = b""
-    exit_code: int = 0
+def publish_batch(*records: PublishRecord) -> Request:
+    """Build a `POST /records` batch publish request."""
+    rows = [_wire_row(r) for r in records]
+    stdin = ("\n".join(json.dumps(r) for r in rows) + "\n").encode("utf-8")
+    return Request(
+        "POST",
+        "/records",
+        {"records": rows},
+        lambda c: c.publish_batch(list(records)),
+        ("publish-batch",),
+        stdin,
+    )
 
 
-def _refusal_interaction(
-    row: Interaction,
-    code: str,
-    message: str,
-) -> Interaction:
-    """Fill a template interaction with refusal status, reply, error, exit code and answer."""
+def pull(consumer_id: str, limit: int = 10) -> Request:
+    """Build a `POST /consumers/{consumer_id}/pull` request."""
+    return Request(
+        "POST",
+        f"/consumers/{_enc(consumer_id)}/pull",
+        {"limit": limit},
+        lambda c: c.pull(consumer_id, limit),
+        ("pull", consumer_id, "--limit", str(limit)),
+    )
+
+
+def on_lease(action: LeaseAction, lease_id: str, consumer_id: str, *record_name: str) -> Request:
+    """Build a lease action request: literal path for `NEVER_GRANTED`, generator otherwise."""
+    path: str | AbstractMatcher[object] = (
+        f"/leases/{lease_id}/{action}" if lease_id == NEVER_GRANTED else _lease_path(action)
+    )
+    body: dict[str, object] = {"consumer_id": consumer_id}
+    if record_name:
+        body["pocket_key"], body["record_key"] = record_name
+
+    async def call(client: PachinkoClient) -> object:
+        if action == "ack":
+            return await client.ack(lease_id, consumer_id, record_name[0], record_name[1])
+        if action == "nack":
+            return await client.nack(lease_id, consumer_id, record_name[0], record_name[1])
+        if action == "renew":
+            return await client.renew(lease_id, consumer_id)
+        return await client.release(lease_id, consumer_id)
+
+    return Request("POST", path, body, call, (action, lease_id, consumer_id, *record_name))
+
+
+def _read_lease(consumer_id: str) -> Request:
+    return Request(
+        "GET",
+        f"/consumers/{_enc(consumer_id)}/lease",
+        None,
+        lambda c: c.get_lease(consumer_id),
+        ("lease", consumer_id),
+    )
+
+
+def refused(code: str, message: str | None = None) -> Answer:
+    """Build a structured refusal answer from `routes.REFUSALS`."""
     status, error_cls, exit_code = REFUSAL_BY_CODE[code]
-    return Interaction(
-        description=row.description,
-        states=row.states,
-        method=row.method,
-        path=row.path,
-        body=row.body,
-        status=status,
-        reply={"error": code, "message": match.type(message)},
-        call=row.call,
-        result=None,
-        command=row.command,
-        answer={"error": code, "status_code": status, "message": message},
+    text = REFUSAL_MESSAGES[code] if message is None else message
+    return Answer(
+        status,
+        {"error": code, "message": match.type(text)},
+        None,
+        {"error": code, "status_code": status, "message": text},
         error=error_cls,
-        stdin=row.stdin,
         exit_code=exit_code,
     )
 
 
-def _request_template(
-    description: str,
-    states: tuple[State, ...],
-    request: tuple[str, str | AbstractMatcher[object], dict[str, object] | None],
-    client_action: tuple[Callable[[PachinkoClient], Awaitable[object]], tuple[str, ...], bytes],
-) -> Interaction:
-    """Build the request half of a refusal interaction before filling the refusal reply."""
-    method, path, body = request
-    call, command, stdin = client_action
-    return Interaction(
-        description=description,
-        states=states,
-        method=method,
-        path=path,
-        body=body,
-        status=0,
-        reply=None,
-        call=call,
-        result=None,
-        command=command,
-        answer={},
-        stdin=stdin,
+def _published(outcome: str) -> Answer:
+    return Answer(
+        HTTPStatus.OK, {"outcome": outcome}, pc.PublishOutcome(outcome), {"outcome": outcome}
     )
 
 
-README_RECORD_7: dict[str, object] = {
-    "pocket_key": "invoices/eu",
-    "record_key": "7",
-    "rank": 1,
-    "payload": "c2VuZA==",
-}
-README_RECORD_8: dict[str, object] = {
-    "pocket_key": "invoices/eu",
-    "record_key": "8",
-    "rank": 1,
-    "payload": "/w==",
-}
-README_PULLED_7: dict[str, object] = {"record_key": "7", "rank": 1, "payload": "c2VuZA=="}
-README_PULLED_8: dict[str, object] = {"record_key": "8", "rank": 1, "payload": "/w=="}
+def _batch_published(*outcomes: str) -> Answer:
+    parsed = tuple(pc.BatchPublishOutcome(name) for name in outcomes)
+    names = list(outcomes)
+    return Answer(
+        HTTPStatus.OK,
+        {"outcomes": names},
+        pc.BatchPublishResult(parsed),
+        {"outcomes": names},
+        exit_code=6 if "equal_rank" in outcomes else 0,
+    )
 
-SPECIAL_STORED_RECORD: dict[str, object] = {
-    "pocket_key": SPECIAL_POCKET,
-    "record_key": "k",
-    "rank": 5,
-    "payload": "/wA=",
-}
 
-ALL_FIVE_BATCH_ROWS: list[dict[str, object]] = [
-    {"pocket_key": "b", "record_key": "k", "rank": 1, "payload": ""},
-    {"pocket_key": "b", "record_key": "k2", "rank": 1, "payload": ""},
-    {"pocket_key": "b", "record_key": "k", "rank": MAX_RANK, "payload": ""},
-    {"pocket_key": "b", "record_key": "k", "rank": 1, "payload": ""},
-    {"pocket_key": "b", "record_key": "k2", "rank": 1, "payload": ""},
-]
-BAD_BATCH_ROWS: list[dict[str, object]] = [
-    {"pocket_key": "good", "record_key": "k", "rank": 1, "payload": ""},
-    {"pocket_key": "a", "record_key": "..", "rank": 1, "payload": ""},
-]
-OVERSIZE_BATCH_ROWS: list[dict[str, object]] = [
-    {"pocket_key": "a", "record_key": "..", "rank": 1, "payload": OVERSIZE_B64},
-]
+def _batch_answer(pocket_key: str, *records: PublishRecord) -> Answer:
+    base: dict[str, object] = {
+        "outcome": "batch",
+        "pocket_key": pocket_key,
+        "records": [_wire_record(r) for r in records],
+    }
+    pulled = tuple(pc.PulledRecord(r.record_key, r.rank, r.payload) for r in records)
+    return Answer(
+        HTTPStatus.OK,
+        {"lease_id": UUID_MATCH, "expires_at": match.int(9), **base},
+        pc.Batch(pc.LeaseId(LEASE_ID), pocket_key, 9, pulled),
+        {"lease_id": LEASE_ID, "expires_at": 9, **base},
+    )
 
-SLASH_CONSUMER_RECORD: dict[str, object] = {
-    "pocket_key": "a",
-    "record_key": "k",
-    "rank": 1,
-    "payload": "/wA=",
-}
 
-MARK_RECORDS: list[dict[str, object]] = [
-    {"pocket_key": "invoices/eu", "record_key": "acked", "rank": 1, "payload": "/wA="},
-    {"pocket_key": "invoices/eu", "record_key": "nacked", "rank": 2, "payload": ""},
-    {"pocket_key": "invoices/eu", "record_key": "unsettled", "rank": 3, "payload": "bGF0ZXI="},
-]
+def _lease_answer(pocket_key: str, *items: tuple[PublishRecord, str]) -> Answer:
+    base: dict[str, object] = {
+        "pocket_key": pocket_key,
+        "records": [_wire_record(r, m) for r, m in items],
+    }
+    held = tuple(pc.HeldRecord(r.record_key, r.rank, r.payload, pc.Mark(m)) for r, m in items)
+    return Answer(
+        HTTPStatus.OK,
+        {"lease_id": UUID_MATCH, "expires_at": match.int(9), **base},
+        pc.Lease(pc.LeaseId(LEASE_ID), pocket_key, 9, held),
+        {"lease": {"lease_id": LEASE_ID, "expires_at": 9, **base}},
+    )
+
+
+def _release_answer(fate: str) -> Answer:
+    return Answer(
+        HTTPStatus.OK,
+        {"pocket": fate, "lease_id": UUID_MATCH},
+        pc.ReleaseResult(pc.PocketFate(fate), pc.LeaseId(LEASE_ID)),
+        {"pocket": fate, "lease_id": LEASE_ID},
+    )
+
+
+MARKED = Answer(HTTPStatus.OK, {"expires_at": match.int(9)}, pc.MarkResult(9), {"expires_at": 9})
+RENEWED = Answer(HTTPStatus.OK, {"expires_at": match.int(9)}, pc.RenewResult(9), {"expires_at": 9})
+NO_POCKET = Answer(
+    HTTPStatus.OK, {"outcome": "no_pocket"}, pc.NoPocket(), {"outcome": "no_pocket"}, exit_code=4
+)
+NOTHING_CLAIMED = Answer(
+    HTTPStatus.OK,
+    {"outcome": "nothing_claimed"},
+    pc.NothingClaimed(),
+    {"outcome": "nothing_claimed"},
+    exit_code=7,
+)
+
+
+# -------------------------------------------------------- contract table ---
+
+REC_7 = PublishRecord(POCKET, "7", 1, b"send")
+REC_8 = PublishRecord(POCKET, "8", 1, b"\xff")
+SPECIAL_REC = PublishRecord(SPECIAL_POCKET, "k", 5, b"\xff\x00")
+SLASH_REC = PublishRecord("a", "k", 1, b"\xff\x00")
+ALL_FIVE = (
+    PublishRecord("b", "k", 1, b""),
+    PublishRecord("b", "k2", 1, b""),
+    PublishRecord("b", "k", MAX_RANK, b""),
+    PublishRecord("b", "k", 1, b""),
+    PublishRecord("b", "k2", 1, b""),
+)
+MARK_ROWS = (
+    PublishRecord(POCKET, "acked", 1, b"\xff\x00"),
+    PublishRecord(POCKET, "nacked", 2, b""),
+    PublishRecord(POCKET, "unsettled", 3, b"later"),
+)
+HELD_7 = (EMPTY, _queued(REC_7), _leased(C1))
+RELEASED_7 = (*HELD_7, _released(C1))
 
 
 def _mark_rows(action: Literal["ack", "nack"]) -> tuple[Interaction, ...]:
-    """Return the eight contract rows for `ack` or `nack`."""
-    is_ack = action == "ack"
-    same_mark = "acked" if is_ack else "nacked"
-    opposite_mark = "nacked" if is_ack else "acked"
-    record_key = "7" if is_ack else "8"
-    opposite_key = "8" if is_ack else "7"
-    same_row = README_RECORD_7 if is_ack else README_RECORD_8
-    opposite_row = README_RECORD_8 if is_ack else README_RECORD_7
-
-    def invoke(
-        lease_id: str, consumer_id: str, pocket_key: str, key: str
-    ) -> Callable[[PachinkoClient], Awaitable[object]]:
-        if is_ack:
-            return lambda client: client.ack(lease_id, consumer_id, pocket_key, key)
-        return lambda client: client.nack(lease_id, consumer_id, pocket_key, key)
-
+    same_mark, opp_mark = ("acked", "nacked") if action == "ack" else ("nacked", "acked")
+    key, opp_key = ("7", "8") if action == "ack" else ("8", "7")
+    same_rec, opp_rec = (REC_7, REC_8) if action == "ack" else (REC_8, REC_7)
+    held_same = (EMPTY, _queued(same_rec), _leased(C1))
+    held_opp = (EMPTY, _queued(opp_rec), _leased(C1), _marked(C1, POCKET, opp_key, opp_mark))
     return (
         Interaction(
-            description=f"{action} marks a held record",
-            states=(
-                EMPTY,
-                queued(README_RECORD_7, README_RECORD_8),
-                leased("consumer-1", 10),
-            ),
-            method="POST",
-            path=lease_path(action),
-            body={
-                "consumer_id": "consumer-1",
-                "pocket_key": "invoices/eu",
-                "record_key": record_key,
-            },
-            status=HTTPStatus.OK,
-            reply={"expires_at": match.int(9)},
-            call=invoke(LEASE_ID, "consumer-1", "invoices/eu", record_key),
-            result=MarkResult(9),
-            command=(action, LEASE_ID, "consumer-1", "invoices/eu", record_key),
-            answer={"expires_at": 9},
+            f"{action} marks a held record",
+            (EMPTY, _queued(REC_7, REC_8), _leased(C1)),
+            on_lease(action, LEASE_ID, C1, POCKET, key),
+            MARKED,
         ),
         Interaction(
-            description=f"{action} is idempotent when repeated",
-            states=(
-                EMPTY,
-                queued(same_row),
-                leased("consumer-1", 10),
-                marked("consumer-1", "invoices/eu", record_key, same_mark),
-            ),
-            method="POST",
-            path=lease_path(action),
-            body={
-                "consumer_id": "consumer-1",
-                "pocket_key": "invoices/eu",
-                "record_key": record_key,
-            },
-            status=HTTPStatus.OK,
-            reply={"expires_at": match.int(9)},
-            call=invoke(LEASE_ID, "consumer-1", "invoices/eu", record_key),
-            result=MarkResult(9),
-            command=(action, LEASE_ID, "consumer-1", "invoices/eu", record_key),
-            answer={"expires_at": 9},
+            f"{action} is idempotent when repeated",
+            (*held_same, _marked(C1, POCKET, key, same_mark)),
+            on_lease(action, LEASE_ID, C1, POCKET, key),
+            MARKED,
         ),
-        _refusal_interaction(
-            _request_template(
-                f"{action} refuses a lease id that was never granted",
-                (EMPTY,),
-                (
-                    "POST",
-                    f"/leases/{NEVER_GRANTED}/{action}",
-                    {
-                        "consumer_id": "other",
-                        "pocket_key": "invoices/eu",
-                        "record_key": "unknown",
-                    },
-                ),
-                (
-                    invoke(NEVER_GRANTED, "other", "invoices/eu", "unknown"),
-                    (action, NEVER_GRANTED, "other", "invoices/eu", "unknown"),
-                    b"",
-                ),
-            ),
-            "lease_not_active",
-            "lease is not active",
+        Interaction(
+            f"{action} refuses a lease id that was never granted",
+            (EMPTY,),
+            on_lease(action, NEVER_GRANTED, "other", POCKET, "unknown"),
+            refused("lease_not_active"),
         ),
-        _refusal_interaction(
-            _request_template(
-                f"{action} refuses a lease held by another consumer",
-                (EMPTY, queued(same_row), leased("consumer-1", 10)),
-                (
-                    "POST",
-                    lease_path(action),
-                    {
-                        "consumer_id": "other",
-                        "pocket_key": "invoices/eu",
-                        "record_key": "unknown",
-                    },
-                ),
-                (
-                    invoke(LEASE_ID, "other", "invoices/eu", "unknown"),
-                    (action, LEASE_ID, "other", "invoices/eu", "unknown"),
-                    b"",
-                ),
-            ),
-            "lease_not_yours",
-            "lease belongs to another consumer",
+        Interaction(
+            f"{action} refuses a lease held by another consumer",
+            held_same,
+            on_lease(action, LEASE_ID, "other", POCKET, "unknown"),
+            refused("lease_not_yours"),
         ),
-        _refusal_interaction(
-            _request_template(
-                f"{action} refuses an unknown record in the held pocket",
-                (EMPTY, queued(same_row), leased("consumer-1", 10)),
-                (
-                    "POST",
-                    lease_path(action),
-                    {
-                        "consumer_id": "consumer-1",
-                        "pocket_key": "invoices/eu",
-                        "record_key": "unknown",
-                    },
-                ),
-                (
-                    invoke(LEASE_ID, "consumer-1", "invoices/eu", "unknown"),
-                    (action, LEASE_ID, "consumer-1", "invoices/eu", "unknown"),
-                    b"",
-                ),
-            ),
-            "record_not_held",
-            "record is not held under this lease",
+        Interaction(
+            f"{action} refuses an unknown record in the held pocket",
+            held_same,
+            on_lease(action, LEASE_ID, C1, POCKET, "unknown"),
+            refused("record_not_held"),
         ),
-        _refusal_interaction(
-            _request_template(
-                f"{action} refuses empty pocket and record keys",
-                (EMPTY, queued(same_row), leased("consumer-1", 10)),
-                (
-                    "POST",
-                    lease_path(action),
-                    {"consumer_id": "consumer-1", "pocket_key": "", "record_key": ""},
-                ),
-                (
-                    invoke(LEASE_ID, "consumer-1", "", ""),
-                    (action, LEASE_ID, "consumer-1", "", ""),
-                    b"",
-                ),
-            ),
-            "record_not_held",
-            "record is not held under this lease",
+        Interaction(
+            f"{action} refuses empty pocket and record keys",
+            held_same,
+            on_lease(action, LEASE_ID, C1, "", ""),
+            refused("record_not_held"),
         ),
-        _refusal_interaction(
-            _request_template(
-                f"{action} refuses a conflicting record key named in another pocket",
-                (
-                    EMPTY,
-                    queued(opposite_row),
-                    leased("consumer-1", 10),
-                    marked("consumer-1", "invoices/eu", opposite_key, opposite_mark),
-                ),
-                (
-                    "POST",
-                    lease_path(action),
-                    {
-                        "consumer_id": "consumer-1",
-                        "pocket_key": "other-pocket",
-                        "record_key": opposite_key,
-                    },
-                ),
-                (
-                    invoke(LEASE_ID, "consumer-1", "other-pocket", opposite_key),
-                    (action, LEASE_ID, "consumer-1", "other-pocket", opposite_key),
-                    b"",
-                ),
-            ),
-            "record_not_held",
-            "record is not held under this lease",
+        Interaction(
+            f"{action} refuses a conflicting record key named in another pocket",
+            held_opp,
+            on_lease(action, LEASE_ID, C1, "other-pocket", opp_key),
+            refused("record_not_held"),
         ),
-        _refusal_interaction(
-            _request_template(
-                f"{action} refuses a conflicting mark",
-                (
-                    EMPTY,
-                    queued(opposite_row),
-                    leased("consumer-1", 10),
-                    marked("consumer-1", "invoices/eu", opposite_key, opposite_mark),
-                ),
-                (
-                    "POST",
-                    lease_path(action),
-                    {
-                        "consumer_id": "consumer-1",
-                        "pocket_key": "invoices/eu",
-                        "record_key": opposite_key,
-                    },
-                ),
-                (
-                    invoke(LEASE_ID, "consumer-1", "invoices/eu", opposite_key),
-                    (action, LEASE_ID, "consumer-1", "invoices/eu", opposite_key),
-                    b"",
-                ),
-            ),
-            "mark_conflict",
-            f"record is already marked {opposite_mark}",
+        Interaction(
+            f"{action} refuses a conflicting mark",
+            held_opp,
+            on_lease(action, LEASE_ID, C1, POCKET, opp_key),
+            refused("mark_conflict", f"record is already marked {opp_mark}"),
+        ),
+    )
+
+
+def _control_refusals(action: Literal["renew", "release"]) -> tuple[Interaction, ...]:
+    return (
+        Interaction(
+            f"{action} refuses a lease id that was never granted",
+            (EMPTY,),
+            on_lease(action, NEVER_GRANTED, "other"),
+            refused("lease_not_active"),
+        ),
+        Interaction(
+            f"{action} refuses a released lease",
+            RELEASED_7,
+            on_lease(action, LEASE_ID, "other"),
+            refused("lease_not_active"),
+        ),
+        Interaction(
+            f"{action} refuses a lease held by another consumer",
+            HELD_7,
+            on_lease(action, LEASE_ID, "other"),
+            refused("lease_not_yours"),
         ),
     )
 
 
 INTERACTIONS: tuple[Interaction, ...] = (
-    # -------------------------------------------------------------- probes ---
+    # Probes.
     Interaction(
-        description="healthz answers ok",
-        states=(EMPTY,),
-        method="GET",
-        path="/healthz",
-        body=None,
-        status=HTTPStatus.OK,
-        reply="ok",
-        call=lambda client: client.healthz(),
-        result=HealthStatus(ok=True),
-        command=("healthz",),
-        answer={"ok": True},
+        "healthz answers ok",
+        (EMPTY,),
+        Request("GET", "/healthz", None, lambda c: c.healthz(), ("healthz",)),
+        Answer(HTTPStatus.OK, "ok", pc.HealthStatus(ok=True), {"ok": True}),
     ),
     Interaction(
-        description="readyz answers ready",
-        states=(EMPTY,),
-        method="GET",
-        path="/readyz",
-        body=None,
-        status=HTTPStatus.NO_CONTENT,
-        reply=None,
-        call=lambda client: client.readyz(),
-        result=ReadinessStatus(ready=True),
-        command=("readyz",),
-        answer={"ready": True},
+        "readyz answers ready",
+        (EMPTY,),
+        Request("GET", "/readyz", None, lambda c: c.readyz(), ("readyz",)),
+        Answer(HTTPStatus.NO_CONTENT, None, pc.ReadinessStatus(ready=True), {"ready": True}),
     ),
-    # ---------------------------------------------------- PUT /records/{*} ---
+    # Single publish.
     Interaction(
-        description="publish creates a record",
-        states=(EMPTY,),
-        method="PUT",
-        path="/records/invoices/eu/7",
-        body={"rank": 1, "payload": "c2VuZA=="},
-        status=HTTPStatus.OK,
-        reply={"outcome": "created"},
-        call=lambda client: client.publish("invoices/eu", "7", 1, b"send"),
-        result=PublishOutcome.CREATED,
-        command=("publish", "invoices/eu", "7", "--rank", "1"),
-        stdin=b"send",
-        answer={"outcome": "created"},
+        "publish creates a record",
+        (EMPTY,),
+        publish(POCKET, "7", 1, b"send"),
+        _published("created"),
     ),
     Interaction(
-        description="publish adds a new_key to an existing pocket",
-        states=(EMPTY, queued(SPECIAL_STORED_RECORD)),
-        method="PUT",
-        path=f"/records/{SPECIAL_POCKET_PATH}/k%252F%3F",
-        body={"rank": 5, "payload": ""},
-        status=HTTPStatus.OK,
-        reply={"outcome": "new_key"},
-        call=lambda client: client.publish(SPECIAL_POCKET, "k%2F?", 5, b""),
-        result=PublishOutcome.NEW_KEY,
-        command=("publish", SPECIAL_POCKET, "k%2F?", "--rank", "5"),
-        answer={"outcome": "new_key"},
+        "publish adds a new_key to an existing pocket",
+        (EMPTY, _queued(SPECIAL_REC)),
+        publish(SPECIAL_POCKET, "k%2F?", 5),
+        _published("new_key"),
     ),
     Interaction(
-        description="publish supersedes a lower-ranked record",
-        states=(EMPTY, queued(SPECIAL_STORED_RECORD)),
-        method="PUT",
-        path=f"/records/{SPECIAL_POCKET_PATH}/k",
-        body={"rank": MAX_RANK, "payload": "/wA="},
-        status=HTTPStatus.OK,
-        reply={"outcome": "superseded"},
-        call=lambda client: client.publish(SPECIAL_POCKET, "k", MAX_RANK, b"\xff\x00"),
-        result=PublishOutcome.SUPERSEDED,
-        command=("publish", SPECIAL_POCKET, "k", "--rank", str(MAX_RANK)),
-        stdin=b"\xff\x00",
-        answer={"outcome": "superseded"},
+        "publish supersedes a lower-ranked record",
+        (EMPTY, _queued(SPECIAL_REC)),
+        publish(SPECIAL_POCKET, "k", MAX_RANK, b"\xff\x00"),
+        _published("superseded"),
     ),
     Interaction(
-        description="publish marks a lower rank as stale",
-        states=(EMPTY, queued(SPECIAL_STORED_RECORD)),
-        method="PUT",
-        path=f"/records/{SPECIAL_POCKET_PATH}/k",
-        body={"rank": MIN_RANK, "payload": ""},
-        status=HTTPStatus.OK,
-        reply={"outcome": "stale"},
-        call=lambda client: client.publish(SPECIAL_POCKET, "k", MIN_RANK, b""),
-        result=PublishOutcome.STALE,
-        command=("publish", SPECIAL_POCKET, "k", "--rank", str(MIN_RANK)),
-        answer={"outcome": "stale"},
-    ),
-    _refusal_interaction(
-        _request_template(
-            "publish refuses an equal rank",
-            (EMPTY, queued(README_RECORD_7, README_RECORD_8)),
-            ("PUT", "/records/invoices/eu/7", {"rank": 1, "payload": "c2VuZCBhZ2Fpbg=="}),
-            (
-                lambda client: client.publish("invoices/eu", "7", 1, b"send again"),
-                ("publish", "invoices/eu", "7", "--rank", "1"),
-                b"send again",
-            ),
-        ),
-        "equal_rank",
-        "record already exists at rank 1",
-    ),
-    _refusal_interaction(
-        _request_template(
-            "publish refuses a record key containing a slash",
-            (EMPTY,),
-            ("PUT", "/records/a/b%2Fc", {"rank": 1, "payload": ""}),
-            (
-                lambda client: client.publish("a", "b/c", 1, b""),
-                ("publish", "a", "b/c", "--rank", "1"),
-                b"",
-            ),
-        ),
-        "bad_request",
-        "invalid record key",
-    ),
-    _refusal_interaction(
-        _request_template(
-            "publish refuses a body over max_body_bytes",
-            (empty_queue(MAX_BODY_BYTES),),
-            ("PUT", "/records/a/b%2Fc", {"rank": 1, "payload": OVERSIZE_B64}),
-            (
-                lambda client: client.publish("a", "b/c", 1, OVERSIZE_PAYLOAD),
-                ("publish", "a", "b/c", "--rank", "1"),
-                OVERSIZE_PAYLOAD,
-            ),
-        ),
-        "body_too_large",
-        "request body too large",
-    ),
-    # --------------------------------------------------------- POST /records ---
-    Interaction(
-        description="publish-batch publishes the README's two records",
-        states=(EMPTY,),
-        method="POST",
-        path="/records",
-        body={"records": [README_RECORD_7, README_RECORD_8]},
-        status=HTTPStatus.OK,
-        reply={"outcomes": ["created", "new_key"]},
-        call=lambda client: client.publish_batch(
-            [
-                PublishRecord("invoices/eu", "7", 1, b"send"),
-                PublishRecord("invoices/eu", "8", 1, b"\xff"),
-            ]
-        ),
-        result=BatchPublishResult((BatchPublishOutcome.CREATED, BatchPublishOutcome.NEW_KEY)),
-        command=("publish-batch",),
-        stdin=jsonl([README_RECORD_7, README_RECORD_8]),
-        answer={"outcomes": ["created", "new_key"]},
+        "publish marks a lower rank as stale",
+        (EMPTY, _queued(SPECIAL_REC)),
+        publish(SPECIAL_POCKET, "k", MIN_RANK),
+        _published("stale"),
     ),
     Interaction(
-        description="publish-batch returns all five outcomes",
-        states=(EMPTY,),
-        method="POST",
-        path="/records",
-        body={"records": ALL_FIVE_BATCH_ROWS},
-        status=HTTPStatus.OK,
-        reply={"outcomes": ["created", "new_key", "superseded", "stale", "equal_rank"]},
-        call=lambda client: client.publish_batch(
-            [
-                PublishRecord("b", "k", 1, b""),
-                PublishRecord("b", "k2", 1, b""),
-                PublishRecord("b", "k", MAX_RANK, b""),
-                PublishRecord("b", "k", 1, b""),
-                PublishRecord("b", "k2", 1, b""),
-            ]
-        ),
-        result=BatchPublishResult(
-            (
-                BatchPublishOutcome.CREATED,
-                BatchPublishOutcome.NEW_KEY,
-                BatchPublishOutcome.SUPERSEDED,
-                BatchPublishOutcome.STALE,
-                BatchPublishOutcome.EQUAL_RANK,
-            )
-        ),
-        command=("publish-batch",),
-        stdin=jsonl(ALL_FIVE_BATCH_ROWS),
-        exit_code=6,
-        answer={"outcomes": ["created", "new_key", "superseded", "stale", "equal_rank"]},
-    ),
-    _refusal_interaction(
-        _request_template(
-            "publish-batch refuses a dot-dot record key in the second row",
-            (EMPTY,),
-            ("POST", "/records", {"records": BAD_BATCH_ROWS}),
-            (
-                lambda client: client.publish_batch(
-                    [PublishRecord("good", "k", 1, b""), PublishRecord("a", "..", 1, b"")]
-                ),
-                ("publish-batch",),
-                jsonl(BAD_BATCH_ROWS),
-            ),
-        ),
-        "bad_request",
-        "row 2: invalid record key",
-    ),
-    _refusal_interaction(
-        _request_template(
-            "publish-batch refuses a body over max_body_bytes",
-            (empty_queue(MAX_BODY_BYTES),),
-            ("POST", "/records", {"records": OVERSIZE_BATCH_ROWS}),
-            (
-                lambda client: client.publish_batch(
-                    [PublishRecord("a", "..", 1, OVERSIZE_PAYLOAD)]
-                ),
-                ("publish-batch",),
-                jsonl(OVERSIZE_BATCH_ROWS),
-            ),
-        ),
-        "body_too_large",
-        "request body too large",
-    ),
-    # ------------------------------------------ POST /consumers/{id}/pull ---
-    Interaction(
-        description="pull returns a batch of two records",
-        states=(EMPTY, queued(README_RECORD_7, README_RECORD_8)),
-        method="POST",
-        path="/consumers/consumer-1/pull",
-        body={"limit": 10},
-        status=HTTPStatus.OK,
-        reply={
-            "outcome": "batch",
-            "lease_id": lease_id_matcher(),
-            "pocket_key": "invoices/eu",
-            "expires_at": match.int(9),
-            "records": [README_PULLED_7, README_PULLED_8],
-        },
-        call=lambda client: client.pull("consumer-1", 10),
-        result=Batch(
-            LeaseId(LEASE_ID),
-            "invoices/eu",
-            9,
-            (PulledRecord("7", 1, b"send"), PulledRecord("8", 1, b"\xff")),
-        ),
-        command=("pull", "consumer-1", "--limit", "10"),
-        answer={
-            "outcome": "batch",
-            "lease_id": LEASE_ID,
-            "pocket_key": "invoices/eu",
-            "expires_at": 9,
-            "records": [README_PULLED_7, README_PULLED_8],
-        },
+        "publish refuses an equal rank",
+        (EMPTY, _queued(REC_7, REC_8)),
+        publish(POCKET, "7", 1, b"send again"),
+        refused("equal_rank"),
     ),
     Interaction(
-        description="pull returns a batch of one record",
-        states=(EMPTY, queued(README_RECORD_7)),
-        method="POST",
-        path="/consumers/consumer-1/pull",
-        body={"limit": 10},
-        status=HTTPStatus.OK,
-        reply={
-            "outcome": "batch",
-            "lease_id": lease_id_matcher(),
-            "pocket_key": "invoices/eu",
-            "expires_at": match.int(9),
-            "records": [README_PULLED_7],
-        },
-        call=lambda client: client.pull("consumer-1", 10),
-        result=Batch(LeaseId(LEASE_ID), "invoices/eu", 9, (PulledRecord("7", 1, b"send"),)),
-        command=("pull", "consumer-1", "--limit", "10"),
-        answer={
-            "outcome": "batch",
-            "lease_id": LEASE_ID,
-            "pocket_key": "invoices/eu",
-            "expires_at": 9,
-            "records": [README_PULLED_7],
-        },
+        "publish refuses a record key containing a slash",
+        (EMPTY,),
+        publish("a", "b/c", 1),
+        refused("bad_request"),
     ),
     Interaction(
-        description="pull returns a batch for a consumer id with a slash",
-        states=(EMPTY, queued(SLASH_CONSUMER_RECORD)),
-        method="POST",
-        path="/consumers/c%2F1/pull",
-        body={"limit": 10},
-        status=HTTPStatus.OK,
-        reply={
-            "outcome": "batch",
-            "lease_id": lease_id_matcher(),
-            "pocket_key": "a",
-            "expires_at": match.int(9),
-            "records": [{"record_key": "k", "rank": 1, "payload": "/wA="}],
-        },
-        call=lambda client: client.pull("c/1", 10),
-        result=Batch(LeaseId(LEASE_ID), "a", 9, (PulledRecord("k", 1, b"\xff\x00"),)),
-        command=("pull", "c/1", "--limit", "10"),
-        answer={
-            "outcome": "batch",
-            "lease_id": LEASE_ID,
-            "pocket_key": "a",
-            "expires_at": 9,
-            "records": [{"record_key": "k", "rank": 1, "payload": "/wA="}],
-        },
+        "publish refuses a body over max_body_bytes",
+        (EMPTY_SMALL,),
+        publish("a", "b/c", 1, OVERSIZE),
+        refused("body_too_large"),
+    ),
+    # Batch publish.
+    Interaction(
+        "publish-batch publishes the README's two records",
+        (EMPTY,),
+        publish_batch(REC_7, REC_8),
+        _batch_published("created", "new_key"),
     ),
     Interaction(
-        description="pull answers no_pocket when the queue is empty",
-        states=(EMPTY,),
-        method="POST",
-        path="/consumers/consumer-1/pull",
-        body={"limit": 10},
-        status=HTTPStatus.OK,
-        reply={"outcome": "no_pocket"},
-        call=lambda client: client.pull("consumer-1", 10),
-        result=NoPocket(),
-        command=("pull", "consumer-1", "--limit", "10"),
-        exit_code=4,
-        answer={"outcome": "no_pocket"},
+        "publish-batch returns all five outcomes",
+        (EMPTY,),
+        publish_batch(*ALL_FIVE),
+        _batch_published("created", "new_key", "superseded", "stale", "equal_rank"),
     ),
     Interaction(
-        description="pull answers nothing_claimed at limit 0 on an empty queue",
-        states=(EMPTY,),
-        method="POST",
-        path="/consumers/consumer-1/pull",
-        body={"limit": 0},
-        status=HTTPStatus.OK,
-        reply={"outcome": "nothing_claimed"},
-        call=lambda client: client.pull("consumer-1", 0),
-        result=NothingClaimed(),
-        command=("pull", "consumer-1", "--limit", "0"),
-        exit_code=7,
-        answer={"outcome": "nothing_claimed"},
+        "publish-batch refuses a dot-dot record key in the second row",
+        (EMPTY,),
+        publish_batch(PublishRecord("good", "k", 1, b""), PublishRecord("a", "..", 1, b"")),
+        refused("bad_request", "row 2: invalid record key"),
     ),
     Interaction(
-        description="pull answers nothing_claimed at limit 0 with a pocket queued",
-        states=(EMPTY, queued(README_RECORD_7)),
-        method="POST",
-        path="/consumers/consumer-1/pull",
-        body={"limit": 0},
-        status=HTTPStatus.OK,
-        reply={"outcome": "nothing_claimed"},
-        call=lambda client: client.pull("consumer-1", 0),
-        result=NothingClaimed(),
-        command=("pull", "consumer-1", "--limit", "0"),
-        exit_code=7,
-        answer={"outcome": "nothing_claimed"},
+        "publish-batch refuses a body over max_body_bytes",
+        (EMPTY_SMALL,),
+        publish_batch(PublishRecord("a", "..", 1, OVERSIZE)),
+        refused("body_too_large"),
+    ),
+    # Pull.
+    Interaction(
+        "pull returns a batch of two records",
+        (EMPTY, _queued(REC_7, REC_8)),
+        pull(C1, 10),
+        _batch_answer(POCKET, REC_7, REC_8),
     ),
     Interaction(
-        description="pull extends a lease with an empty batch at limit 0",
-        states=(EMPTY, queued(README_RECORD_7), leased("consumer-1", 10)),
-        method="POST",
-        path="/consumers/consumer-1/pull",
-        body={"limit": 0},
-        status=HTTPStatus.OK,
-        reply={
-            "outcome": "batch",
-            "lease_id": lease_id_matcher(),
-            "pocket_key": "invoices/eu",
-            "expires_at": match.int(9),
-            "records": [],
-        },
-        call=lambda client: client.pull("consumer-1", 0),
-        result=Batch(LeaseId(LEASE_ID), "invoices/eu", 9, ()),
-        command=("pull", "consumer-1", "--limit", "0"),
-        answer={
-            "outcome": "batch",
-            "lease_id": LEASE_ID,
-            "pocket_key": "invoices/eu",
-            "expires_at": 9,
-            "records": [],
-        },
+        "pull returns a batch of one record",
+        (EMPTY, _queued(REC_7)),
+        pull(C1, 10),
+        _batch_answer(POCKET, REC_7),
     ),
     Interaction(
-        description="pull returns an empty batch when every record of the pocket is held",
-        states=(EMPTY, queued(README_RECORD_7), leased("consumer-1", 10)),
-        method="POST",
-        path="/consumers/consumer-1/pull",
-        body={"limit": 10},
-        status=HTTPStatus.OK,
-        reply={
-            "outcome": "batch",
-            "lease_id": lease_id_matcher(),
-            "pocket_key": "invoices/eu",
-            "expires_at": match.int(9),
-            "records": [],
-        },
-        call=lambda client: client.pull("consumer-1", 10),
-        result=Batch(LeaseId(LEASE_ID), "invoices/eu", 9, ()),
-        command=("pull", "consumer-1", "--limit", "10"),
-        answer={
-            "outcome": "batch",
-            "lease_id": LEASE_ID,
-            "pocket_key": "invoices/eu",
-            "expires_at": 9,
-            "records": [],
-        },
-    ),
-    # ------------------------------------------ GET /consumers/{id}/lease ---
-    Interaction(
-        description="lease returns the README's unsettled record",
-        states=(EMPTY, queued(README_RECORD_7), leased("consumer-1", 10)),
-        method="GET",
-        path="/consumers/consumer-1/lease",
-        body=None,
-        status=HTTPStatus.OK,
-        reply={
-            "lease_id": lease_id_matcher(),
-            "pocket_key": "invoices/eu",
-            "expires_at": match.int(9),
-            "records": [{**README_PULLED_7, "mark": "unsettled"}],
-        },
-        call=lambda client: client.get_lease("consumer-1"),
-        result=Lease(
-            LeaseId(LEASE_ID),
-            "invoices/eu",
-            9,
-            (HeldRecord("7", 1, b"send", Mark.UNSETTLED),),
-        ),
-        command=("lease", "consumer-1"),
-        answer={
-            "lease": {
-                "lease_id": LEASE_ID,
-                "pocket_key": "invoices/eu",
-                "expires_at": 9,
-                "records": [{**README_PULLED_7, "mark": "unsettled"}],
-            }
-        },
+        "pull returns a batch for a consumer id with a slash",
+        (EMPTY, _queued(SLASH_REC)),
+        pull("c/1", 10),
+        _batch_answer("a", SLASH_REC),
     ),
     Interaction(
-        description="lease returns one record of each mark",
-        states=(
+        "pull answers no_pocket when the queue is empty", (EMPTY,), pull(C1, 10), NO_POCKET
+    ),
+    Interaction(
+        "pull answers nothing_claimed at limit 0 on an empty queue",
+        (EMPTY,),
+        pull(C1, 0),
+        NOTHING_CLAIMED,
+    ),
+    Interaction(
+        "pull answers nothing_claimed at limit 0 with a pocket queued",
+        (EMPTY, _queued(REC_7)),
+        pull(C1, 0),
+        NOTHING_CLAIMED,
+    ),
+    Interaction(
+        "pull extends a lease with an empty batch at limit 0",
+        HELD_7,
+        pull(C1, 0),
+        _batch_answer(POCKET),
+    ),
+    Interaction(
+        "pull returns an empty batch when every record of the pocket is held",
+        HELD_7,
+        pull(C1, 10),
+        _batch_answer(POCKET),
+    ),
+    # Lease read.
+    Interaction(
+        "lease returns the README's unsettled record",
+        HELD_7,
+        _read_lease(C1),
+        _lease_answer(POCKET, (REC_7, "unsettled")),
+    ),
+    Interaction(
+        "lease returns one record of each mark",
+        (
             EMPTY,
-            queued(*MARK_RECORDS),
-            leased("c/1", 10),
-            marked("c/1", "invoices/eu", "acked", "acked"),
-            marked("c/1", "invoices/eu", "nacked", "nacked"),
+            _queued(*MARK_ROWS),
+            _leased("c/1"),
+            _marked("c/1", POCKET, "acked", "acked"),
+            _marked("c/1", POCKET, "nacked", "nacked"),
         ),
-        method="GET",
-        path="/consumers/c%2F1/lease",
-        body=None,
-        status=HTTPStatus.OK,
-        reply={
-            "lease_id": lease_id_matcher(),
-            "pocket_key": "invoices/eu",
-            "expires_at": match.int(9),
-            "records": [
-                {"record_key": "acked", "rank": 1, "payload": "/wA=", "mark": "acked"},
-                {"record_key": "nacked", "rank": 2, "payload": "", "mark": "nacked"},
-                {"record_key": "unsettled", "rank": 3, "payload": "bGF0ZXI=", "mark": "unsettled"},
-            ],
-        },
-        call=lambda client: client.get_lease("c/1"),
-        result=Lease(
-            LeaseId(LEASE_ID),
-            "invoices/eu",
-            9,
-            (
-                HeldRecord("acked", 1, b"\xff\x00", Mark.ACKED),
-                HeldRecord("nacked", 2, b"", Mark.NACKED),
-                HeldRecord("unsettled", 3, b"later", Mark.UNSETTLED),
-            ),
+        _read_lease("c/1"),
+        _lease_answer(
+            POCKET, (MARK_ROWS[0], "acked"), (MARK_ROWS[1], "nacked"), (MARK_ROWS[2], "unsettled")
         ),
-        command=("lease", "c/1"),
-        answer={
-            "lease": {
-                "lease_id": LEASE_ID,
-                "pocket_key": "invoices/eu",
-                "expires_at": 9,
-                "records": [
-                    {"record_key": "acked", "rank": 1, "payload": "/wA=", "mark": "acked"},
-                    {"record_key": "nacked", "rank": 2, "payload": "", "mark": "nacked"},
-                    {
-                        "record_key": "unsettled",
-                        "rank": 3,
-                        "payload": "bGF0ZXI=",
-                        "mark": "unsettled",
-                    },
-                ],
-            }
-        },
     ),
     Interaction(
-        description="lease answers 204 when the consumer has no lease",
-        states=(EMPTY,),
-        method="GET",
-        path="/consumers/consumer-1/lease",
-        body=None,
-        status=HTTPStatus.NO_CONTENT,
-        reply=None,
-        call=lambda client: client.get_lease("consumer-1"),
-        result=None,
-        command=("lease", "consumer-1"),
-        exit_code=5,
-        answer={"lease": None},
+        "lease answers 204 when the consumer has no lease",
+        (EMPTY,),
+        _read_lease(C1),
+        Answer(HTTPStatus.NO_CONTENT, None, None, {"lease": None}, exit_code=5),
     ),
-    # --------------------------------------- POST /leases/{id}/ack & /nack ---
+    # Ack and nack.
     *_mark_rows("ack"),
     *_mark_rows("nack"),
-    # --------------------------------------------- POST /leases/{id}/renew ---
+    # Renew.
+    Interaction("renew extends an active lease", HELD_7, on_lease("renew", LEASE_ID, C1), RENEWED),
+    *_control_refusals("renew"),
+    # Release.
     Interaction(
-        description="renew extends an active lease",
-        states=(EMPTY, queued(README_RECORD_7), leased("consumer-1", 10)),
-        method="POST",
-        path=lease_path("renew"),
-        body={"consumer_id": "consumer-1"},
-        status=HTTPStatus.OK,
-        reply={"expires_at": match.int(9)},
-        call=lambda client: client.renew(LEASE_ID, "consumer-1"),
-        result=RenewResult(9),
-        command=("renew", LEASE_ID, "consumer-1"),
-        answer={"expires_at": 9},
-    ),
-    _refusal_interaction(
-        _request_template(
-            "renew refuses a lease id that was never granted",
-            (EMPTY,),
-            ("POST", f"/leases/{NEVER_GRANTED}/renew", {"consumer_id": "other"}),
-            (
-                lambda client: client.renew(NEVER_GRANTED, "other"),
-                ("renew", NEVER_GRANTED, "other"),
-                b"",
-            ),
-        ),
-        "lease_not_active",
-        "lease is not active",
-    ),
-    _refusal_interaction(
-        _request_template(
-            "renew refuses a released lease",
-            (EMPTY, queued(README_RECORD_7), leased("consumer-1", 10), released("consumer-1")),
-            ("POST", lease_path("renew"), {"consumer_id": "other"}),
-            (
-                lambda client: client.renew(LEASE_ID, "other"),
-                ("renew", LEASE_ID, "other"),
-                b"",
-            ),
-        ),
-        "lease_not_active",
-        "lease is not active",
-    ),
-    _refusal_interaction(
-        _request_template(
-            "renew refuses a lease held by another consumer",
-            (EMPTY, queued(README_RECORD_7), leased("consumer-1", 10)),
-            ("POST", lease_path("renew"), {"consumer_id": "other"}),
-            (
-                lambda client: client.renew(LEASE_ID, "other"),
-                ("renew", LEASE_ID, "other"),
-                b"",
-            ),
-        ),
-        "lease_not_yours",
-        "lease belongs to another consumer",
-    ),
-    # ------------------------------------------- POST /leases/{id}/release ---
-    Interaction(
-        description="release ends a lease as idle when both README records are marked",
-        states=(
+        "release ends a lease as idle when both README records are marked",
+        (
             EMPTY,
-            queued(README_RECORD_7, README_RECORD_8),
-            leased("consumer-1", 10),
-            marked("consumer-1", "invoices/eu", "7", "acked"),
-            marked("consumer-1", "invoices/eu", "8", "nacked"),
+            _queued(REC_7, REC_8),
+            _leased(C1),
+            _marked(C1, POCKET, "7", "acked"),
+            _marked(C1, POCKET, "8", "nacked"),
         ),
-        method="POST",
-        path=lease_path("release"),
-        body={"consumer_id": "consumer-1"},
-        status=HTTPStatus.OK,
-        reply={"pocket": "idle", "lease_id": lease_id_matcher()},
-        call=lambda client: client.release(LEASE_ID, "consumer-1"),
-        result=ReleaseResult(PocketFate.IDLE, LeaseId(LEASE_ID)),
-        command=("release", LEASE_ID, "consumer-1"),
-        answer={"pocket": "idle", "lease_id": LEASE_ID},
+        on_lease("release", LEASE_ID, C1),
+        _release_answer("idle"),
     ),
     Interaction(
-        description="release ends a lease as idle when its only record is acked",
-        states=(
-            EMPTY,
-            queued(README_RECORD_7),
-            leased("consumer-1", 10),
-            marked("consumer-1", "invoices/eu", "7", "acked"),
-        ),
-        method="POST",
-        path=lease_path("release"),
-        body={"consumer_id": "consumer-1"},
-        status=HTTPStatus.OK,
-        reply={"pocket": "idle", "lease_id": lease_id_matcher()},
-        call=lambda client: client.release(LEASE_ID, "consumer-1"),
-        result=ReleaseResult(PocketFate.IDLE, LeaseId(LEASE_ID)),
-        command=("release", LEASE_ID, "consumer-1"),
-        answer={"pocket": "idle", "lease_id": LEASE_ID},
+        "release ends a lease as idle when its only record is acked",
+        (*HELD_7, _marked(C1, POCKET, "7", "acked")),
+        on_lease("release", LEASE_ID, C1),
+        _release_answer("idle"),
     ),
     Interaction(
-        description="release ends a lease as queued when a record is unsettled",
-        states=(
-            EMPTY,
-            queued(README_RECORD_7, README_RECORD_8),
-            leased("consumer-1", 10),
-            marked("consumer-1", "invoices/eu", "7", "acked"),
-        ),
-        method="POST",
-        path=lease_path("release"),
-        body={"consumer_id": "consumer-1"},
-        status=HTTPStatus.OK,
-        reply={"pocket": "queued", "lease_id": lease_id_matcher()},
-        call=lambda client: client.release(LEASE_ID, "consumer-1"),
-        result=ReleaseResult(PocketFate.QUEUED, LeaseId(LEASE_ID)),
-        command=("release", LEASE_ID, "consumer-1"),
-        answer={"pocket": "queued", "lease_id": LEASE_ID},
+        "release ends a lease as queued when a record is unsettled",
+        (EMPTY, _queued(REC_7, REC_8), _leased(C1), _marked(C1, POCKET, "7", "acked")),
+        on_lease("release", LEASE_ID, C1),
+        _release_answer("queued"),
     ),
-    _refusal_interaction(
-        _request_template(
-            "release refuses a lease id that was never granted",
-            (EMPTY,),
-            ("POST", f"/leases/{NEVER_GRANTED}/release", {"consumer_id": "other"}),
-            (
-                lambda client: client.release(NEVER_GRANTED, "other"),
-                ("release", NEVER_GRANTED, "other"),
-                b"",
-            ),
-        ),
-        "lease_not_active",
-        "lease is not active",
-    ),
-    _refusal_interaction(
-        _request_template(
-            "release refuses a released lease",
-            (EMPTY, queued(README_RECORD_7), leased("consumer-1", 10), released("consumer-1")),
-            ("POST", lease_path("release"), {"consumer_id": "other"}),
-            (
-                lambda client: client.release(LEASE_ID, "other"),
-                ("release", LEASE_ID, "other"),
-                b"",
-            ),
-        ),
-        "lease_not_active",
-        "lease is not active",
-    ),
-    _refusal_interaction(
-        _request_template(
-            "release refuses a lease held by another consumer",
-            (EMPTY, queued(README_RECORD_7), leased("consumer-1", 10)),
-            ("POST", lease_path("release"), {"consumer_id": "other"}),
-            (
-                lambda client: client.release(LEASE_ID, "other"),
-                ("release", LEASE_ID, "other"),
-                b"",
-            ),
-        ),
-        "lease_not_yours",
-        "lease belongs to another consumer",
-    ),
+    *_control_refusals("release"),
 )
 
 BY_DESCRIPTION: dict[str, Interaction] = {row.description: row for row in INTERACTIONS}
+
+
+# ----------------------------------------------------------- Pact output ---
 
 
 def build_pact(rows: Iterable[Interaction] = INTERACTIONS) -> Pact:
@@ -1111,14 +615,14 @@ def build_pact(rows: Iterable[Interaction] = INTERACTIONS) -> Pact:
                 interaction.given(state_name)
             else:
                 interaction.given(state_name, params)
-        interaction.with_request(row.method, row.path)
-        if row.body is not None:
-            interaction.with_body(row.body, content_type="application/json")
-        interaction.will_respond_with(row.status)
-        if isinstance(row.reply, str):
-            interaction.with_body(row.reply, content_type="text/plain; charset=utf-8")
-        elif row.reply is not None:
-            interaction.with_body(row.reply, content_type="application/json")
+        interaction.with_request(row.request.method, row.request.path)
+        if row.request.body is not None:
+            interaction.with_body(row.request.body, content_type="application/json")
+        interaction.will_respond_with(row.answer.status)
+        if isinstance(row.answer.reply, str):
+            interaction.with_body(row.answer.reply, content_type="text/plain; charset=utf-8")
+        elif row.answer.reply is not None:
+            interaction.with_body(row.answer.reply, content_type="application/json")
     return pact
 
 
