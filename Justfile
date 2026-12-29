@@ -6,8 +6,6 @@ unexport VIRTUAL_ENV
 # Do not let a developer's own default make a plain test run write snapshots.
 unexport INLINE_SNAPSHOT_DEFAULT_FLAGS
 export UV_PROJECT_ENVIRONMENT := justfile_directory() / ".venv"
-# Disable Pact's anonymous telemetry in every recipe, including plain py-test.
-export PACT_DO_NOT_TRACK := "true"
 
 # uv manages Python and the per-worktree .venv; uv.lock is the pin and
 # pyproject.toml is the manifest. Every check runs offline through

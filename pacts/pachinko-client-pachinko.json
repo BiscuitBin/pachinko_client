@@ -4,6 +4,107 @@
   },
   "interactions": [
     {
+      "description": "ack is idempotent when repeated",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        },
+        {
+          "name": "a held record is marked",
+          "params": {
+            "consumer_id": "consumer-1",
+            "mark": "acked",
+            "pocket_key": "invoices/eu",
+            "record_key": "7"
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1",
+            "pocket_key": "invoices/eu",
+            "record_key": "7"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/ack",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/ack$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/ack"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "expires_at": 9
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.expires_at": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "integer"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
       "description": "ack marks a held record",
       "pending": false,
       "providerStates": [
@@ -102,6 +203,545 @@
       "type": "Synchronous/HTTP"
     },
     {
+      "description": "ack refuses a conflicting mark",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "/w==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "8"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        },
+        {
+          "name": "a held record is marked",
+          "params": {
+            "consumer_id": "consumer-1",
+            "mark": "nacked",
+            "pocket_key": "invoices/eu",
+            "record_key": "8"
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1",
+            "pocket_key": "invoices/eu",
+            "record_key": "8"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/ack",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/ack$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/ack"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "mark_conflict",
+            "message": "record is already marked nacked"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 409
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "ack refuses a conflicting record key named in another pocket",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "/w==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "8"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        },
+        {
+          "name": "a held record is marked",
+          "params": {
+            "consumer_id": "consumer-1",
+            "mark": "nacked",
+            "pocket_key": "invoices/eu",
+            "record_key": "8"
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1",
+            "pocket_key": "other-pocket",
+            "record_key": "8"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/ack",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/ack$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/ack"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "record_not_held",
+            "message": "record is not held under this lease"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 404
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "ack refuses a lease held by another consumer",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "other",
+            "pocket_key": "invoices/eu",
+            "record_key": "unknown"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/ack",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/ack$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/ack"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "lease_not_yours",
+            "message": "lease belongs to another consumer"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 403
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "ack refuses a lease id that was never granted",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "other",
+            "pocket_key": "invoices/eu",
+            "record_key": "unknown"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-4000-8000-000000000002/ack"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "lease_not_active",
+            "message": "lease is not active"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 409
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "ack refuses an unknown record in the held pocket",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1",
+            "pocket_key": "invoices/eu",
+            "record_key": "unknown"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/ack",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/ack$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/ack"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "record_not_held",
+            "message": "record is not held under this lease"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 404
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "ack refuses empty pocket and record keys",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1",
+            "pocket_key": "",
+            "record_key": ""
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/ack",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/ack$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/ack"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "record_not_held",
+            "message": "record is not held under this lease"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 404
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
       "description": "healthz answers ok",
       "pending": false,
       "providerStates": [
@@ -123,6 +763,2015 @@
           "Content-Type": [
             "text/plain;charset=utf-8"
           ]
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "lease answers 204 when the consumer has no lease",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/consumers/consumer-1/lease"
+      },
+      "response": {
+        "status": 204
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "lease returns one record of each mark",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "/wA=",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "acked"
+              },
+              {
+                "payload": "",
+                "pocket_key": "invoices/eu",
+                "rank": 2,
+                "record_key": "nacked"
+              },
+              {
+                "payload": "bGF0ZXI=",
+                "pocket_key": "invoices/eu",
+                "rank": 3,
+                "record_key": "unsettled"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "c/1",
+            "limit": 10
+          }
+        },
+        {
+          "name": "a held record is marked",
+          "params": {
+            "consumer_id": "c/1",
+            "mark": "acked",
+            "pocket_key": "invoices/eu",
+            "record_key": "acked"
+          }
+        },
+        {
+          "name": "a held record is marked",
+          "params": {
+            "consumer_id": "c/1",
+            "mark": "nacked",
+            "pocket_key": "invoices/eu",
+            "record_key": "nacked"
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/consumers/c%2F1/lease"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "expires_at": 9,
+            "lease_id": "0197c2f0-0000-7000-8000-000000000001",
+            "pocket_key": "invoices/eu",
+            "records": [
+              {
+                "mark": "acked",
+                "payload": "/wA=",
+                "rank": 1,
+                "record_key": "acked"
+              },
+              {
+                "mark": "nacked",
+                "payload": "",
+                "rank": 2,
+                "record_key": "nacked"
+              },
+              {
+                "mark": "unsettled",
+                "payload": "bGF0ZXI=",
+                "rank": 3,
+                "record_key": "unsettled"
+              }
+            ]
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.expires_at": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "integer"
+                }
+              ]
+            },
+            "$.lease_id": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "lease returns the README's unsettled record",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/consumers/consumer-1/lease"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "expires_at": 9,
+            "lease_id": "0197c2f0-0000-7000-8000-000000000001",
+            "pocket_key": "invoices/eu",
+            "records": [
+              {
+                "mark": "unsettled",
+                "payload": "c2VuZA==",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.expires_at": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "integer"
+                }
+              ]
+            },
+            "$.lease_id": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "nack is idempotent when repeated",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "/w==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "8"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        },
+        {
+          "name": "a held record is marked",
+          "params": {
+            "consumer_id": "consumer-1",
+            "mark": "nacked",
+            "pocket_key": "invoices/eu",
+            "record_key": "8"
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1",
+            "pocket_key": "invoices/eu",
+            "record_key": "8"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/nack",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/nack$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/nack"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "expires_at": 9
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.expires_at": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "integer"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "nack marks a held record",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              },
+              {
+                "payload": "/w==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "8"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1",
+            "pocket_key": "invoices/eu",
+            "record_key": "8"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/nack",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/nack$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/nack"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "expires_at": 9
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.expires_at": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "integer"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "nack refuses a conflicting mark",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        },
+        {
+          "name": "a held record is marked",
+          "params": {
+            "consumer_id": "consumer-1",
+            "mark": "acked",
+            "pocket_key": "invoices/eu",
+            "record_key": "7"
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1",
+            "pocket_key": "invoices/eu",
+            "record_key": "7"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/nack",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/nack$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/nack"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "mark_conflict",
+            "message": "record is already marked acked"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 409
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "nack refuses a conflicting record key named in another pocket",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        },
+        {
+          "name": "a held record is marked",
+          "params": {
+            "consumer_id": "consumer-1",
+            "mark": "acked",
+            "pocket_key": "invoices/eu",
+            "record_key": "7"
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1",
+            "pocket_key": "other-pocket",
+            "record_key": "7"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/nack",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/nack$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/nack"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "record_not_held",
+            "message": "record is not held under this lease"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 404
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "nack refuses a lease held by another consumer",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "/w==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "8"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "other",
+            "pocket_key": "invoices/eu",
+            "record_key": "unknown"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/nack",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/nack$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/nack"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "lease_not_yours",
+            "message": "lease belongs to another consumer"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 403
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "nack refuses a lease id that was never granted",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "other",
+            "pocket_key": "invoices/eu",
+            "record_key": "unknown"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-4000-8000-000000000002/nack"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "lease_not_active",
+            "message": "lease is not active"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 409
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "nack refuses an unknown record in the held pocket",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "/w==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "8"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1",
+            "pocket_key": "invoices/eu",
+            "record_key": "unknown"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/nack",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/nack$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/nack"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "record_not_held",
+            "message": "record is not held under this lease"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 404
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "nack refuses empty pocket and record keys",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "/w==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "8"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1",
+            "pocket_key": "",
+            "record_key": ""
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/nack",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/nack$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/nack"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "record_not_held",
+            "message": "record is not held under this lease"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 404
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "publish adds a new_key to an existing pocket",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "/wA=",
+                "pocket_key": "jobs/é ?/1",
+                "rank": 5,
+                "record_key": "k"
+              }
+            ]
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "payload": "",
+            "rank": 5
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "PUT",
+        "path": "/records/jobs/%C3%A9%20%3F/1/k%252F%3F"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "outcome": "new_key"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "publish creates a record",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "payload": "c2VuZA==",
+            "rank": 1
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "PUT",
+        "path": "/records/invoices/eu/7"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "outcome": "created"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "publish marks a lower rank as stale",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "/wA=",
+                "pocket_key": "jobs/é ?/1",
+                "rank": 5,
+                "record_key": "k"
+              }
+            ]
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "payload": "",
+            "rank": -9223372036854775808
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "PUT",
+        "path": "/records/jobs/%C3%A9%20%3F/1/k"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "outcome": "stale"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "publish refuses a body over max_body_bytes",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty",
+          "params": {
+            "max_body_bytes": 1024
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "payload": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+            "rank": 1
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "PUT",
+        "path": "/records/a/k"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "body_too_large",
+            "message": "request body too large"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 413
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "publish refuses a record key containing a slash",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "payload": "",
+            "rank": 1
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "PUT",
+        "path": "/records/a/b%2Fc"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "bad_request",
+            "message": "invalid record key"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 400
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "publish refuses an equal rank",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              },
+              {
+                "payload": "/w==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "8"
+              }
+            ]
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "payload": "c2VuZCBhZ2Fpbg==",
+            "rank": 1
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "PUT",
+        "path": "/records/invoices/eu/7"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "equal_rank",
+            "message": "record already exists at rank 1"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 409
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "publish supersedes a lower-ranked record",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "/wA=",
+                "pocket_key": "jobs/é ?/1",
+                "rank": 5,
+                "record_key": "k"
+              }
+            ]
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "payload": "/wA=",
+            "rank": 9223372036854775807
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "PUT",
+        "path": "/records/jobs/%C3%A9%20%3F/1/k"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "outcome": "superseded"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "publish-batch publishes the README's two records",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              },
+              {
+                "payload": "/w==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "8"
+              }
+            ]
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/records"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "outcomes": [
+              "created",
+              "new_key"
+            ]
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "publish-batch refuses a body over max_body_bytes",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty",
+          "params": {
+            "max_body_bytes": 1024
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "records": [
+              {
+                "payload": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+                "pocket_key": "a",
+                "rank": 1,
+                "record_key": "k"
+              }
+            ]
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/records"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "body_too_large",
+            "message": "request body too large"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 413
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "publish-batch refuses a dot-dot record key in the second row",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "records": [
+              {
+                "payload": "",
+                "pocket_key": "good",
+                "rank": 1,
+                "record_key": "k"
+              },
+              {
+                "payload": "",
+                "pocket_key": "a",
+                "rank": 1,
+                "record_key": ".."
+              }
+            ]
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/records"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "bad_request",
+            "message": "row 2: invalid record key"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 400
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "publish-batch returns all five outcomes",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "records": [
+              {
+                "payload": "",
+                "pocket_key": "b",
+                "rank": 1,
+                "record_key": "k"
+              },
+              {
+                "payload": "",
+                "pocket_key": "b",
+                "rank": 1,
+                "record_key": "k2"
+              },
+              {
+                "payload": "",
+                "pocket_key": "b",
+                "rank": 9223372036854775807,
+                "record_key": "k"
+              },
+              {
+                "payload": "",
+                "pocket_key": "b",
+                "rank": 1,
+                "record_key": "k"
+              },
+              {
+                "payload": "",
+                "pocket_key": "b",
+                "rank": 1,
+                "record_key": "k2"
+              }
+            ]
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/records"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "outcomes": [
+              "created",
+              "new_key",
+              "superseded",
+              "stale",
+              "equal_rank"
+            ]
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "pull answers no_pocket when the queue is empty",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "limit": 10
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/consumers/consumer-1/pull"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "outcome": "no_pocket"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "pull answers nothing_claimed at limit 0 on an empty queue",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "limit": 0
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/consumers/consumer-1/pull"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "outcome": "nothing_claimed"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "pull answers nothing_claimed at limit 0 with a pocket queued",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "limit": 0
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/consumers/consumer-1/pull"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "outcome": "nothing_claimed"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "pull extends a lease with an empty batch at limit 0",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "limit": 0
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/consumers/consumer-1/pull"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "expires_at": 9,
+            "lease_id": "0197c2f0-0000-7000-8000-000000000001",
+            "outcome": "batch",
+            "pocket_key": "invoices/eu",
+            "records": []
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.expires_at": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "integer"
+                }
+              ]
+            },
+            "$.lease_id": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "pull returns a batch for a consumer id with a slash",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "/wA=",
+                "pocket_key": "a",
+                "rank": 1,
+                "record_key": "k"
+              }
+            ]
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "limit": 10
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/consumers/c%2F1/pull"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "expires_at": 9,
+            "lease_id": "0197c2f0-0000-7000-8000-000000000001",
+            "outcome": "batch",
+            "pocket_key": "a",
+            "records": [
+              {
+                "payload": "/wA=",
+                "rank": 1,
+                "record_key": "k"
+              }
+            ]
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.expires_at": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "integer"
+                }
+              ]
+            },
+            "$.lease_id": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "pull returns a batch of one record",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "limit": 10
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/consumers/consumer-1/pull"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "expires_at": 9,
+            "lease_id": "0197c2f0-0000-7000-8000-000000000001",
+            "outcome": "batch",
+            "pocket_key": "invoices/eu",
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.expires_at": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "integer"
+                }
+              ]
+            },
+            "$.lease_id": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                }
+              ]
+            }
+          }
         },
         "status": 200
       },
@@ -221,6 +2870,1007 @@
           }
         },
         "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "pull returns an empty batch when every record of the pocket is held",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "limit": 10
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/consumers/consumer-1/pull"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "expires_at": 9,
+            "lease_id": "0197c2f0-0000-7000-8000-000000000001",
+            "outcome": "batch",
+            "pocket_key": "invoices/eu",
+            "records": []
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.expires_at": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "integer"
+                }
+              ]
+            },
+            "$.lease_id": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "readyz answers ready",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/readyz"
+      },
+      "response": {
+        "status": 204
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "release ends a lease as idle when both README records are marked",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              },
+              {
+                "payload": "/w==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "8"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        },
+        {
+          "name": "a held record is marked",
+          "params": {
+            "consumer_id": "consumer-1",
+            "mark": "acked",
+            "pocket_key": "invoices/eu",
+            "record_key": "7"
+          }
+        },
+        {
+          "name": "a held record is marked",
+          "params": {
+            "consumer_id": "consumer-1",
+            "mark": "nacked",
+            "pocket_key": "invoices/eu",
+            "record_key": "8"
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/release",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/release$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/release"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "lease_id": "0197c2f0-0000-7000-8000-000000000001",
+            "pocket": "idle"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.lease_id": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "release ends a lease as idle when its only record is acked",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        },
+        {
+          "name": "a held record is marked",
+          "params": {
+            "consumer_id": "consumer-1",
+            "mark": "acked",
+            "pocket_key": "invoices/eu",
+            "record_key": "7"
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/release",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/release$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/release"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "lease_id": "0197c2f0-0000-7000-8000-000000000001",
+            "pocket": "idle"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.lease_id": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "release ends a lease as queued when a record is unsettled",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              },
+              {
+                "payload": "/w==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "8"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        },
+        {
+          "name": "a held record is marked",
+          "params": {
+            "consumer_id": "consumer-1",
+            "mark": "acked",
+            "pocket_key": "invoices/eu",
+            "record_key": "7"
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/release",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/release$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/release"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "lease_id": "0197c2f0-0000-7000-8000-000000000001",
+            "pocket": "queued"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.lease_id": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "release refuses a lease held by another consumer",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "other"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/release",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/release$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/release"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "lease_not_yours",
+            "message": "lease belongs to another consumer"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 403
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "release refuses a lease id that was never granted",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "other"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-4000-8000-000000000002/release"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "lease_not_active",
+            "message": "lease is not active"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 409
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "release refuses a released lease",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        },
+        {
+          "name": "the lease is released",
+          "params": {
+            "consumer_id": "consumer-1"
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/release",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/release$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/release"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "lease_not_active",
+            "message": "lease is not active"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 409
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "renew extends an active lease",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/renew",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/renew$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/renew"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "expires_at": 9
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.expires_at": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "integer"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "renew refuses a lease held by another consumer",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "other"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/renew",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/renew$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/renew"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "lease_not_yours",
+            "message": "lease belongs to another consumer"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 403
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "renew refuses a lease id that was never granted",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "other"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-4000-8000-000000000002/renew"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "lease_not_active",
+            "message": "lease is not active"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 409
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "renew refuses a released lease",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        },
+        {
+          "name": "the lease is released",
+          "params": {
+            "consumer_id": "consumer-1"
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/renew",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/renew$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/renew"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "error": "lease_not_active",
+            "message": "lease is not active"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.message": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 409
       },
       "type": "Synchronous/HTTP"
     }

@@ -107,15 +107,38 @@ def test_tracked_contract_is_up_to_date() -> None:
         "run `just pact`"
     )
     parsed = json.loads(actual)
+    assert len(parsed["interactions"]) == len(INTERACTIONS)
     assert "pactRust" not in parsed["metadata"]
 
 
-async def test_mismatch_control_path_encoding() -> None:
+def test_duplicate_description_is_refused() -> None:
+    """Two rows sharing a description fail instead of silently collapsing in Pact."""
+    row = INTERACTIONS[0]
+    with pytest.raises(ValueError, match="Duplicate interaction description"):
+        render_contract((row, row))
+
+
+def test_every_json_request_fixes_content_type() -> None:
+    """Every row with a JSON request body pins `Content-Type: application/json`."""
+    parsed = json.loads(render_contract())
+    by_description = {item["description"]: item for item in parsed["interactions"]}
+    for row in INTERACTIONS:
+        if row.body is not None:
+            headers = by_description[row.description]["request"].get("headers", {})
+            assert headers.get("Content-Type") == ["application/json"], row.description
+
+
+@pytest.mark.parametrize(
+    "raw_path",
+    [b"/consumers/c/1/pull", b"/consumers/c%2f1/pull"],
+    ids=["unencoded-slash", "lowercase-escape"],
+)
+async def test_mismatch_control_path_encoding(raw_path: bytes) -> None:
     """Changing the raw percent-encoding of a path fails the mock server."""
-    row = BY_DESCRIPTION["pull returns a batch of two records"]
+    row = BY_DESCRIPTION["pull returns a batch for a consumer id with a slash"]
     with build_pact((row,)).serve(raises=False, verbose=False) as server:
         async with httpx2.AsyncClient() as http:
-            url = httpx2.URL(str(server.url)).copy_with(raw_path=b"/consumers/consumer%2D1/pull")
+            url = httpx2.URL(str(server.url)).copy_with(raw_path=raw_path)
             response = await http.post(url, json={"limit": 10})
         assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
         assert not server.matched
@@ -143,6 +166,20 @@ async def test_mismatch_control_lease_action() -> None:
         assert not server.matched
 
 
+async def test_mismatch_control_content_type() -> None:
+    """Sending the same JSON bytes with `text/plain` fails the mock server."""
+    row = BY_DESCRIPTION["pull returns a batch of two records"]
+    with build_pact((row,)).serve(raises=False, verbose=False) as server:
+        async with httpx2.AsyncClient() as http:
+            response = await http.post(
+                f"{server.url}/consumers/consumer-1/pull",
+                content=b'{"limit":10}',
+                headers={"Content-Type": "text/plain"},
+            )
+        assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+        assert not server.matched
+
+
 def test_every_interaction_starts_from_an_empty_queue() -> None:
     """Every interaction resets the queue first so no record leaks between interactions."""
     for row in INTERACTIONS:
@@ -154,9 +191,11 @@ def test_every_interaction_starts_from_an_empty_queue() -> None:
 
 
 def test_provider_states_match_pacts_readme() -> None:
-    """Every provider state and parameter name matches `pacts/README.md`."""
+    """The states and parameter names used match `pacts/README.md` exactly in both directions."""
     documented = _documented_states()
     assert documented
+    used_params: dict[str, set[str]] = {}
+    used_without_optional: set[str] = set()
     for row in INTERACTIONS:
         for name, params in row.states:
             assert name in documented, f"Undocumented state {name!r} in {row.description!r}"
@@ -165,4 +204,21 @@ def test_provider_states_match_pacts_readme() -> None:
             assert required <= keys <= (required | optional), (
                 f"State {name!r} in {row.description!r} has params {sorted(keys)}, "
                 f"expected required {sorted(required)} and optional {sorted(optional)}"
+            )
+            used_params.setdefault(name, set()).update(keys)
+            if optional and not (keys & optional):
+                used_without_optional.add(name)
+
+    assert set(used_params) == set(documented), (
+        f"Unused documented states: {sorted(set(documented) - set(used_params))}"
+    )
+    for name, (required, optional) in documented.items():
+        expected_params = required | optional
+        assert used_params[name] == expected_params, (
+            f"State {name!r} unused documented params: "
+            f"{sorted(expected_params - used_params[name])}"
+        )
+        if optional:
+            assert name in used_without_optional, (
+                f"State {name!r} always passes optional params {sorted(optional)}"
             )
