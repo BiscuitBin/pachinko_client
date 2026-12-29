@@ -19,6 +19,8 @@ import anyio.lowlevel
 import pytest
 import respx2
 
+os.environ["PACT_DO_NOT_TRACK"] = "true"
+
 _ACTUAL_BACKEND_KEY: pytest.StashKey[str] = pytest.StashKey()
 
 EXPECTED_BACKENDS: frozenset[str] = frozenset({"asyncio", "trio"})

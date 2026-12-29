@@ -6,6 +6,8 @@ unexport VIRTUAL_ENV
 # Do not let a developer's own default make a plain test run write snapshots.
 unexport INLINE_SNAPSHOT_DEFAULT_FLAGS
 export UV_PROJECT_ENVIRONMENT := justfile_directory() / ".venv"
+# Disable Pact's anonymous telemetry in every recipe, including plain py-test.
+export PACT_DO_NOT_TRACK := "true"
 
 # uv manages Python and the per-worktree .venv; uv.lock is the pin and
 # pyproject.toml is the manifest. Every check runs offline through
@@ -100,6 +102,10 @@ snapshots *args:
     # pytest exits 1 for every snapshot this rewrites, so the second run gives the verdict.
     uv run --frozen pytest --inline-snapshot=create,fix "$@" || [ "$?" -eq 1 ]
     uv run --frozen pytest --inline-snapshot=disable "$@"
+
+# Rewrite pacts/pachinko-client-pachinko.json from tests/contract.py.
+pact:
+    uv run --frozen python tests/contract.py
 
 # Run the test suite under coverage and enforce the floor in .coveragerc.
 coverage:

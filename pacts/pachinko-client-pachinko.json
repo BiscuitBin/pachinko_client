@@ -1,0 +1,236 @@
+{
+  "consumer": {
+    "name": "pachinko-client"
+  },
+  "interactions": [
+    {
+      "description": "ack marks a held record",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              },
+              {
+                "payload": "/w==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "8"
+              }
+            ]
+          }
+        },
+        {
+          "name": "a consumer holds a lease",
+          "params": {
+            "consumer_id": "consumer-1",
+            "limit": 10
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "consumer_id": "consumer-1",
+            "pocket_key": "invoices/eu",
+            "record_key": "7"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "path": {
+            "expression": "/leases/${lease_id}/ack",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "regex",
+                "regex": "^/leases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/ack$"
+              }
+            ]
+          }
+        },
+        "method": "POST",
+        "path": "/leases/0197c2f0-0000-7000-8000-000000000001/ack"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "expires_at": 9
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.expires_at": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "integer"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "healthz answers ok",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/healthz"
+      },
+      "response": {
+        "body": {
+          "content": "ok",
+          "contentType": "text/plain;charset=utf-8",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "text/plain;charset=utf-8"
+          ]
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "pull returns a batch of two records",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "the queue is empty"
+        },
+        {
+          "name": "records are queued",
+          "params": {
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "7"
+              },
+              {
+                "payload": "/w==",
+                "pocket_key": "invoices/eu",
+                "rank": 1,
+                "record_key": "8"
+              }
+            ]
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "limit": 10
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "POST",
+        "path": "/consumers/consumer-1/pull"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "expires_at": 9,
+            "lease_id": "0197c2f0-0000-7000-8000-000000000001",
+            "outcome": "batch",
+            "pocket_key": "invoices/eu",
+            "records": [
+              {
+                "payload": "c2VuZA==",
+                "rank": 1,
+                "record_key": "7"
+              },
+              {
+                "payload": "/w==",
+                "rank": 1,
+                "record_key": "8"
+              }
+            ]
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.expires_at": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "integer"
+                }
+              ]
+            },
+            "$.lease_id": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    }
+  ],
+  "metadata": {
+    "pactSpecification": {
+      "version": "4.0"
+    }
+  },
+  "provider": {
+    "name": "pachinko"
+  }
+}

@@ -1,0 +1,168 @@
+# Copyright 2026 Steven Cutting
+# SPDX-License-Identifier: Apache-2.0
+"""The Pact contract: every row through the library and the CLI, plus controls."""
+
+import json
+import os
+import re
+from http import HTTPStatus
+from pathlib import Path
+
+import httpx2
+import pytest
+from typer.testing import CliRunner
+
+from contract import (
+    BY_DESCRIPTION,
+    CONTRACT_PATH,
+    INTERACTIONS,
+    Interaction,
+    build_pact,
+    render_contract,
+)
+from pachinko_client import PachinkoClient, ProtocolError
+from pachinko_client.cli import app
+from routes import LEASE_ID
+
+PACTS_README = CONTRACT_PATH.parent / "README.md"
+
+
+def _documented_states() -> dict[str, tuple[frozenset[str], frozenset[str]]]:
+    """Parse `pacts/README.md`'s state table into required and optional parameter names."""
+    text = PACTS_README.read_text(encoding="utf-8")
+    body = text.split("| State | Parameters |", 1)[1].split("\n\n", 1)[0]
+    states: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
+    for line in body.splitlines():
+        if not line.startswith("| `"):
+            continue
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        name = cells[0].strip("`")
+        required: set[str] = set()
+        optional: set[str] = set()
+        for part in cells[1].split(","):
+            found = re.search(r"`([^`]+)`", part)
+            if found is None:
+                continue
+            if "(optional)" in part:
+                optional.add(found.group(1))
+            else:
+                required.add(found.group(1))
+        states[name] = (frozenset(required), frozenset(optional))
+    return states
+
+
+def test_pact_telemetry_is_disabled() -> None:
+    """Pact must never report usage over the network."""
+    assert os.environ.get("PACT_DO_NOT_TRACK") == "true"
+
+
+@pytest.mark.parametrize("row", INTERACTIONS, ids=lambda row: row.description)
+async def test_library_honours_contract_row(row: Interaction) -> None:
+    """Each row's library call matches Pact's mock server on both backends."""
+    with build_pact((row,)).serve(verbose=False) as server:
+        async with PachinkoClient(str(server.url)) as client:
+            if row.error is not None:
+                with pytest.raises(row.error) as caught:
+                    await row.call(client)
+                assert (
+                    caught.value.code,
+                    caught.value.status_code,
+                    caught.value.message,
+                ) == (row.answer["error"], row.answer["status_code"], row.answer["message"])
+            else:
+                assert await row.call(client) == row.result
+
+
+@pytest.mark.parametrize("row", INTERACTIONS, ids=lambda row: row.description)
+def test_cli_honours_contract_row(row: Interaction, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each row's CLI command matches Pact's mock server in process."""
+    monkeypatch.delenv("PACHINKO_BASE_URL", raising=False)
+    with build_pact((row,)).serve(verbose=False) as server:
+        result = CliRunner().invoke(
+            app,
+            row.command,
+            input=row.stdin,
+            prog_name="pachinko-client",
+            env={"PACHINKO_BASE_URL": str(server.url)},
+        )
+
+    assert result.exit_code == row.exit_code, result.output
+    if row.error is not None:
+        assert result.stdout == ""
+        (line,) = result.stderr.splitlines()
+    else:
+        assert result.stderr == ""
+        (line,) = result.stdout.splitlines()
+    assert json.loads(line) == row.answer
+
+
+def test_tracked_contract_is_up_to_date() -> None:
+    """The committed Pact file is byte for byte what the table writes, in any order."""
+    expected = render_contract()
+    assert render_contract(tuple(reversed(INTERACTIONS))) == expected
+    assert CONTRACT_PATH.is_file(), f"Missing {CONTRACT_PATH}: run `just pact`"
+    actual = CONTRACT_PATH.read_text(encoding="utf-8")
+    assert actual == expected, (
+        f"{CONTRACT_PATH.relative_to(Path.cwd())} does not match tests/contract.py: "
+        "run `just pact`"
+    )
+    parsed = json.loads(actual)
+    assert "pactRust" not in parsed["metadata"]
+
+
+async def test_mismatch_control_path_encoding() -> None:
+    """Changing the raw percent-encoding of a path fails the mock server."""
+    row = BY_DESCRIPTION["pull returns a batch of two records"]
+    with build_pact((row,)).serve(raises=False, verbose=False) as server:
+        async with httpx2.AsyncClient() as http:
+            url = httpx2.URL(str(server.url)).copy_with(raw_path=b"/consumers/consumer%2D1/pull")
+            response = await http.post(url, json={"limit": 10})
+        assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+        assert not server.matched
+
+
+async def test_mismatch_control_body() -> None:
+    """Changing a request body field fails the mock server."""
+    row = BY_DESCRIPTION["pull returns a batch of two records"]
+    with build_pact((row,)).serve(raises=False, verbose=False) as server:
+        async with PachinkoClient(str(server.url)) as client:
+            with pytest.raises(ProtocolError) as caught:
+                await client.pull("consumer-1", 11)
+        assert caught.value.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+        assert not server.matched
+
+
+async def test_mismatch_control_lease_action() -> None:
+    """Sending a different lease action fails the lease-path regex matcher."""
+    row = BY_DESCRIPTION["ack marks a held record"]
+    with build_pact((row,)).serve(raises=False, verbose=False) as server:
+        async with PachinkoClient(str(server.url)) as client:
+            with pytest.raises(ProtocolError) as caught:
+                await client.nack(LEASE_ID, "consumer-1", "invoices/eu", "7")
+        assert caught.value.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+        assert not server.matched
+
+
+def test_every_interaction_starts_from_an_empty_queue() -> None:
+    """Every interaction resets the queue first so no record leaks between interactions."""
+    for row in INTERACTIONS:
+        assert row.states, row.description
+        assert row.states[0][0] == "the queue is empty", row.description
+    parsed = json.loads(render_contract())
+    for interaction in parsed["interactions"]:
+        assert interaction["providerStates"][0]["name"] == "the queue is empty"
+
+
+def test_provider_states_match_pacts_readme() -> None:
+    """Every provider state and parameter name matches `pacts/README.md`."""
+    documented = _documented_states()
+    assert documented
+    for row in INTERACTIONS:
+        for name, params in row.states:
+            assert name in documented, f"Undocumented state {name!r} in {row.description!r}"
+            required, optional = documented[name]
+            keys = frozenset(params or {})
+            assert required <= keys <= (required | optional), (
+                f"State {name!r} in {row.description!r} has params {sorted(keys)}, "
+                f"expected required {sorted(required)} and optional {sorted(optional)}"
+            )
