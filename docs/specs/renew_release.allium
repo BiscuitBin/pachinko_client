@@ -2,7 +2,7 @@
 
 -- Renew and release specification (`POST /leases/{lease_id}/renew` and
 -- `POST /leases/{lease_id}/release`) for the `pachinko_client` library and
--- `pachinko-client` CLI (decisions 0018, 0021, and 0023).
+-- `pachinko-client` CLI (decisions 0018, 0021, and 0024).
 
 use "./wire.allium" as wire
 use "./client.allium" as client

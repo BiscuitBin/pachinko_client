@@ -2,7 +2,7 @@
 
 -- Minimal local wire specification for pachinko-client against BiscuitBin/pachinko
 -- branch `claude/bold-curie-w724zk` at commit `896f3351e3d120f485a869c604dccabedc15d270` (upstream
--- `docs/reference/http-api.md` owns the wire; decisions 0018, 0021, and 0023).
+-- `docs/reference/http-api.md` owns the wire; decisions 0018, 0021, and 0024).
 
 ------------------------------------------------------------
 -- Value Types

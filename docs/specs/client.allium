@@ -2,7 +2,7 @@
 
 -- Root behavioural specification for pachinko-client: package version and CLI
 -- version/help surfaces, client lifecycle, shared wire error/refusal mapping,
--- and shared CLI runtime conventions (decisions 0018, 0021, and 0023).
+-- and shared CLI runtime conventions (decisions 0018, 0021, and 0024).
 
 use "./wire.allium" as wire
 
@@ -310,14 +310,14 @@ surface LibrarySurface {
 
     @guarantee ExactPublicLibrarySurface
         -- `pachinko_client.__all__` exports strictly the public library names
-        -- (decisions 0018, 0021, and 0023): `PachinkoClient`, live `Batch` and
+        -- (decisions 0018, 0021, and 0024): `PachinkoClient`, live `Batch` and
         -- `Lease` with `hold()`, `LeaseLostError`, `LeaseReleaseError`, and
         -- all route value and error types. `tach.toml` `expose` lists strictly
         -- the public names `pachinko_client.cli` imports at runtime.
 
     @guarantee StructuredConcurrencyOnAnyio
         -- All async library code uses `anyio` under structured concurrency
-        -- (decisions 0012 and 0023), behaves identically on `asyncio` and
+        -- (decisions 0012 and 0024), behaves identically on `asyncio` and
         -- `trio`, never imports `asyncio` or `trio` directly, spawns no
         -- detached tasks, and never calls `anyio.run` outside
         -- `pachinko_client.cli`. `hold()` in `_lease.py` owns the single

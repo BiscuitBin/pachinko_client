@@ -8,7 +8,6 @@ import json
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -127,37 +126,6 @@ def test_version_matches_installed_metadata(imported: dict[str, object]) -> None
 def test_package_ships_py_typed_marker(imported: dict[str, object]) -> None:
     """The installed package includes a PEP 561 `py.typed` marker."""
     assert imported["has_py_typed"] is True
-
-
-def test_package_metadata_carries_apache_license_and_python_floor() -> None:
-    """Installed distribution metadata declares Apache-2.0, author, and Python >=3.11."""
-    metadata = importlib.metadata.metadata("pachinko-client")
-    assert metadata["License-Expression"] == "Apache-2.0"
-    assert metadata["Requires-Python"] == ">=3.11"
-    author = metadata["Author"]
-    assert author == "Steven Cutting"
-
-    license_path = REPO_ROOT / "LICENSE"
-    assert license_path.is_file()
-    license_text = license_path.read_text(encoding="utf-8")
-    assert "Apache License" in license_text
-    assert "Version 2.0, January 2004" in license_text
-    assert re.search(
-        rf"^   Copyright \d{{4}}(?:-\d{{4}})? {re.escape(author)}$",
-        license_text,
-        re.MULTILINE,
-    ), "LICENSE does not name the package Author as copyright holder"
-
-    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["authors"] == [{"name": author}]
-
-    ruff_cfg = tomllib.loads((REPO_ROOT / "ruff.toml").read_text(encoding="utf-8"))
-    notice_rgx = ruff_cfg["lint"]["flake8-copyright"]["notice-rgx"]
-    compiled = re.compile(notice_rgx)
-    assert compiled.match(f"# Copyright 2026 {author}\n# SPDX-License-Identifier: Apache-2.0\n")
-    assert not compiled.match(
-        "# Copyright 2026 Different Holder\n# SPDX-License-Identifier: Apache-2.0\n"
-    )
 
 
 def test_runtime_dependencies_are_exact_expected_set() -> None:

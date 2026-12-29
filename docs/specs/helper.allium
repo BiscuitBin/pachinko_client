@@ -2,7 +2,7 @@
 
 -- Held-lease structured-concurrency specification (`Batch.hold()` and
 -- `Lease.hold()`) for the `pachinko_client` library (decisions 0018, 0021, and
--- 0023; no CLI helper command).
+-- 0024; no CLI helper command).
 
 use "./wire.allium" as wire
 use "./client.allium" as client

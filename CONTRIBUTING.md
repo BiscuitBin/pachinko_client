@@ -52,7 +52,7 @@ just pact
 
 `just check` regenerates the contract in memory and fails if the tracked file differs, so contract changes always show in the diff ([decision 0022](docs/decisions/0022-committed-pact-contract.md)).
 
-The commit whose wire the specifications describe is recorded in [docs/specs/wire.allium](docs/specs/wire.allium) and [docs/terminology.md](docs/terminology.md), which a test keeps in sync. It moves only with a new decision record that amends the specifications first.
+The commit whose wire the specifications describe is recorded in [docs/specs/wire.allium](docs/specs/wire.allium) and [docs/terminology.md](docs/terminology.md); both files must name the same commit and are changed together, by hand. It moves only with a new decision record that amends the specifications first.
 
 ### Updating snapshots
 
