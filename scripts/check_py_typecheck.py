@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 REQUIRED_ROOT_FILES: tuple[str, ...] = (
     "src/pachinko_client/__init__.py",
     "src/pachinko_client/cli.py",
-    "tests/test_async.py",
+    "tests/test_api.py",
     "scripts/check.py",
 )
 
