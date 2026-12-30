@@ -127,6 +127,9 @@ surface LeaseHoldLibrarySurface {
         -- exception and any renewal or exit-release interrupt are caught
         -- inside the task group and raised after the group has closed, with no
         -- code unpacking exception groups.
+        -- Known limit: a `SystemExit` or `KeyboardInterrupt` that leaves the
+        -- HTTP client already inside a `BaseExceptionGroup`, during a renewal
+        -- or the exit release, leaves `hold()` inside a group.
 
     @guarantee ShieldedStartupAndNoTaskOutlivesBlock
         -- Startup follows decision 0021 Section 3: after
