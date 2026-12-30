@@ -120,12 +120,13 @@ surface LeaseHoldLibrarySurface {
         -- allowed in `src/pachinko_client/` (in `_lease.py`). What leaves the
         -- `async with` block is never an `ExceptionGroup` or
         -- `BaseExceptionGroup` created by `hold()`: `LeaseLostError`,
-        -- `LeaseReleaseError`, a `SystemExit` or `KeyboardInterrupt` from the
-        -- background renewal task, or the caller's own exception — including
-        -- `SystemExit`, `KeyboardInterrupt`, or a caller-raised
-        -- `ExceptionGroup` — leaves unchanged. The body's exception and any
-        -- renewal-task interrupt are caught inside the task group and raised
-        -- after the group has closed, with no code unpacking exception groups.
+        -- `LeaseReleaseError`, a `SystemExit` or `KeyboardInterrupt` from
+        -- background renewal or exit release, or the caller's own exception —
+        -- including `SystemExit`, `KeyboardInterrupt`, `GeneratorExit`, or a
+        -- caller-raised `ExceptionGroup` — leaves unchanged. The body's
+        -- exception and any renewal or exit-release interrupt are caught
+        -- inside the task group and raised after the group has closed, with no
+        -- code unpacking exception groups.
 
     @guarantee ShieldedStartupAndNoTaskOutlivesBlock
         -- Startup follows decision 0021 Section 3: after
@@ -141,11 +142,14 @@ surface LeaseHoldLibrarySurface {
         -- Background renewal compares `expires_at` with the local wall clock,
         -- waiting half the time left until `expires_at`, or renewing at once
         -- if 1 s or less remains. After an attempt, it waits at least 1 s
-        -- before the next cycle. When a wait ends, it looks at `expires_at`
-        -- again: if it has risen, it waits again from the new value without
-        -- needing an early wake-up; if not, it renews. Any integer
-        -- `expires_at` accepted by the decoder is handled without arithmetic
-        -- overflow.
+        -- before the next cycle; this floor never adds more than 1 s if the
+        -- local wall clock steps back. Each wait fixes its wall-clock target
+        -- once and sleeps in steps of at most 30 s, re-reading the wall clock
+        -- after each step so host suspension wakes promptly without shifting
+        -- half-time. When a wait ends, it looks at `expires_at` again: if it
+        -- has risen, it waits again from the new value without needing an
+        -- early wake-up; if not, it renews. Any integer `expires_at` accepted
+        -- by the decoder is handled without arithmetic overflow.
         -- Known clock-skew limits: `expires_at` comes from the service's
         -- clock. A service clock more than one lease lifetime ahead of the
         -- client's loses the lease; one that far behind renews every second,
@@ -193,20 +197,24 @@ surface LeaseHoldLibrarySurface {
         -- produces `LeaseReleaseError(cause=None, timed_out=True)`; any
         -- `Exception` produces `LeaseReleaseError(cause=exc, timed_out=False)`
         -- (naming `type(exc).__name__` in its message, chained `from exc`) and
-        -- leaves `release_result` as `None`.
+        -- leaves `release_result` as `None`. A `SystemExit` or
+        -- `KeyboardInterrupt` during exit release is caught inside the task
+        -- group and raised bare after the group closes, with the same
+        -- precedence as a renewal-task interrupt.
 
     @guarantee ErrorPrecedenceAndNotes
         -- What leaves `async with ...hold():` follows this precedence order:
         -- (1) a `SystemExit` or `KeyboardInterrupt` raised in the background
-        -- renewal task, bare (never wrapped in a `BaseExceptionGroup`), after
-        -- cancelling the body and running the shielded exit release — taking
-        -- precedence over the body's own exception and over outer cancellation
-        -- because the process was asked to stop;
+        -- renewal task or during exit release, bare (never wrapped in a
+        -- `BaseExceptionGroup`), after cancelling the body and running the
+        -- shielded exit release — taking precedence over the body's own
+        -- exception and over outer cancellation because the process was asked
+        -- to stop;
         -- (2) the body's own exception (including `SystemExit`,
-        -- `KeyboardInterrupt`, or an `ExceptionGroup`), unchanged, skipping
-        -- `checkpoint_if_cancelled()` so a late outer cancellation cannot
-        -- replace it, with any `LeaseLostError` and/or `LeaseReleaseError`
-        -- attached via `add_note(...)`;
+        -- `KeyboardInterrupt`, `GeneratorExit`, or an `ExceptionGroup`),
+        -- unchanged, skipping `checkpoint_if_cancelled()` so a late outer
+        -- cancellation cannot replace it, with any `LeaseLostError` and/or
+        -- `LeaseReleaseError` attached via `add_note(...)`;
         -- (3) outer cancellation (during the body, or arriving during shielded
         -- cleanup after normal return or helper cancellation, delivered via
         -- `checkpoint_if_cancelled()`);

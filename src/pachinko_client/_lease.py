@@ -23,7 +23,7 @@ _T = TypeVar("_T")
 _RecordT = TypeVar("_RecordT", wire.PulledRecord, HeldRecord)
 _BgErr: TypeAlias = err.LeaseLostError | SystemExit | KeyboardInterrupt
 _State: TypeAlias = tuple[CancelScope, CancelScope, list[_BgErr], Event]
-_MAX_MS, _MAX_SLEEP = 3_153_600_000_000, 86_400.0  # 100 yr clamp; 1 day sleep chunk.
+_MAX_MS = 3_153_600_000_000  # 100 yr clamp.
 _ENDED = (err.LeaseNotActiveError, err.LeaseNotYoursError)
 _INTERRUPT = (SystemExit, KeyboardInterrupt)
 _FAILURE = (err.LeaseLostError, err.LeaseReleaseError)
@@ -36,6 +36,7 @@ class HoldTiming:
     now: Callable[[], float] = time.time
     sleep: Callable[[float], Awaitable[None]] = anyio.sleep
     min_gap: float = 1.0
+    sleep_step: float = 30.0
     attempt_timeout: float = 10.0
     release_timeout: float = 5.0
     retry_base: float = 1.0
@@ -181,15 +182,14 @@ class _LiveLease(Generic[_RecordT]):
                         except (Exception, *_INTERRUPT) as exc:  # noqa: BLE001 -- raised after.
                             body_error = exc
                 except BaseException as exc:
-                    if isinstance(exc, (anyio.get_cancelled_exc_class(), GeneratorExit)):
+                    if isinstance(exc, anyio.get_cancelled_exc_class()):
                         raise
                     body_error = exc
                 finally:
                     with CancelScope(shield=True):
                         ren.cancel()
                         await ended.wait()
-                        rel = None if self._ended else await self._release_one(client)
-                        failures = [e for e in (*bg_err, rel) if isinstance(e, _FAILURE)]
+                        failures = await self._finish_hold(client, bg_err)
         finally:
             self._set(_renewals=None)
             held.discard(self.lease_id)
@@ -205,6 +205,17 @@ class _LiveLease(Generic[_RecordT]):
                 failures[0].add_note(f"{type(item).__name__}: {item}")
             raise failures[0] from failures[0].cause
 
+    async def _finish_hold(
+        self, client: "PachinkoClient", bg_err: list[_BgErr]
+    ) -> list[err.LeaseLostError | err.LeaseReleaseError]:
+        rel: err.LeaseReleaseError | None = None
+        try:
+            if not self._ended:
+                rel = await self._release_one(client)
+        except _INTERRUPT as exc:
+            bg_err.insert(0, exc)
+        return [e for e in (*bg_err, rel) if isinstance(e, _FAILURE)]
+
     async def _keep_renewing(self, client: "PachinkoClient", state: _State) -> None:
         ren, body, bg_err, ended = state
         t, ear = client._hold_timing, -math.inf  # noqa: SLF001 -- private timing hook.
@@ -213,11 +224,11 @@ class _LiveLease(Generic[_RecordT]):
                 while True:
                     await lowlevel.checkpoint_if_cancelled()
                     seen, left = self.expires_at, _time_left(self.expires_at, now := t.now())
-                    wait = max(0.0 if left <= t.min_gap else left / 2.0, ear - now)
-                    if wait > 0.0:
-                        await t.sleep(min(wait, _MAX_SLEEP))
-                        if wait > _MAX_SLEEP:
-                            continue
+                    rem = max(0.0 if left <= t.min_gap else left / 2.0, min(ear - now, t.min_gap))
+                    due = now + rem
+                    while rem > 0.0:
+                        await t.sleep(step := min(rem, t.sleep_step))
+                        rem = min(rem - step, due - t.now())
                     at = await self._renew_cycle(client, seen)
                     ear = ear if at is None else at + t.min_gap
         except _INTERRUPT as exc:

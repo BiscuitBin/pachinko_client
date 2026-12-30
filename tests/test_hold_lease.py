@@ -3,7 +3,7 @@
 """Live `Batch` and `Lease` methods and `hold()`: cadence, retries, `pull()`, and precedence."""
 
 import dataclasses
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 
 import anyio
@@ -73,13 +73,15 @@ class FakeClock:
         self,
         start: float = NOW,
         *,
-        turns: int = 0,
+        turns: int | None = 0,
+        should_park: Callable[[int], bool] | None = None,
         on_wake: Callable[[int, float], None] | None = None,
         before_wake: Callable[[int], Awaitable[None]] | None = None,
     ) -> None:
-        """Start at `start` seconds and wake `turns` sleeps before parking."""
+        """Start at `start` seconds and wake until `turns` or `should_park` parks."""
         self.current = start
         self.turns = turns
+        self.should_park = should_park
         self.on_wake = on_wake
         self.before_wake = before_wake
         self.delays: list[float] = []
@@ -93,7 +95,12 @@ class FakeClock:
         self.delays.append(delay)
         turn = len(self.delays)
         await anyio.lowlevel.checkpoint()
-        if turn > self.turns:
+        park = (
+            self.should_park(turn)
+            if self.turns is None and self.should_park is not None
+            else turn > (self.turns or 0)
+        )
+        if park:
             await wait_to_be_cancelled()
         if self.before_wake is not None:
             await self.before_wake(turn)
@@ -125,7 +132,11 @@ class Service:
         self.on_renew: Callable[[], None] = lambda: None
         self.renewing = anyio.Event()
         self.sent: list[tuple[str, str]] = []
-        self.clock = FakeClock(self.clock_start, turns=len(self.renews))
+        self.clock = FakeClock(
+            self.clock_start,
+            turns=None,
+            should_park=lambda _turn: not self.renews,
+        )
 
     def mount(self, router: respx2.MockRouter) -> "Service":
         """Attach this scripted service to `router`."""
@@ -201,15 +212,17 @@ class Service:
         min_gap: float = 1.0,
     ) -> HoldTiming:
         """Build a private `HoldTiming` wired to `self.clock`."""
+        # Use a short real timeout only when every call under that limit is scripted to hang.
+        default_attempt = (
+            10.0
+            if HANG not in self.renews
+            else (0.05 if all(step == HANG for step in self.renews) else 0.5)
+        )
         return HoldTiming(
             now=self.clock.now,
             sleep=anyio.sleep if use_real_sleep else self.clock.sleep,
             min_gap=min_gap,
-            attempt_timeout=(
-                (0.05 if HANG in self.renews else 10.0)
-                if attempt_timeout is None
-                else attempt_timeout
-            ),
+            attempt_timeout=default_attempt if attempt_timeout is None else attempt_timeout,
             release_timeout=(
                 (0.05 if self.release == HANG else 5.0)
                 if release_timeout is None
@@ -783,17 +796,19 @@ async def test_live_pull_propagates_request_failures_and_checks_limit(
 async def test_hold_renews_at_half_time_then_releases(
     kind: str, router: respx2.MockRouter
 ) -> None:
-    """Half-remaining cadence with fake clock: 300 s -> 150 s wait, then 150 s wait."""
-    # Start now=1000.0, initial expires_at=1_300_000 (300 s left).
-    # Wait 150.0 -> now=1150.0 -> renew replies 1_450_000 (300 s left).
-    # Wait 150.0 -> now=1300.0 -> renew replies 1_600_000 (300 s left).
-    # Wait 150.0 -> parked (turns=2).
+    """Half-remaining cadence with 30 s sleep steps: 300 s -> 150 s wait, then 150 s wait."""
+    # Start now=1000.0, initial expires_at=1_300_000 (300 s left -> 5x30 s = 150 s).
+    # Renew 1 at now=1150.0 replies 1_450_000 (300 s left -> 5x30 s = 150 s).
+    # Renew 2 at now=1300.0 replies 1_600_000 (300 s left -> next 30 s step parks).
+    renew_times: list[float] = []
     service = Service(renews=[1_450_000, 1_600_000]).mount(router)
+    service.on_renew = lambda: renew_times.append(service.clock.now())
 
     error, held = await service.hold(settle, kind=kind)
 
     assert error is None
-    assert service.clock.delays == [150.0, 150.0, 150.0]
+    assert renew_times == [1_150.0, 1_300.0]
+    assert service.clock.delays == [30.0] * 11
     assert service.actions[1:] == ["renew", "renew", "release"]
     assert held.expires_at == 1_600_000  # noqa: PLR2004 -- last renewal's reply.
     assert held.release_result == RELEASED
@@ -901,7 +916,7 @@ async def test_hold_backoff_doubles_caps_at_16s_and_stops_at_expiry(
     assert type(error) is LeaseLostError
     assert type(error.cause) is TransportError
     assert error.__cause__ is error.cause
-    assert service.clock.delays == [50.0, 1.0, 2.0, 4.0, 8.0, 16.0, 16.0]
+    assert service.clock.delays == [30.0, 20.0, 1.0, 2.0, 4.0, 8.0, 16.0, 16.0]
     assert service.actions == ["pull"] + ["renew"] * 7 + ["release"]
     assert held.release_result == RELEASED
 
@@ -953,21 +968,23 @@ async def test_hold_retry_attempt_timeout_is_capped_by_time_left_and_excludes_lo
 ) -> None:
     """Retry timeout is `min(attempt_timeout, time_left)` and excludes lock wait."""
     # now=1000.0, initial_expires_at=1_002_060 -> wait 1.03 s -> t=1001.03, left=1.03 s.
-    # Attempt 0 fails -> sleeps 1.0 -> t=1002.03, left=0.03 s -> retry hangs and times out
-    # in 0.03 s (not attempt_timeout=5.0 s).
+    # Attempt 0 fails immediately under the 10 s limit -> sleeps 1.0 -> t=1002.03, left=0.03 s.
+    # Retry attempt 1 is scripted to hang and times out in 0.03 s (not attempt_timeout=10.0 s);
+    # exit release uses the production 5 s limit.
     service = Service(
         renews=[httpx2.ConnectError, HANG],
         initial_expires_at=1_002_060,
     ).mount(router)
     service.clock.turns = 5
-    timing = service.timing(attempt_timeout=5.0, release_timeout=0.05)
+    timing = service.timing(attempt_timeout=10.0)
 
-    with anyio.fail_after(1.0):
-        error, _ = await service.hold(stay, timing=timing)
+    with anyio.fail_after(3.0):
+        error, held = await service.hold(stay, timing=timing)
 
     assert type(error) is LeaseLostError
     assert type(error.cause) is TransportTimeoutError
     assert error.cause.__cause__ is None
+    assert held.release_result == RELEASED
 
 
 async def test_hold_lock_wait_does_not_eat_attempt_timeout(router: respx2.MockRouter) -> None:
@@ -1015,8 +1032,9 @@ async def test_hold_lock_wait_does_not_eat_attempt_timeout(router: respx2.MockRo
     clock = FakeClock(NOW, turns=0)
 
     async with PachinkoClient(BASE_URL) as client:
+        # Both a lock wait longer than attempt_timeout and a succeeding renew share this limit.
         client._hold_timing = HoldTiming(  # noqa: SLF001 -- private test seam.
-            now=clock.now, sleep=clock.sleep, attempt_timeout=0.05, release_timeout=0.5
+            now=clock.now, sleep=clock.sleep, attempt_timeout=0.5
         )
         batch = await client.acquire_lease("c", 10)
         assert isinstance(batch, Batch)
@@ -1025,16 +1043,16 @@ async def test_hold_lock_wait_does_not_eat_attempt_timeout(router: respx2.MockRo
             await batch.pull(0)
 
         async def release_lock_later() -> None:
-            await pull_started.wait()
-            # Hold the lock longer than attempt_timeout (0.05 s) before letting renew acquire it.
-            await anyio.sleep(0.08)
+            await anyio.wait_all_tasks_blocked()
+            # Hold the lock longer than attempt_timeout (0.5 s) before letting renew acquire it.
+            await anyio.sleep(0.6)
             finish_pull.set()
 
         async with anyio.create_task_group() as tg:
             tg.start_soon(hold_lock)
             await pull_started.wait()
-            tg.start_soon(release_lock_later)
             async with batch.hold():
+                tg.start_soon(release_lock_later)
                 await renew_done.wait()
         assert batch.expires_at == 1_300_000  # noqa: PLR2004 -- renew succeeded after lock wait.
 
@@ -1051,13 +1069,78 @@ async def test_hold_handles_very_large_expires_at_without_overflow(
 
     assert error is None
     assert held.expires_at == huge
-    assert service.clock.delays == [86_400.0, 86_400.0]
+    assert service.clock.delays == [30.0, 30.0]
     assert service.actions == ["pull", "release"]
 
     # Also prove real anyio.sleep accepts the bounded wait without OverflowError.
     service2 = Service([], initial_expires_at=huge).mount(router)
     error2, _ = await service2.hold(do_nothing, timing=service2.timing(use_real_sleep=True))
     assert error2 is None
+
+
+async def test_hold_caps_min_gap_when_wall_clock_steps_back_two_hours(
+    router: respx2.MockRouter,
+) -> None:
+    """A 2 h wall-clock step back during the 1 s gap never adds more than `min_gap` to a wait."""
+    start = 10_000.0
+    step_back = 7_200.0
+    renew_times: list[float] = []
+    service = Service(
+        renews=[2_802_000, 2_810_000],
+        marks=[2_802_500],
+        initial_expires_at=2_802_000,
+        clock_start=start,
+    ).mount(router)
+    ack_sent = anyio.Event()
+    in_first_sleep = anyio.Event()
+
+    async def before_wake(turn: int) -> None:
+        if turn == 1:
+            in_first_sleep.set()
+            await ack_sent.wait()
+            service.clock.current -= step_back
+
+    service.clock.before_wake = before_wake
+    service.on_renew = lambda: renew_times.append(service.clock.now())
+
+    async def body(held: Live) -> None:
+        assert isinstance(held, Batch)
+        await in_first_sleep.wait()
+        await held.ack(held.records[0])
+        ack_sent.set()
+        await anyio.wait_all_tasks_blocked()
+
+    error, held = await service.hold(body)
+
+    assert error is None
+    assert service.actions == ["pull", "renew", "ack", "renew", "release"]
+    assert service.clock.delays == [1.0, 1.0, 4.0]
+    assert renew_times == [start, start - step_back + 2.0]
+    assert held.expires_at == 2_810_000  # noqa: PLR2004 -- second renew succeeded after step back.
+
+
+async def test_hold_renews_immediately_after_wall_clock_jumps_forward_during_step(
+    router: respx2.MockRouter,
+) -> None:
+    """A wall-clock jump (such as host suspend) wakes renewal right after the current 30 s step."""
+    jump = 3_600.0
+    renew_times: list[float] = []
+    service = Service(renews=[5_000_000]).mount(router)
+
+    def on_wake(turn: int, _delay: float) -> None:
+        if turn == 1:
+            service.clock.current += jump
+
+    service.clock.on_wake = on_wake
+    service.on_renew = lambda: renew_times.append(service.clock.now())
+
+    error, held = await service.hold(settle)
+
+    assert error is None
+    assert service.clock.delays == [30.0, 30.0]
+    assert service.actions == ["pull", "renew", "release"]
+    assert renew_times == [NOW + 30.0 + jump]
+    assert held.expires_at == 5_000_000  # noqa: PLR2004 -- renewed right after suspend jump.
 
 
 async def test_hold_skips_retry_when_lock_wait_pushes_past_expiry(
@@ -1346,7 +1429,7 @@ async def test_failing_sleep_loses_the_lease(router: respx2.MockRouter) -> None:
     async def fail(_delay: float) -> None:
         raise failure
 
-    timing = HoldTiming(now=service.clock.now, sleep=fail, release_timeout=0.05)
+    timing = HoldTiming(now=service.clock.now, sleep=fail)
     error, held = await service.hold(stay, timing=timing)
 
     assert isinstance(error, LeaseLostError)
@@ -1478,8 +1561,9 @@ async def test_exit_release_timeout_includes_wait_for_lock(router: respx2.MockRo
     clock = FakeClock(NOW, turns=0)
 
     async with PachinkoClient(BASE_URL) as client:
+        # Exit release is scripted to hang on the lock and time out; keep production attempt limit.
         client._hold_timing = HoldTiming(  # noqa: SLF001 -- private test seam.
-            now=clock.now, sleep=clock.sleep, release_timeout=0.04
+            now=clock.now, sleep=clock.sleep, release_timeout=0.05
         )
         batch = await client.acquire_lease("c", 10)
         assert isinstance(batch, Batch)
@@ -1707,6 +1791,65 @@ async def test_renewal_interrupt_cancels_body_still_releases_and_leaves_bare(
     assert not isinstance(caught.value, BaseExceptionGroup)
     assert batch.release_result == RELEASED
     assert service.actions == ["pull", "renew", "release"]
+
+
+async def test_async_generator_aclose_inside_hold_releases_and_closes_cleanly(
+    router: respx2.MockRouter,
+) -> None:
+    """Closing an async generator yielded from inside `hold()` releases without a wrapper group."""
+    service = Service([]).mount(router)
+
+    async def stream(batch: Live) -> AsyncGenerator[Live, None]:
+        async with batch.hold() as held:
+            yield held
+
+    async with PachinkoClient(BASE_URL) as client:
+        batch = await service.acquire(client)
+        gen = stream(batch)
+        got = await anext(gen)
+        assert got is batch
+        await gen.aclose()
+
+    assert batch.release_result == RELEASED
+    assert service.actions == ["pull", "release"]
+
+
+@pytest.mark.parametrize("interrupt_cls", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("mode", ["clean", "body_error", "lost_and_body_error", "outer_cancel"])
+async def test_exit_release_interrupt_leaves_bare_with_interrupt_precedence(
+    interrupt_cls: type[BaseException], mode: str, router: respx2.MockRouter
+) -> None:
+    """`KeyboardInterrupt`/`SystemExit` during exit release leaves bare, beating body/cancel."""
+    renews: list[Step] = ["not_ready"] if mode == "lost_and_body_error" else []
+    service = Service(renews=renews, release=interrupt_cls).mount(router)
+
+    async def run(batch: Live, outer: anyio.CancelScope) -> None:
+        async with batch.hold():
+            if mode == "body_error":
+                err_msg = "body"
+                raise KeyError(err_msg)
+            if mode == "lost_and_body_error":
+                try:
+                    await stay(batch)
+                finally:
+                    err_msg = "body"
+                    raise KeyError(err_msg)
+            if mode == "outer_cancel":
+                outer.cancel()
+                await stay(batch)
+
+    async with PachinkoClient(BASE_URL) as client:
+        batch = await service.acquire(client)
+        with anyio.CancelScope() as outer:
+            with pytest.raises(interrupt_cls) as caught:
+                await run(batch, outer)
+            assert not outer.cancelled_caught
+            assert outer.cancel_called is (mode == "outer_cancel")
+
+    assert type(caught.value) is interrupt_cls
+    assert not isinstance(caught.value, BaseExceptionGroup)
+    assert batch.release_result is None
+    assert service.actions[-1] == "release"
 
 
 # -------------------------------------------- startup shielding & double hold ---
