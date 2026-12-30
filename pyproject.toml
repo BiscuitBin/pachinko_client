@@ -41,14 +41,14 @@ Repository = "https://github.com/BiscuitBin/pachinko_client"
 # Exact pins at current stable versions; uv.lock locks all transitives too.
 dev = [
   "alliumpy==3.6.1.post1",
-  "coverage==7.18.0",
+  "coverage==7.18.1",
   "inline-snapshot==0.38.0",
-  "mypy==2.4.1",
+  "mypy==2.5.0",
   "pact-python==4.3.0",
-  "prek==0.6.1",
+  "prek==0.6.2",
   "pytest==9.2.0",
   "respx2==2.0.0",
-  "ruff==0.17.6",
+  "ruff==0.17.8",
   "tach==0.35.3",
   "taplo==0.9.3",
   "trio==0.35.0",

@@ -33,7 +33,7 @@ runs:
     - name: Set up uv
       uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
-        version: '0.13.13'
+        version: '0.14.0'
         python-version: ${{ inputs.python-version }}
         enable-cache: ${{ inputs.cache == 'true' }}
         cache-dependency-glob: uv.lock
@@ -50,7 +50,7 @@ runs:
     - name: Install just
       shell: bash
       run: |
-        uv tool install rust-just==1.59.0
+        uv tool install rust-just==1.60.0
         uv tool dir --bin >> "$GITHUB_PATH"
 
     # Restore prek's cache directory before `just initialize` so hook
