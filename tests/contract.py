@@ -183,7 +183,7 @@ def pull(consumer_id: str, limit: int = 10) -> Request:
         "POST",
         f"/consumers/{_enc(consumer_id)}/pull",
         {"limit": limit},
-        lambda c: c.pull(consumer_id, limit),
+        lambda c: c.acquire_lease(consumer_id, limit),
         ("pull", consumer_id, "--limit", str(limit)),
     )
 
@@ -258,6 +258,7 @@ def _batch_published(*outcomes: str) -> Answer:
 def _batch_answer(
     pocket_key: str,
     *records: PublishRecord,
+    consumer_id: str = C1,
     lease_id: str = LEASE_ID,
     expires_at: int = 9,
 ) -> Answer:
@@ -274,7 +275,7 @@ def _batch_answer(
             "expires_at": match.int(expires_at),
             **base,
         },
-        pc.Batch(pc.LeaseId(lease_id), pocket_key, expires_at, pulled),
+        pc.Batch(pc.LeaseId(lease_id), consumer_id, pocket_key, expires_at, pulled),
         {"lease_id": lease_id, "expires_at": expires_at, **base},
     )
 
@@ -282,6 +283,7 @@ def _batch_answer(
 def _lease_answer(
     pocket_key: str,
     *items: tuple[PublishRecord, str],
+    consumer_id: str = C1,
     lease_id: str = LEASE_ID,
     expires_at: int = 9,
 ) -> Answer:
@@ -297,7 +299,7 @@ def _lease_answer(
             "expires_at": match.int(expires_at),
             **base,
         },
-        pc.Lease(pc.LeaseId(lease_id), pocket_key, expires_at, held),
+        pc.Lease(pc.LeaseId(lease_id), consumer_id, pocket_key, expires_at, held),
         {"lease": {"lease_id": lease_id, "expires_at": expires_at, **base}},
     )
 
@@ -531,7 +533,13 @@ INTERACTIONS: tuple[Interaction, ...] = (
         "pull returns a batch for a consumer id with a slash",
         (EMPTY, _queued(*SLASH_RECS)),
         pull("c/1", 10),
-        _batch_answer("a", *SLASH_RECS, lease_id=SECOND_LEASE_ID, expires_at=SECOND_EXPIRES_AT),
+        _batch_answer(
+            "a",
+            *SLASH_RECS,
+            consumer_id="c/1",
+            lease_id=SECOND_LEASE_ID,
+            expires_at=SECOND_EXPIRES_AT,
+        ),
     ),
     Interaction(
         "pull answers no_pocket when the queue is empty", (EMPTY,), pull(C1, 10), NO_POCKET
@@ -582,6 +590,7 @@ INTERACTIONS: tuple[Interaction, ...] = (
             (MARK_ROWS[0], "unsettled"),
             (MARK_ROWS[1], "acked"),
             (MARK_ROWS[2], "nacked"),
+            consumer_id="c/1",
             lease_id=SECOND_LEASE_ID,
             expires_at=SECOND_EXPIRES_AT,
         ),

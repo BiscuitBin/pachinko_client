@@ -11,12 +11,10 @@ from collections.abc import Callable
 import pytest
 
 from pachinko_client import (
-    DEFAULT_LEASE_HOLD_POLICY,
     DEFAULT_TIMEOUT,
     BadRequestError,
     ClientTimeout,
     InvalidArgumentError,
-    LeaseHoldPolicy,
     LeaseId,
     LeaseLostError,
     LeaseReleaseError,
@@ -155,40 +153,6 @@ def test_client_timeout_checks_every_phase(phase: str, seconds: float) -> None:
     """A phase is a finite, positive number."""
     with pytest.raises(InvalidArgumentError, match=phase):
         ClientTimeout(**{phase: seconds})
-
-
-def test_hold_policy_defaults() -> None:
-    """The defaults of decision 0018, and the two edge values that are allowed."""
-    policy = dataclasses.asdict(DEFAULT_LEASE_HOLD_POLICY)
-    policy.pop("sleep")
-
-    assert policy == {
-        "renew_interval": 30.0,
-        "renew_attempt_timeout": 10.0,
-        "renew_retry_delays": (1.0, 2.0, 4.0, 8.0, 16.0),
-        "release_timeout": 5.0,
-    }
-    assert LeaseHoldPolicy(renew_retry_delays=()).renew_retry_delays == ()
-    assert LeaseHoldPolicy(renew_retry_delays=(0,)).renew_retry_delays == (0,)
-
-
-@pytest.mark.parametrize(
-    "fields",
-    [
-        *(
-            {name: bad}
-            for name in ("renew_interval", "renew_attempt_timeout", "release_timeout")
-            for bad in (*NOT_SECONDS, 0, None)
-        ),
-        *({"renew_retry_delays": (1.0, bad)} for bad in NOT_SECONDS),
-        {"renew_retry_delays": [1.0]},
-        {"sleep": None},
-    ],
-)
-def test_hold_policy_checks_every_field(fields: dict[str, object]) -> None:
-    """A policy that could hang or spin is refused when it is made."""
-    with pytest.raises(InvalidArgumentError):
-        LeaseHoldPolicy(**fields)  # type: ignore[arg-type]
 
 
 def _pickled(error: PachinkoError) -> PachinkoError:

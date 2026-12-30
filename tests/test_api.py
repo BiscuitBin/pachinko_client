@@ -61,7 +61,6 @@ def test_import_pachinko_client_does_not_load_cli_stack(imported: dict[str, obje
 
 
 EXPECTED_PUBLIC_ALL: list[str] = [
-    "DEFAULT_LEASE_HOLD_POLICY",
     "DEFAULT_TIMEOUT",
     "BadRequestError",
     "Batch",
@@ -72,11 +71,9 @@ EXPECTED_PUBLIC_ALL: list[str] = [
     "ClientTimeout",
     "EqualRankError",
     "HealthStatus",
-    "HeldLease",
     "HeldRecord",
     "InvalidArgumentError",
     "Lease",
-    "LeaseHoldPolicy",
     "LeaseId",
     "LeaseLostError",
     "LeaseNotActiveError",

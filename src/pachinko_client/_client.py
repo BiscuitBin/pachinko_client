@@ -4,8 +4,7 @@
 
 import re
 import traceback
-from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from http import HTTPStatus
 from types import TracebackType
@@ -14,7 +13,6 @@ from typing import Self, TypeVar
 import anyio
 import anyio.lowlevel
 import httpx2
-from anyio.abc import TaskGroup
 
 from pachinko_client._errors import (
     REFUSALS,
@@ -28,18 +26,20 @@ from pachinko_client._errors import (
     TransportError,
     TransportTimeoutError,
 )
-from pachinko_client._hold import DEFAULT_LEASE_HOLD_POLICY, HeldLease, LeaseHold, LeaseHoldPolicy
+from pachinko_client._lease import Batch, HoldTiming, Lease, PullResult
 from pachinko_client._wire import (
     DEFAULT_TIMEOUT,
     BatchPublishResult,
     ClientTimeout,
+    DecodedLease,
     HealthStatus,
-    Lease,
     LeaseId,
     MarkResult,
+    NoPocket,
+    NothingClaimed,
     PublishOutcome,
     PublishRecord,
-    PullResult,
+    PulledRecord,
     ReadinessStatus,
     ReleaseResult,
     RenewResult,
@@ -55,8 +55,8 @@ from pachinko_client._wire import (
     encode_path_segment,
     encode_payload,
     record_path,
-    validate_expiry,
     validate_identifier,
+    validate_limit,
     validate_rank,
     validate_seconds,
 )
@@ -76,8 +76,8 @@ class PachinkoClient:
 
     No method retries by itself. After an error that may hide an applied request (a timeout, a
     `TransportError`, a `ProtocolError`, or a `ClientClosedError` in flight) it is safe to repeat
-    any call but two: after `pull`, read `get_lease` first; after `release`, the pocket's fate is
-    lost.
+    any call but two: after `acquire_lease`, read `get_lease` first; after `release`, the pocket's
+    fate is lost.
     """
 
     def __init__(
@@ -108,6 +108,8 @@ class PachinkoClient:
         self._supplied = http_client
         self._http: httpx2.AsyncClient | None = None
         self._closed = False
+        self._hold_timing = HoldTiming()
+        self._held_leases: set[LeaseId] = set()
 
     @property
     def base_url(self) -> str:
@@ -186,19 +188,24 @@ class PachinkoClient:
             raise _protocol_error(response, detail)
         return BatchPublishResult(outcomes)
 
-    async def pull(self, consumer_id: str, limit: int) -> PullResult:
+    async def acquire_lease(self, consumer_id: str, limit: int) -> PullResult:
         """Take up to `limit` records of one pocket under the consumer's lease.
 
         A pull that fails may still have been granted a lease, whose records are not handed out
         again: read `get_lease` before pulling again. `limit=0` only extends an active lease.
         """
-        self._open_http_client()
-        path = f"/consumers/{_consumer_segment(consumer_id)}/pull"
-        try:
-            response = await self._request("POST", path, {"limit": _validate_limit(limit)})
-        except RequestTimeoutError as refusal:
-            raise PullTimeoutError(refusal.message, consumer_id) from refusal
-        return _decode(response, decode_pull)
+        decoded = await self._pull_wire(consumer_id, limit)
+        if isinstance(decoded, DecodedLease):
+            batch = Batch(
+                decoded.lease_id,
+                consumer_id,
+                decoded.pocket_key,
+                decoded.expires_at,
+                decoded.records,
+            )
+            object.__setattr__(batch, "_client", self)
+            return batch
+        return decoded
 
     async def get_lease(self, consumer_id: str) -> Lease | None:
         """Read the consumer's active lease, without extending it."""
@@ -208,7 +215,16 @@ class PachinkoClient:
         if response.status_code == HTTPStatus.NO_CONTENT:
             _require_empty(response)
             return None
-        return _decode(response, decode_lease)
+        decoded = _decode(response, decode_lease)
+        lease = Lease(
+            decoded.lease_id,
+            consumer_id,
+            decoded.pocket_key,
+            decoded.expires_at,
+            decoded.records,
+        )
+        object.__setattr__(lease, "_client", self)
+        return lease
 
     async def ack(
         self, lease_id: LeaseId | str, consumer_id: str, pocket_key: str, record_key: str
@@ -244,39 +260,34 @@ class PachinkoClient:
 
         return await self._on_lease("release", lease_id, consumer_id, decode_this_release)
 
-    @asynccontextmanager
-    async def hold_lease(
+    async def _pull_wire(
         self,
-        lease_id: LeaseId | str,
         consumer_id: str,
-        *,
-        task_group: TaskGroup,
-        initial_expires_at: int | None = None,
-        policy: LeaseHoldPolicy = DEFAULT_LEASE_HOLD_POLICY,
-    ) -> AsyncIterator[HeldLease]:
-        """Keep a lease renewed for as long as the block runs, then release it.
-
-        If renewal fails for good the block is cancelled and `LeaseLostError` is raised. Do not
-        release the lease inside the block.
-
-        Args:
-            lease_id: The active lease, from `pull` or `get_lease`.
-            consumer_id: The consumer it was granted to.
-            task_group: The caller's enclosing task group, which runs the renewals.
-            initial_expires_at: What `expires_at` reads until the first renewal.
-            policy: When to renew, how to retry, and how long the release may take.
-        """
+        limit: int,
+        expected: tuple[LeaseId, str] | None = None,
+    ) -> DecodedLease[PulledRecord] | NoPocket | NothingClaimed:
         self._open_http_client()
-        hold = LeaseHold(
-            self,
-            coerce_lease_id(lease_id),
-            validate_identifier(consumer_id, "consumer_id"),
-            checked(policy, LeaseHoldPolicy, "policy"),
-        )
-        if initial_expires_at is not None:
-            hold.expires_at = validate_expiry(initial_expires_at, "initial_expires_at")
-        async with hold.renewed_in(task_group) as held:
-            yield held
+        path = f"/consumers/{_consumer_segment(consumer_id)}/pull"
+        try:
+            response = await self._request("POST", path, {"limit": validate_limit(limit)})
+        except RequestTimeoutError as refusal:
+            raise PullTimeoutError(refusal.message, consumer_id) from refusal
+
+        def decode_checked(
+            reply: dict[str, object],
+        ) -> DecodedLease[PulledRecord] | NoPocket | NothingClaimed:
+            result = decode_pull(reply)
+            if (
+                expected is not None
+                and isinstance(result, DecodedLease)
+                and result.lease_id == expected[0]
+                and result.pocket_key != expected[1]
+            ):
+                msg = f"lease {result.lease_id} answered pocket {result.pocket_key!r}"
+                raise ValueError(msg)
+            return result
+
+        return _decode(response, decode_checked)
 
     async def _on_lease(
         self,
@@ -376,19 +387,6 @@ def _normalize_base_url(raw: str) -> str:
 
 def _consumer_segment(consumer_id: str) -> str:
     return encode_path_segment(validate_identifier(consumer_id, "consumer_id"))
-
-
-def _validate_limit(value: int) -> int:
-    limit = checked(value, int, "limit")
-    if limit < 0:
-        msg = "limit must not be negative."
-        raise InvalidArgumentError(msg)
-    try:
-        str(limit)
-    except ValueError as exc:
-        msg = "limit has too many digits to send."
-        raise InvalidArgumentError(msg) from exc
-    return limit
 
 
 def _batch_rows(records: object) -> list[dict[str, object]]:

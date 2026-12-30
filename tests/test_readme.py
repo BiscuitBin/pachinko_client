@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The README's examples run against Pact's mock server, and its CLI tables match the CLI."""
 
+import dataclasses
 import os
 import re
 import subprocess
@@ -10,15 +11,24 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import typer.main
+from pact import match
 from typer.core import TyperGroup
 
-from contract import BY_DESCRIPTION, build_pact
+from contract import BY_DESCRIPTION, Interaction, build_pact
 from pachinko_client import RefusalError
 from pachinko_client.cli import ERROR_EXIT_CODES, ERROR_NAMES, app
 
 README = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
 DOCUMENTED_URL = "http://127.0.0.1:8080"
 SCRIPTS = Path(sys.executable).parent
+FAR_FUTURE_EXPIRES_AT = 4_102_444_800_000  # 2100-01-01T00:00:00Z in ms.
+
+
+def with_far_future_expiry(row: Interaction) -> Interaction:
+    """Return a copy of `row` whose reply carries an expiry far in the future."""
+    assert isinstance(row.answer.reply, dict)
+    reply = {**row.answer.reply, "expires_at": match.int(FAR_FUTURE_EXPIRES_AT)}
+    return dataclasses.replace(row, answer=dataclasses.replace(row.answer, reply=reply))
 
 
 def example(language: str, containing: str) -> str:
@@ -63,21 +73,22 @@ def test_publish_example_runs() -> None:
 def test_consume_example_runs() -> None:
     """The consume example pulls two records and settles both while holding the lease."""
     rows = (
-        BY_DESCRIPTION["pull returns a batch of two records"],
+        with_far_future_expiry(BY_DESCRIPTION["pull returns a batch of two records"]),
         BY_DESCRIPTION["ack marks a held record"],
         BY_DESCRIPTION["nack marks a held record"],
         BY_DESCRIPTION["release ends a lease as idle when both README records are marked"],
     )
     with build_pact(rows).serve(verbose=False) as server:
-        printed = run([sys.executable, "-c"], example("python", "hold_lease"), str(server.url))
+        printed = run([sys.executable, "-c"], example("python", "acquire_lease"), str(server.url))
     assert printed == "idle\n"
 
 
 def test_recovery_example_finds_the_lost_batch() -> None:
-    """The recovery example finds the records of a pull whose answer was lost."""
+    """The recovery example reads, holds, acks, and releases a recovered lease."""
     rows = (
-        BY_DESCRIPTION["lease returns the README's unsettled record"],
-        BY_DESCRIPTION["renew extends an active lease"],
+        with_far_future_expiry(BY_DESCRIPTION["lease returns the README's unsettled record"]),
+        BY_DESCRIPTION["ack marks a held record"],
+        BY_DESCRIPTION["release ends a lease as idle when its only record is acked"],
     )
     code = example("python", "get_lease")
     with build_pact(rows).serve(verbose=False) as server:

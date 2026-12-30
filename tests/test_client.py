@@ -339,7 +339,7 @@ async def test_closing_during_a_request_reads_as_closed(
 
     async with client:
         with pytest.raises(ClientClosedError) as caught:
-            await client.pull("c", 1)
+            await client.acquire_lease("c", 1)
 
     assert caught.value.__cause__ is raised
 

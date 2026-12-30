@@ -52,7 +52,7 @@ Upstream reserves bare **Outcome** for a specification trigger-chain unit while 
 | **Pocket key** | The string naming a pocket (on single `PUT`, every path segment but the last, split on literal `/` and each percent-encoded; JSON field `pocket_key` on batch publish, pull batches, lease reads, ack, and nack). |
 | **Record key** | The string naming a record within a pocket (the last, percent-encoded path segment on single `PUT`; JSON field `record_key` on batch publish, pull batches, lease reads, ack, and nack). |
 | **Batch publish outcome** | One per-row entry returned by `POST /records` (`BatchPublishOutcome` in Python): `created`, `new_key`, `superseded`, `stale`, or `equal_rank`. Extends upstream's four-value **Publish outcome** with `equal_rank`, which single `PUT` refuses with 409 `equal_rank`. |
-| **Pull result** | The discriminated data reply of `POST /consumers/{consumer_id}/pull` (`PullResult` in Python): a `Batch` (wire `"outcome": "batch"`), `NoPocket` (wire `"outcome": "no_pocket"`), or `NothingClaimed` (wire `"outcome": "nothing_claimed"`, a pull at `limit` 0 with no active lease). Avoids bare **Outcome**. |
+| **Pull result** | The discriminated data reply of `POST /consumers/{consumer_id}/pull` (`PullResult` from `PachinkoClient.acquire_lease`): a live `Batch` (wire `"outcome": "batch"`), `NoPocket` (wire `"outcome": "no_pocket"`), or `NothingClaimed` (wire `"outcome": "nothing_claimed"`, a pull at `limit` 0 with no active lease). Like `Lease` from `PachinkoClient.get_lease`, a returned `Batch` is bound to the client and provides `ack`, `nack`, `pull`, `renew`, `release`, and `hold()` ([decision 0024](decisions/0024-live-leases-and-hold.md)). Avoids bare **Outcome**. |
 
 ## Words to avoid
 

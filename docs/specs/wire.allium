@@ -2,7 +2,7 @@
 
 -- Minimal local wire specification for pachinko-client against BiscuitBin/pachinko
 -- branch `claude/bold-curie-w724zk` at commit `896f3351e3d120f485a869c604dccabedc15d270` (upstream
--- `docs/reference/http-api.md` owns the wire; decisions 0018 and 0021).
+-- `docs/reference/http-api.md` owns the wire; decisions 0018, 0021, and 0024).
 
 ------------------------------------------------------------
 -- Value Types
@@ -72,8 +72,7 @@ value ExceptionCause {
 ------------------------------------------------------------
 
 -- Public payload base64 codec (`pachinko_client.encode_payload` and
--- `pachinko_client.decode_payload`, exported from ticket 03 and imported by
--- `pachinko_client.cli` in tickets 05 and 08).
+-- `pachinko_client.decode_payload`), also imported by `pachinko_client.cli`.
 contract PayloadCodec {
     encode_payload: (payload: PayloadBytes) -> String
     decode_payload: (encoded: String) -> PayloadBytes
@@ -90,10 +89,9 @@ contract PayloadCodec {
         -- `ProtocolError`.
 }
 
--- Internal shared wire codecs owned by ticket 03 and reused across library
--- route and helper slices (tickets 04-09) without duplication. These codecs
--- are internal to the library (not exported in `pachinko_client.__all__` and
--- not imported by the CLI; only `PayloadCodec` is public).
+-- Internal shared wire codecs reused across library routes and live leases
+-- without duplication (not exported in `pachinko_client.__all__` and not
+-- imported by the CLI; only `PayloadCodec` is public).
 contract WireCodecs {
     encode_path_segment: (segment: String) -> String
     validate_identifier: (identifier: String, field: String, allow_empty: Boolean) -> String
@@ -163,8 +161,8 @@ enum WireRefusalCode {
 ------------------------------------------------------------
 
 -- Modelling-only representation of an arbitrary non-`httpx2` Python `Exception`
--- raised by a caller-supplied transport, response hook, or custom
--- `policy.sleep` (not a `pachinko_client` public export).
+-- raised by a caller-supplied transport or response hook (not a
+-- `pachinko_client` public export).
 entity ForeignException {
     type_name: String
     detail: String
@@ -185,8 +183,8 @@ entity ForeignException {
 --         `TooManyRowsError`, `PayloadTooLargeError`, `BodyTooLargeError`,
 --         `NotReadyError`, `RequestTimeoutError`
 --         - `PullTimeoutError` (subclass of `RequestTimeoutError`, adds `consumer_id`)
---     - `LeaseLostError` (declared in `helper.allium`, ticket 09)
---     - `LeaseReleaseError` (declared in `helper.allium`, ticket 09)
+--     - `LeaseLostError` (declared below)
+--     - `LeaseReleaseError` (declared below)
 entity PachinkoError {
     detail: String
     kind: ClientClosedError | InvalidArgumentError | TransportError
@@ -200,7 +198,7 @@ variant InvalidArgumentError : PachinkoError {}
 variant TransportError : PachinkoError {}
 
 -- Subclass of `TransportError` in Python (client transport timeout, or
--- `renew_attempt_timeout` expiry in `hold_lease`).
+-- per-attempt renewal timeout in `hold()`).
 variant TransportTimeoutError : PachinkoError {}
 
 -- Fail-closed protocol error (`ProtocolError`, direct subclass of
@@ -217,8 +215,8 @@ variant ProtocolError : PachinkoError {
         | invalid_2xx_json | missing_required_field | wrong_json_field_type
         | unknown_enum_literal | non_empty_204_body | invalid_healthz_body
         | empty_200_lease_body | invalid_response_lease_id
-        | mismatched_release_lease_id | invalid_response_payload
-        | invalid_response_rank | negative_expires_at
+        | mismatched_release_lease_id | mismatched_pull_pocket_key
+        | invalid_response_payload | invalid_response_rank | negative_expires_at
         | batch_publish_outcome_count_mismatch
 }
 
@@ -351,9 +349,39 @@ variant NotReadyError : RefusalError {}
 variant RequestTimeoutError : RefusalError {}
 
 -- Subclass of `RequestTimeoutError` in Python; raised on `408 request_timeout`
--- from `pull` and carries `consumer_id` to signal recover-first semantics.
+-- from `acquire_lease` or a live `pull` and carries `consumer_id` to signal
+-- recover-first semantics.
 variant PullTimeoutError : RefusalError {
     consumer_id: String
+}
+
+-- Raised when background renewal in `hold()` fails for good or when a live
+-- `pull()` shows the lease has ended (`LeaseLostError`, direct subclass of
+-- `PachinkoError`). The message names `type(cause).__name__`; `cause` carries
+-- the original `Exception` instance, chained via `raise ... from cause`.
+entity LeaseLostError {
+    lease_id: LeaseId
+    consumer_id: String
+    cause: ExceptionCause
+}
+
+-- Raised when `hold()`'s exit release fails or exceeds its 5 s bound
+-- (`LeaseReleaseError`, direct subclass of `PachinkoError`). When `timed_out`
+-- is false, the message names `type(cause).__name__` and `cause` carries the
+-- original `Exception` instance, chained via `raise ... from cause`.
+entity LeaseReleaseError {
+    lease_id: LeaseId
+    consumer_id: String
+    cause: ExceptionCause?
+    timed_out: Boolean
+
+    invariant TimedOutHasNoCause {
+        timed_out implies cause = null
+    }
+
+    invariant NonTimeoutHasCause {
+        not timed_out implies cause != null
+    }
 }
 
 ------------------------------------------------------------

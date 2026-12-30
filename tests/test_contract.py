@@ -196,7 +196,7 @@ async def test_mismatch_control_body() -> None:
     with build_pact((row,)).serve(raises=False, verbose=False) as server:
         async with PachinkoClient(str(server.url)) as client:
             with pytest.raises(ProtocolError) as caught:
-                await client.pull("consumer-1", 11)
+                await client.acquire_lease("consumer-1", 11)
         assert caught.value.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
         assert not server.matched
 

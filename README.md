@@ -4,7 +4,7 @@
 
 ## What it does
 
-A publisher puts records into pockets, and a consumer works through one pocket at a time under a lease. The library and the CLI cover every route of the service: `healthz`, `readyz`, single and batch publish, pull, the lease read, ack, nack, renew, and release. The library also holds a lease for you: `hold_lease` renews it in the background and releases it at the end.
+A publisher puts records into pockets, and a consumer works through one pocket at a time under a lease. The library and the CLI cover every route of the service: `healthz`, `readyz`, single and batch publish, pull, the lease read, ack, nack, renew, and release. In the library, `Batch` and `Lease` are live objects whose `hold()` renews the lease in the background and releases it at the end.
 
 Early development: nothing is published to a package index yet, and names may still change.
 
@@ -70,33 +70,30 @@ from pachinko_client import Batch, PachinkoClient
 
 async def main() -> None:
     async with PachinkoClient("http://127.0.0.1:8080") as client:
-        batch = await client.pull("consumer-1", limit=10)
+        batch = await client.acquire_lease("consumer-1", limit=10)
         if not isinstance(batch, Batch):
             return  # NoPocket: nothing is queued.
-        async with (
-            anyio.create_task_group() as task_group,
-            client.hold_lease(batch.lease_id, "consumer-1", task_group=task_group) as held,
-        ):
+        async with batch.hold():
             for record in batch.records:
-                settle = client.ack if record.payload == b"send" else client.nack
-                await settle(held.lease_id, held.consumer_id, batch.pocket_key, record.record_key)
-        print(held.release_result.pocket)
+                settle = batch.ack if record.payload == b"send" else batch.nack
+                await settle(record)
+        print(batch.release_result.pocket)
 
 
 anyio.run(main)
 ```
 
 - **Marks:** an ack or a nack is only a mark until the lease ends. Then an acked record is gone, a nacked one is a dead letter, and an unsettled one is queued again.
-- **A lost lease:** if renewal fails for good, `hold_lease` cancels its block and raises `LeaseLostError`; if the release fails, it raises `LeaseReleaseError`.
+- **A lost lease:** if renewal fails for good, `hold()` cancels its block and raises `LeaseLostError`; if the release fails, it raises `LeaseReleaseError`.
 
 ### Recover a lost batch
 
-A pull that fails with a timeout, a transport error, or a protocol error may still have granted a lease, and its records are not handed out again. Read the lease before you pull again, and renew it first, because reading does not extend it:
+A pull that fails with a timeout, a transport error, or a protocol error may still have granted a lease, and its records are not handed out again. Read the lease before you pull again and hold it like a batch:
 
 ```python
 import anyio
 
-from pachinko_client import LeaseNotActiveError, PachinkoClient
+from pachinko_client import Mark, PachinkoClient
 
 
 async def main() -> None:
@@ -104,12 +101,11 @@ async def main() -> None:
         lease = await client.get_lease("consumer-1")
         if lease is None:
             return  # The pull granted nothing: pull again.
-        try:
-            await client.renew(lease.lease_id, "consumer-1")
-        except LeaseNotActiveError:
-            return  # The lease lapsed, and its records are queued again: pull again.
-        for record in lease.records:
-            print(record.record_key, record.mark)
+        async with lease.hold():
+            for record in lease.records:
+                print(record.record_key, record.mark)
+                if record.mark is Mark.UNSETTLED:
+                    await lease.ack(record)
 
 
 anyio.run(main)
@@ -117,8 +113,8 @@ anyio.run(main)
 
 ### Errors and retries
 
-- **Errors:** every error is a `PachinkoError`. Each refusal by the service has its own class with `code`, `status_code`, and `message`. An error raised inside your task group arrives wrapped in an `ExceptionGroup`, as `anyio` does with every error there.
-- **Retries:** nothing but the renewals inside `hold_lease` is ever retried for you.
+- **Errors:** every error is a `PachinkoError`. Each refusal by the service has its own class with `code`, `status_code`, and `message`. `hold()` raises `LeaseLostError`, `LeaseReleaseError`, or your own exception directly, never wrapped in a task group it made.
+- **Retries:** nothing but the renewals inside `hold()` is ever retried for you.
 
 ## Use the CLI
 
@@ -192,6 +188,10 @@ Shared options go before the command: `--base-url URL` (or `PACHINKO_BASE_URL`),
 - The service no longer sends `too_many_rows`, `payload_too_large`, `not_ready`, or `request_timeout`. The client still understands them.
 - A body far over the service's `--max-body-bytes` can end in a transport error instead of `body_too_large`: the service closes the connection on an upload it stops reading, and the refusal can be lost with it.
 - No route shows superseded records or dead letters, so the client cannot either.
+- `expires_at` comes from the service's clock, and `hold()` compares it with the local wall clock. A service clock more than one lease lifetime ahead of the client's loses the lease; one that far behind renews every second, without retries.
+- `pull()` on a live `Batch` or `Lease` knows only the leases that this client is holding via `hold()`. One held by another client or process, or one that is not inside `hold()`, can be released by mistake after a lapse.
+- `hold()` is built for leases much longer than its own timeouts, such as the service's 300 s default. A renewal waits for a `pull()` in flight on the same object, and its first attempt may take 10 s. So a lease can lapse before `hold()` notices if it is under about 70 s and a pull stalls, if it is under about 20 s and a renewal stalls, or if there is no read timeout.
+- If a call on a live `Batch` or `Lease` shows that the lease has ended, its renewals stop, whichever task made the call. If you catch that error, `hold()` raises nothing more and `release_result` stays `None`.
 
 ## Development
 

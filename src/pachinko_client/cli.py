@@ -381,13 +381,18 @@ def pull(
     """
 
     async def ask(client: PachinkoClient) -> Answer:
-        result = await client.pull(consumer_id, limit)
+        result = await client.acquire_lease(consumer_id, limit)
         if isinstance(result, NoPocket):
             return {"outcome": "no_pocket"}, NO_POCKET
         if isinstance(result, NothingClaimed):
             return {"outcome": "nothing_claimed"}, NOTHING_CLAIMED
-        batch = {**asdict(result), "lease_id": result.lease_id.value}
-        return {"outcome": "batch", **batch}, OK
+        return {
+            "outcome": "batch",
+            "lease_id": result.lease_id.value,
+            "pocket_key": result.pocket_key,
+            "expires_at": result.expires_at,
+            "records": [asdict(record) for record in result.records],
+        }, OK
 
     _run(ctx, ask)
 
@@ -400,7 +405,14 @@ def lease(ctx: typer.Context, consumer_id: ConsumerId) -> None:
         held = await client.get_lease(consumer_id)
         if held is None:
             return {"lease": None}, NO_LEASE
-        return {"lease": {**asdict(held), "lease_id": held.lease_id.value}}, OK
+        return {
+            "lease": {
+                "lease_id": held.lease_id.value,
+                "pocket_key": held.pocket_key,
+                "expires_at": held.expires_at,
+                "records": [asdict(record) for record in held.records],
+            }
+        }, OK
 
     _run(ctx, ask)
 

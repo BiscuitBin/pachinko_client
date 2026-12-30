@@ -2,7 +2,7 @@
 
 -- Renew and release specification (`POST /leases/{lease_id}/renew` and
 -- `POST /leases/{lease_id}/release`) for the `pachinko_client` library and
--- `pachinko-client` CLI (decisions 0018 and 0021).
+-- `pachinko-client` CLI (decisions 0018, 0021, and 0024).
 
 use "./wire.allium" as wire
 use "./client.allium" as client
@@ -12,7 +12,7 @@ use "./client.allium" as client
 ------------------------------------------------------------
 
 -- Whether a released pocket still has queued or deferred records (`queued`) or
--- goes idle (`idle`) (`PocketFate` in `pachinko_client`, ticket 07).
+-- goes idle (`idle`) (`PocketFate` in `pachinko_client`).
 enum PocketFate {
     queued | idle
 }
@@ -21,10 +21,10 @@ enum PocketFate {
 -- Entities
 ------------------------------------------------------------
 
--- Return type of `PachinkoClient.renew` (`RenewResult`, ticket 07; kept
--- distinct from `MarkResult`). `expires_at` is milliseconds since the Unix
--- epoch on the service's anchored monotonic clock (upstream decision 0026; not
--- comparable with local wall time).
+-- Return type of `PachinkoClient.renew` and live `renew` on `Batch` and
+-- `Lease` (`RenewResult`; kept distinct from `MarkResult`). `expires_at` is
+-- milliseconds since the Unix epoch on the service's clock; `hold()` compares
+-- it with the local wall clock within its documented clock-skew limits.
 entity RenewResult {
     expires_at: Integer
 
@@ -33,9 +33,10 @@ entity RenewResult {
     }
 }
 
--- Return type of `PachinkoClient.release` (`ReleaseResult`, ticket 07; also
--- exposed on `helper/HeldLease.release_result` in ticket 09). Wire
--- replies carry both `pocket` and the ended `lease_id`.
+-- Return type of `PachinkoClient.release` and live `release` on `Batch` and
+-- `Lease` (`ReleaseResult`; also exposed on `Batch.release_result` and
+-- `Lease.release_result`). Wire replies carry both `pocket` and the ended
+-- `lease_id`.
 entity ReleaseResult {
     pocket: PocketFate
     lease_id: wire/LeaseId
@@ -117,7 +118,7 @@ surface RenewReleaseLibrarySurface {
         -- JSON fails closed with `ProtocolError`. Retrying after `408` or
         -- transport failure is safe because `renew` is fenced to `lease_id`
         -- (never retried automatically by `renew` itself; bounded retry lives
-        -- only in `hold_lease`). A late renew applied before the service
+        -- only in `hold()`). A late renew applied before the service
         -- sweeps the lapse succeeds.
 
     @guarantee ReleaseWireContract

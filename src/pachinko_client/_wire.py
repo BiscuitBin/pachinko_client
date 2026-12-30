@@ -12,7 +12,7 @@ import re
 import sys
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Literal, NoReturn, TypeAlias, TypeVar
+from typing import Generic, Literal, NoReturn, TypeVar
 from urllib.parse import quote
 
 from pachinko_client._errors import InvalidArgumentError
@@ -63,6 +63,20 @@ def validate_expiry(value: object, name: str = "expires_at") -> int:
         msg = f"{name} must not be negative."
         raise InvalidArgumentError(msg)
     return expires_at
+
+
+def validate_limit(value: object) -> int:
+    """Return a non-negative pull limit that JSON can serialize."""
+    limit = checked(value, int, "limit")
+    if limit < 0:
+        msg = "limit must not be negative."
+        raise InvalidArgumentError(msg)
+    try:
+        str(limit)
+    except ValueError as exc:
+        msg = "limit has too many digits to send."
+        raise InvalidArgumentError(msg) from exc
+    return limit
 
 
 def validate_seconds(value: object, name: str, *, allow_zero: bool = False) -> None:
@@ -227,20 +241,6 @@ class PulledRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class Batch:
-    """Records handed out under a lease, oldest first.
-
-    `expires_at` is in milliseconds since the Unix epoch on the service's clock, here and on every
-    other result; do not compare it with the local clock.
-    """
-
-    lease_id: LeaseId
-    pocket_key: str
-    expires_at: int
-    records: tuple[PulledRecord, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class NoPocket:
     """A pull found no queued pocket."""
 
@@ -248,9 +248,6 @@ class NoPocket:
 @dataclass(frozen=True, slots=True)
 class NothingClaimed:
     """A pull with `limit=0` found no active lease, and claimed none."""
-
-
-PullResult: TypeAlias = Batch | NoPocket | NothingClaimed
 
 
 class Mark(StrEnum):
@@ -271,26 +268,37 @@ class HeldRecord:
     mark: Mark
 
 
+_RecordT = TypeVar("_RecordT", PulledRecord, HeldRecord)
+
+
 @dataclass(frozen=True, slots=True)
-class Lease:
-    """A consumer's active lease and every record it holds."""
+class DecodedLease(Generic[_RecordT]):
+    """Checked lease fields decoded from a pull or lease-read reply."""
 
     lease_id: LeaseId
     pocket_key: str
     expires_at: int
-    records: tuple[HeldRecord, ...]
+    records: tuple[_RecordT, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class MarkResult:
-    """When the lease now expires, after an ack or a nack."""
+    """When the lease now expires, after an ack or a nack.
+
+    `expires_at` is in milliseconds since the Unix epoch on the service's clock; `hold()` compares
+    it with the local wall clock within its documented clock-skew limits.
+    """
 
     expires_at: int
 
 
 @dataclass(frozen=True, slots=True)
 class RenewResult:
-    """When the lease now expires, after a renewal."""
+    """When the lease now expires, after a renewal.
+
+    `expires_at` is in milliseconds since the Unix epoch on the service's clock; `hold()` compares
+    it with the local wall clock within its documented clock-skew limits.
+    """
 
     expires_at: int
 
@@ -344,11 +352,13 @@ def decode_publish_batch(reply: dict[str, object]) -> tuple[BatchPublishOutcome,
     return tuple(map(BatchPublishOutcome, checked(reply.get("outcomes"), list, "outcomes")))
 
 
-def decode_pull(reply: dict[str, object]) -> PullResult:
+def decode_pull(
+    reply: dict[str, object],
+) -> DecodedLease[PulledRecord] | NoPocket | NothingClaimed:
     """Decode the reply to a pull."""
     match reply.get("outcome"):
         case "batch":
-            return Batch(
+            return DecodedLease(
                 *_lease_fields(reply),
                 records=tuple(PulledRecord(*_record_fields(row)) for row in _rows(reply)),
             )
@@ -361,9 +371,9 @@ def decode_pull(reply: dict[str, object]) -> PullResult:
             raise ValueError(msg)
 
 
-def decode_lease(reply: dict[str, object]) -> Lease:
+def decode_lease(reply: dict[str, object]) -> DecodedLease[HeldRecord]:
     """Decode the reply to a lease read."""
-    return Lease(
+    return DecodedLease(
         *_lease_fields(reply),
         records=tuple(
             HeldRecord(*_record_fields(row), mark=Mark(checked(row.get("mark"), str, "mark")))
